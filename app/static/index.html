@@ -9,13 +9,13 @@
   <link rel="icon" href="/static/favicon.ico" sizes="any">
   <link rel="shortcut icon" href="/static/favicon.ico">
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
-  <link rel="stylesheet" href="/static/style.css?v=3.6.1">
+  <link rel="stylesheet" href="/static/style.css?v=3.6.2">
 </head>
 <body>
   <div class="app-shell">
     <aside class="app-sidebar" id="app-sidebar">
       <div class="side-brand">
-        <div class="mark"><img src="/static/logo.png?v=3.6.1" alt="40086.CN"></div>
+        <div class="mark"><img src="/static/logo.png?v=3.6.2" alt="40086.CN"></div>
         <div class="side-brand-text"><b>40086.CN</b><b class="side-brand-subname">数字云运维</b></div>
         <button type="button" class="side-close" id="side-close" aria-label="关闭导航菜单" onclick="closeMobileNav()">×</button>
       </div>
@@ -65,7 +65,7 @@
             <span class="v" id="side-uptime">-</span>
           </div>
         </div>
-        <div class="side-version" id="side-version">📌 当前版本: <b>V3.6.1</b></div>
+        <div class="side-version" id="side-version">📌 当前版本: <b>V3.6.2</b></div>
         <button type="button" class="side-disclaimer" id="side-disclaimer" onclick="openModal('disclaimer-modal')">⚠️ 免责声明 · 点击查看</button>
       </div>
       <button type="button" class="side-collapse" id="side-collapse" onclick="toggleSidebarCollapse()" title="收起/展开侧边栏">
@@ -79,7 +79,7 @@
     <header>
       <div class="logo-group">
         <button type="button" class="mobile-nav-toggle" id="mobile-nav-toggle" aria-label="打开导航菜单" aria-controls="app-sidebar" aria-expanded="false" onclick="toggleMobileNav()">☰</button>
-        <div class="logo-icon"><img src="/static/logo.png?v=3.6.1" alt="天翼云控制台"></div>
+        <div class="logo-icon"><img src="/static/logo.png?v=3.6.2" alt="天翼云控制台"></div>
         <div class="title-group">
           <h1 id="main-system-title">天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750</h1>
           <p style="font-size: 13px; color: var(--text-muted); margin-top: 2px;">多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机</p>
@@ -183,7 +183,7 @@
               <div class="ov-srow"><span>运行状态</span><b class="ov-green">● 服务在线</b></div>
               <div class="ov-srow"><span>累计运行</span><b id="ov-uptime">-</b></div>
               <div class="ov-srow"><span>今日更新</span><b id="ov-updates">-</b></div>
-              <div class="ov-srow"><span>当前版本</span><b>V3.6.1</b></div>
+              <div class="ov-srow"><span>当前版本</span><b>V3.6.2</b></div>
             </div>
           </div>
         </section>
@@ -1399,7 +1399,7 @@
       <div>天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750</div>
       <div style="margin-top: 6px;" id="footer-version-container">
         <span id="footer-version-badge" style="color: var(--text-muted); cursor: default;">
-          📌 当前版本: <b>V3.6.1</b>
+          📌 当前版本: <b>V3.6.2</b>
         </span>
       </div>
       </footer>
@@ -1446,15 +1446,31 @@
   <div class="modal-backdrop hidden" id="release-notes-modal">
     <div class="modal" style="max-width: 650px; max-height: 85vh; display: flex; flex-direction: column;">
       <div class="modal-header">
-        <h3>🚀 版本更新说明 (V3.6.1)</h3>
+        <h3>🚀 版本更新说明 (V3.6.2)</h3>
         <button class="modal-close" onclick="closeModal('release-notes-modal')">&times;</button>
       </div>
       <div class="modal-body" style="font-size: 13px; line-height: 1.7; color: var(--text-secondary); overflow-y: auto; max-height: calc(85vh - 120px); display: flex; flex-direction: column; gap: 16px;">
 
+        <!-- V3.6.2 TeleAgent 云电脑版 -->
+        <div style="background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #d1fae5; padding-bottom: 6px;">
+            <div style="font-weight: 700; color: #047857; font-size: 14.5px;">✨ V3.6.2 TeleAgent 云电脑版：账号密码自动登录 · CLINK 三通道保活 · 全屏观看页 (最新)</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-12-01</div>
+          </div>
+          <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
+            <li><b>🤖 TeleAgent 平台接入</b>：新增 TeleAgent 云电脑账号，支持<b>手机号/账号 + 密码</b>登录；服务端自动完成官方滑块验证、RSA/AES 加密并换取 <code>operationToken</code>，无需再手动复制 Token。密码与 Token 均 AES-256-GCM 加密落盘，接口只回传 <code>hasPassword</code> / <code>hasToken</code>。</li>
+            <li><b>🔁 凭据自动续期</b>：Token 剩余 7 天自动重登；保活遇到 401 立即重登并恢复会话；失败 10 分钟冷却、6 小时告警节流，避免反复打登录接口。</li>
+            <li><b>📡 CLINK 三通道保活</b>：MAIN / DISPLAY / INPUTS 常驻，5s/30s 心跳 + 每 30s 一组 1px 鼠标位移；实例关机/排队自动 <code>instance/start</code> 拉起；会话 READY 期间绝不重复换票。</li>
+            <li><b>🖥️ 全屏观看页（与天翼云电脑一致）</b>：打开云电脑直接全屏内嵌 <code>pc.ctyun.cn</code> 桌面，无自定义顶栏/按钮；使用中每 5s 发送 <code>web-active</code> 续 15s 让位，关闭标签用 <code>sendBeacon</code> 打 <code>web-close</code> 立即恢复保活；关闭事件丢失时 15s 租约到期自动恢复。</li>
+            <li><b>🛡️ 首次打开稳定性</b>：CLINK 改为优雅关闭（1000）并等待 4 秒释放旧会话，避免「桌面已在其他页面连接，请退出当前页面」；换票失败自动 <code>resumeNow()</code>，不会让保活白停 30 分钟。</li>
+            <li><b>🧪 质量与部署</b>：回归测试网扩至 <b>467 项通过</b>；<code>package.json</code> 版本对齐 <b>3.6.2</b>；TCP / TLS 两台生产服务器已完成部署验证，应用镜像统一为 <code>ctyun-dashboard:latest</code>。</li>
+          </ul>
+        </div>
+
         <!-- V3.6.1 移动端与云手机保活增强版 -->
         <div style="background: #ecfeff; border: 1px solid #a5f3fc; border-radius: 8px; padding: 12px 16px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #cffafe; padding-bottom: 6px;">
-            <div style="font-weight: 700; color: #0e7490; font-size: 14.5px;">✨ V3.6.1 移动端体验与云手机保活增强版：抽屉侧栏 · 累计运行 · IP 修正 · 原生保活解耦 (最新)</div>
+            <div style="font-weight: 700; color: #0e7490; font-size: 14.5px;">✨ V3.6.1 移动端体验与云手机保活增强版：抽屉侧栏 · 累计运行 · IP 修正 · 原生保活解耦</div>
             <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-11-26</div>
           </div>
           <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
@@ -1727,6 +1743,6 @@
       window.syncSidebarPage(p==='/accounts'?'accounts':(p==='/logs'?'logs':(p==='/settings'?'settings':(p==='/users'?'users':(p==='/profile'?'profile':'dashboard')))));
     })();
   </script>
-  <script src="/static/app.js?v=3.6.1"></script>
+  <script src="/static/app.js?v=3.6.2"></script>
 </body>
 </html>

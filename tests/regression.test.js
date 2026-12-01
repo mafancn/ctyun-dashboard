@@ -11256,7 +11256,7 @@ test('前端：统计栏位于左下角“运行状态”上方并绑定 /api/si
   assert.ok(/class="side-friend-link"[^>]*href="https:\/\/hub\.40086\.cn\/"/.test(html), '侧栏必须有数字社区友情链接');
   assert.ok(html.indexOf('side-friend-link') < html.indexOf('site-stats-bar'), '友情链接必须位于活跃统计上方');
   assert.ok(/class="side-foot"[\s\S]*id="site-stats-bar"[\s\S]*id="side-run-state"/.test(html), '统计栏必须位于左侧栏底部区域');
-  assert.ok(/📌 当前版本: (?:<b>)?V3\.6\.1/.test(html), '左下角版本号必须显示为“📌 当前版本: V3.6.1”');
+  assert.ok(/📌 当前版本: (?:<b>)?V3\.6\.2/.test(html), '左下角版本号必须显示为“📌 当前版本: V3.6.2”');
   for (const id of ['site-stat-active', 'site-stat-updates', 'site-stat-total', 'site-stat-today', 'site-stat-ip']) {
     assert.ok(html.includes(`id="${id}"`), `缺少统计字段 ${id}`);
   }
@@ -11321,14 +11321,15 @@ test('系统设置：备份还原与重启保活入口迁入左侧系统设置�
   assert.ok(!/page-foot-actions/.test(settingsPage), '系统设置页底部不得重复渲染取消/保存按钮');
 });
 
-test('版本：V3.6.1 版本说明与版本号必须同步', () => {
+test('版本：V3.6.2 版本说明与版本号必须同步', () => {
   const html = read('app/static/index.html');
   const pkg = JSON.parse(read('package.json'));
-  assert.strictEqual(pkg.version, '3.6.1', 'package.json 必须为 3.6.1');
-  assert.ok(/📌 当前版本: (?:<b>)?V3\.6\.1/.test(html), '侧栏版本号必须为 V3.6.1');
-  assert.ok(/🚀 版本更新说明 \(V3\.6\.1\)/.test(html), '版本说明弹窗标题必须为 V3.6.1');
-  assert.ok(/V3\.6\.1 移动端体验与云手机保活增强版/.test(html), '必须包含 V3.6.1 版本说明正文');
-  assert.ok(/抽屉侧栏|累计运行|移动云手机保活/.test(html), '版本说明必须覆盖本次功能');
+  assert.strictEqual(pkg.version, '3.6.2', 'package.json 必须为 3.6.2');
+  assert.ok(/📌 当前版本: (?:<b>)?V3\.6\.2/.test(html), '侧栏版本号必须为 V3.6.2');
+  assert.ok(/🚀 版本更新说明 \(V3\.6\.2\)/.test(html), '版本说明弹窗标题必须为 V3.6.2');
+  assert.ok(/V3\.6\.2 TeleAgent 云电脑版/.test(html), '必须包含 V3.6.2 版本说明正文');
+  assert.ok(/TeleAgent|CLINK|web-active/.test(html), '版本说明必须覆盖本次功能');
+  assert.ok(/V3\.6\.1 移动端体验与云手机保活增强版/.test(html), '历史 V3.6.1 版本说明必须保留');
   assert.ok(/<div class="mark"><img src="\/static\/logo\.png/.test(html), '侧栏品牌图标必须使用 Logo 图片');
   assert.ok(/<div class="logo-icon"><img src="\/static\/logo\.png/.test(html), '顶部品牌图标必须使用 Logo 图片');
 });
