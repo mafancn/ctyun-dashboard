@@ -13,16 +13,82 @@ let allReceivedLogs = [];
 let renderedLogLines = new Map();
 // 【2026-09-24 用户要求·第三轮】默认显示「全部」，不再默认只显示「任务」分栏
 let activeLogFilter = 'all';
-let activePlatformFilter = 'all'; // 'all' | 'ctyun' | 'ydpc' | 'ecloud'
-let activeAccountViewTab = 'all'; // 'all' | 'ctyun' | 'ydpc' | 'ecloud'
-let currentAddPlatform = 'ctyun';  // 'ctyun' | 'ydpc' | 'ecloud'
+let activePlatformFilter = 'all'; // 'all' | 'ctyun' | 'ydpc' | 'ecloud' | 'cloudphone' | 'migu'
+// 按平台加载磁盘历史日志：记录已自动加载过的平台，避免每次切换都重复请求。
+const logHistoryLoadedPlatforms = new Set();
+// 每个平台「加载更早」的磁盘游标（服务端返回 nextBefore，保证低频平台也能继续前翻）
+const logHistoryCursors = new Map();
+let logHistoryLoading = false;
+let logHistoryEntrySeq = 0;
+const LOG_HISTORY_PAGE_SIZE = 300;
+let activeAccountViewTab = 'all'; // 'all' | 'ctyun' | 'ydpc' | 'ecloud' | 'cloudphone'
+let currentAddPlatform = 'ctyun';  // 'ctyun' | 'ydpc' | 'ecloud' | 'cloudphone'
 // 移动公众两段式登录：需要短信验证时后端返回 pendingId，这里保存中间态
 // （未声明时读取会抛 ReferenceError，故必须显式声明）
 let pendingEcloudLogin = null; // { pendingId, branch, mobile, name, user, password, keepaliveInterval }
-let authMode = "login";
+// 【2026-11-14】登录/注册迁移至独立页面 /login（app/static/login.html + login.js），
+// 主控制台不再持有登录弹窗状态。
 let cachedPointsDetails = [];
 let activeEditingAccId = null;
 let currentCaptchaChallenge = null;
+// 云手机实时画面查看器状态
+let cloudphoneViewerState = {
+  accId: null,
+  phoneId: '',
+  mode: 'view',
+  lifecycleMode: 'continuous',
+  sessionId: '',
+  leaseReady: false,
+  lastHeartbeatAt: 0,
+  timer: null,
+  objectUrl: null,
+  dragging: false,
+  gesture: null
+};
+// 云手机协调器模式：hourly(probe) 与账号级 native 都由 CloudphoneProbeCoordinator 调度。
+// native 账号没有常驻浏览器，但查看画面仍走同一套 viewer lease。
+function isCloudphoneCoordinatorMode(mode) {
+  return mode === 'probe' || mode === 'native';
+}
+// 有头查看（noVNC）：每账号最多一个标签页 + 30 秒心跳续租
+let cloudphoneHeadfulState = new Map();       // accId -> { sessionId, tab, timer, expiresAt }
+let cloudphoneLastPhoneByAccount = new Map(); // accId -> phoneId
+let miguViewerState = {
+  accId: null,
+  timer: null,
+  inFlight: false,
+  objectUrl: null,
+  dragging: false,
+  gesture: null
+};
+let miguLoginState = {
+  accId: null,
+  tab: 'qr',
+  qrTimer: null,
+  statusTimer: null,
+  smsTimer: null,
+  qrSeq: 0,
+  success: false
+};
+let miguAddLoginState = {
+  accId: null,
+  tab: 'qr',
+  qrTimer: null,
+  statusTimer: null,
+  smsTimer: null,
+  qrSeq: 0,
+  success: false
+};
+// 移动云手机面板内短信登录（与咪咕云电脑一致，不跳转浏览器）
+let cloudphoneAddLoginState = {
+  accId: null,
+  statusTimer: null,
+  smsTimer: null,
+  closeFallbackTimer: null,
+  submitting: false,
+  lastSubmittedCode: '',
+  success: false
+};
 let qrPollingTimer = null;
 let currentQrCodeId = '';
 let smsCountdown = 0;
@@ -38,25 +104,66 @@ async function authFetch(url, options = {}) {
   return fetch(url, options);
 }
 
+// 把配额保存失败的 HTTP 状态/服务端错误原样带回，避免只提示笼统的“失败”。
+async function describeApiFailure(res, fallback) {
+  if (res.status === 401) return "登录已失效，请重新登录后再操作";
+  if (res.status === 403) return "权限不足：仅超级管理员可操作";
+  let message = "";
+  try {
+    const data = await res.json();
+    if (data && data.error) message = String(data.error);
+  } catch (e) { /* 非 JSON 响应时只显示状态码 */ }
+  return message ? `${fallback}：${message}` : `${fallback}（HTTP ${res.status}）`;
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   allReceivedLogs = [];
   renderedLogLines.clear();
   const logBox = document.getElementById("log-content");
   if (logBox) logBox.innerHTML = "";
-  checkCurrentUser();
+  // 先按 URL 切到对应视图，避免直接访问 /settings、/users 时先闪一下控制台首页；
+  // 登录态确认后由 syncPageAfterAuth() 做管理员权限校正并按需加载数据。
+  showPage(currentPageFromPath(), { load: false });
+  checkCurrentUser().then(syncPageAfterAuth);
+  window.addEventListener("popstate", () => syncPageAfterAuth());
+  // 手机端抽屉：点击导航后自动收起；Esc 关闭；恢复桌面宽度时复位。
+  document.querySelectorAll(".side-nav button").forEach((btn) => {
+    btn.addEventListener("click", closeMobileNav);
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeMobileNav();
+  });
+  window.addEventListener("resize", () => {
+    if (window.innerWidth > 860) closeMobileNav();
+  });
+  loadSiteStats();
   loadStatus();
   loadAccounts();
-  // 5 秒自动轮询一次官方真实任务进度与保活心跳
+  // 5 秒自动轮询一次官方真实任务进度与保活心跳（仅控制台首页需要）
+  // 每 12 个周期（约 1 分钟）顺带刷新一次会员状态，避免管理员调整等级后横幅直到刷新页面才变化。
+  let membershipPollTick = 0;
   setInterval(() => {
+    const page = currentPageFromPath();
+    if (!["dashboard", "accounts", "logs"].includes(page)) return;
     loadAccounts(true);
-    loadStatus();
+    if (page !== "logs") loadStatus();
+    if (++membershipPollTick % 12 === 0) refreshMembershipView();
   }, 5000);
 
   // 窗口重获焦点时（例如关闭云电脑弹窗回到控制台主页），立即秒级同步最新开关与机器状态
   window.addEventListener("focus", () => {
+    if (!["dashboard", "accounts"].includes(currentPageFromPath())) return;
     loadAccounts(true);
     loadStatus();
   });
+
+  // 点击云手机画面弹窗的遮罩层时停止轮询并关闭
+  const cpViewerModal = document.getElementById('cloudphone-viewer-modal');
+  if (cpViewerModal) {
+    cpViewerModal.addEventListener('click', (event) => {
+      if (event.target === cpViewerModal) closeCloudphoneViewer();
+    });
+  }
 
   // 监听登录弹窗中的回车键，按回车直接提交登录！
   const authInputs = [document.getElementById("auth-username"), document.getElementById("auth-password")];
@@ -108,6 +215,58 @@ document.addEventListener("click", (e) => {
   }
 });
 
+// 每账号独立 noVNC 链接：token 用于 websockify 路由到该账号自己的 Xvfb 显示
+function buildVncUrl(acc) {
+  if (!acc) return '';
+  const tokenQuery = acc.vncToken && !/[?&]token=/.test(String(acc.vncUrl || ''))
+    ? `${String(acc.vncUrl || '').includes('?') ? '&' : '?'}token=${encodeURIComponent(acc.vncToken)}`
+    : '';
+  if (typeof acc.vncUrl === 'string' && acc.vncUrl) return acc.vncUrl + tokenQuery;
+  const vncPort = Number(acc.vncPort) || 0;
+  if (!vncPort) return '';
+  // noVNC 必须走 6080 的 HTTP 端口：该端口没有 TLS，https://...:6080 无法握手；
+  // 经 nginx 的 HTTPS /vnc/ 反代则会在数秒后断开 WebSocket（线上实测），故不使用。
+  return `http://${location.hostname}:${vncPort}/vnc.html?autoconnect=1&resize=scale`
+    + (acc.vncToken ? `&token=${encodeURIComponent(acc.vncToken)}` : '');
+}
+
+// 手机端侧边栏：≤860px 时变为抽屉，由顶部 ☰ 打开；桌面端不生效。
+function openMobileNav() {
+  document.body.classList.add("mobile-nav-open");
+  const btn = document.getElementById("mobile-nav-toggle");
+  if (btn) btn.setAttribute("aria-expanded", "true");
+}
+
+function closeMobileNav() {
+  document.body.classList.remove("mobile-nav-open");
+  const btn = document.getElementById("mobile-nav-toggle");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function toggleMobileNav() {
+  if (document.body.classList.contains("mobile-nav-open")) closeMobileNav();
+  else openMobileNav();
+}
+
+// 桌面端侧边栏收起/展开（状态持久化；手机抽屉不受影响）。
+function toggleSidebarCollapse() {
+  const root = document.documentElement;
+  const collapsed = root.classList.toggle("sidebar-collapsed");
+  try {
+    localStorage.setItem("sidebar-collapsed-v1", collapsed ? "1" : "0");
+  } catch (e) { /* 隐私模式等存储不可用时仅本次生效 */ }
+}
+
+// 左下角版本号：外观始终是灰色框；仅登录后可查看版本说明，游客不可打开。
+function syncSideVersionAccess(isAuthed) {
+  const el = document.getElementById("side-version");
+  if (!el) return;
+  const enabled = !!isAuthed;
+  el.classList.toggle("is-clickable", enabled);
+  el.title = enabled ? "点击查看版本更新说明" : "登录后可查看版本说明";
+  el.onclick = enabled ? openReleaseNotesModal : null;
+}
+
 // 检查当前登录用户身份
 async function checkCurrentUser() {
   const authBtn = document.getElementById("btn-auth-action");
@@ -136,7 +295,7 @@ async function checkCurrentUser() {
     if (data.systemTitle) {
       const titleEl = document.getElementById("main-system-title");
       if (titleEl) titleEl.innerText = data.systemTitle;
-      document.title = `${data.systemTitle} - 多账号保活控制台`;
+      syncDocumentTitle();
     }
     if (data.systemSubtitle) {
       const subtitleEl = document.querySelector(".title-group p");
@@ -145,7 +304,10 @@ async function checkCurrentUser() {
 
     if (data.isLoggedIn && data.user) {
       currentUser = data.user;
+      applyMembershipUI(currentUser);
       const isAdmin = currentUser.role === "admin";
+      document.body.classList.toggle("is-admin", isAdmin);
+      document.body.classList.add("is-authed");
       
       // 更新头像首字母/个性化头像和下拉菜单用户名
       const avatarText = currentUser.avatar || (currentUser.username || "A")[0].toUpperCase();
@@ -177,16 +339,22 @@ async function checkCurrentUser() {
         versionBadge.title = "点击查看版本更新说明";
         versionBadge.onclick = openReleaseNotesModal;
       }
+      syncSideVersionAccess(true);
 
       initLogStream();
     } else {
+      // 【2026-11-14】主页保持默认可浏览：访客停留在本页，仅隐藏业务区；
+      // 点击「🔑 立即登录 / ✨ 免费注册新用户」时才跳转独立登录页 /login。
       currentUser = null;
+      applyMembershipUI(null);
+      document.body.classList.remove("is-admin");
+      document.body.classList.remove("is-authed");
       if (authBtn) {
         authBtn.classList.remove("hidden");
         authBtn.innerText = "🔑 立即登录";
-        authBtn.onclick = openAuthModal;
+        authBtn.onclick = () => { location.href = "/login"; };
       }
-      
+
       // 未登录时隐藏所有业务区、控制台与已登录菜单
       if (loggedActionsGroup) loggedActionsGroup.classList.add("hidden");
       if (statsGrid) statsGrid.classList.add("hidden");
@@ -202,6 +370,7 @@ async function checkCurrentUser() {
         versionBadge.title = "";
         versionBadge.onclick = null;
       }
+      syncSideVersionAccess(false);
     }
   } catch (e) {
     if (!currentAuthToken) {
@@ -210,7 +379,132 @@ async function checkCurrentUser() {
       if (statsGrid) statsGrid.classList.add("hidden");
       if (sectionHeader) sectionHeader.classList.add("hidden");
       if (logPanel) logPanel.classList.add("hidden");
+      syncSideVersionAccess(false);
     }
+  }
+}
+
+// ============================================================================
+// 会员等级展示（VIP / SVIP / 已过期）
+// 前端只做展示与置灰，真正的准入判定一律以服务端 403 为准。
+// ============================================================================
+const MEMBERSHIP_PLATFORM_LABELS = {
+  ctyun: '天翼云电脑', ydpc: '移动爱家', ecloud: '移动公众',
+  cloudphone: '移动云手机', migu: '咪咕云电脑', teleagent: 'TeleAgent 云电脑'
+};
+
+function formatBeijingDateTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  try {
+    const s = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', hour12: false
+    }).format(d);
+    return s; // 2026-11-30 23:59
+  } catch (e) {
+    return iso;
+  }
+}
+
+/** ISO -> datetime-local 输入框值（北京时间） */
+function isoToBeijingInput(iso) {
+  const s = formatBeijingDateTime(iso);
+  return s ? s.replace(' ', 'T') : '';
+}
+
+/** datetime-local（按北京时间解释）-> ISO */
+function beijingInputToIso(value) {
+  if (!value) return null;
+  const normalized = value.length === 16 ? `${value}:00` : value;
+  const ts = Date.parse(`${normalized}+08:00`);
+  return Number.isFinite(ts) ? new Date(ts).toISOString() : null;
+}
+
+function getMembershipPlatforms() {
+  if (!currentUser || !currentUser.membership) return Object.keys(MEMBERSHIP_PLATFORM_LABELS);
+  return Array.isArray(currentUser.membership.platforms) ? currentUser.membership.platforms : [];
+}
+
+function membershipStatusText(m) {
+  if (!m) return '';
+  if (m.permanent) return '永久有效';
+  if (!m.active) return m.expired ? '已过期' : '未开通';
+  return `剩 ${m.daysLeft} 天`;
+}
+
+function applyMembershipUI(user) {
+  const banner = document.getElementById('membership-banner');
+  const badge = document.getElementById('membership-badge');
+
+  if (!user || !user.membership) {
+    if (banner) banner.classList.add('hidden');
+    if (badge) badge.classList.add('hidden');
+    return;
+  }
+
+  const m = user.membership;
+  const isAdmin = user.role === 'admin';
+  let badgeText;
+  if (isAdmin) badgeText = 'SVIP · 管理员（永久）';
+  else if (!m.active) badgeText = m.expired ? '会员已过期' : '未开通会员';
+  else badgeText = `${m.label} · ${m.permanent ? '永久有效' : `${formatBeijingDateTime(m.expiresAt)} 到期`}`;
+
+  if (badge) {
+    badge.innerText = badgeText;
+    badge.className = `membership-badge ${m.active ? 'badge-active' : 'badge-expired'}`;
+  }
+
+  if (!banner) return;
+  if (isAdmin) {
+    banner.classList.add('hidden');
+  } else if (!m.active) {
+    banner.className = 'membership-banner banner-danger';
+    banner.innerHTML = '<b>账号未获得正式授权</b>：全部自动化（保活 / 挂机 / 签到 / AI / 兑换 / 自动开机）已停止，账号转为只读。请联系管理员授权后恢复。';
+  } else if (!m.permanent && typeof m.daysLeft === 'number' && m.daysLeft <= 7) {
+    banner.className = 'membership-banner banner-warning';
+    banner.innerHTML = `<b>会员即将到期</b>：还剩 ${m.daysLeft} 天（${formatBeijingDateTime(m.expiresAt)}），到期后将停止全部自动化，请及时续费。`;
+  } else {
+    banner.classList.add('hidden');
+  }
+
+  refreshAddPlatformTabs();
+  try {
+    if (currentPageFromPath() === "profile") renderPersonalCenterProfile();
+  } catch (e) { /* 个人中心页面尚未加载时忽略 */ }
+}
+
+/**
+ * 轻量刷新会员状态：只更新当前用户的 membership 视图并重绘横幅 / 徽章。
+ * 不走 checkCurrentUser()，避免重复初始化日志流等副作用。
+ */
+async function refreshMembershipView() {
+  if (!currentAuthToken || !currentUser) return;
+  try {
+    const res = await authFetch('/api/auth/me');
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data && data.isLoggedIn && data.user && data.user.membership) {
+      currentUser.membership = data.user.membership;
+      applyMembershipUI(currentUser);
+    }
+  } catch (e) { /* 网络波动不影响主界面；下一轮再试 */ }
+}
+
+/** 添加账号弹窗的平台 Tab：当前等级不可用的平台锁定。 */
+function refreshAddPlatformTabs() {
+  const allowed = new Set(getMembershipPlatforms());
+  const map = { ctyun: 'platform-tab-ctyun', ydpc: 'platform-tab-ydpc', ecloud: 'platform-tab-ecloud', cloudphone: 'platform-tab-cloudphone', migu: 'platform-tab-migu', teleagent: 'platform-tab-teleagent' };
+  for (const [pf, id] of Object.entries(map)) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    if (!btn.dataset.baseLabel) btn.dataset.baseLabel = btn.textContent.replace(/^🔒\s*/, '').trim();
+    const ok = allowed.has(pf);
+    btn.disabled = !ok;
+    btn.style.opacity = ok ? '' : '0.5';
+    btn.title = ok ? '' : '当前会员等级不可用，请升级后再添加';
+    btn.textContent = ok ? btn.dataset.baseLabel : `🔒 ${btn.dataset.baseLabel}`;
   }
 }
 
@@ -239,7 +533,236 @@ function openModal(id) {
 }
 
 function closeModal(id) {
-  document.getElementById(id).classList.add("hidden");
+  const el = document.getElementById(id);
+  if (el) el.classList.add("hidden");
+  // 关闭添加/重新登录弹窗后停止云手机登录状态轮询，避免后台空转。
+  if (id === 'account-modal' && cloudphoneAddLoginState.statusTimer) {
+    clearTimeout(cloudphoneAddLoginState.statusTimer);
+    cloudphoneAddLoginState.statusTimer = null;
+  }
+}
+
+// ============================================================================
+// 独立页面路由：控制台首页 / 全局系统与平台调度 (/settings) / 用户与配额 (/users)
+// 复用同一份 index.html，直接访问与刷新均可；管理员页面在前端做权限校正。
+// ============================================================================
+const PAGE_PATHS = { dashboard: "/", accounts: "/accounts", logs: "/logs", settings: "/settings", users: "/users", profile: "/profile" };
+const PAGE_VIEW_IDS = { dashboard: "page-dashboard", accounts: "page-accounts", logs: "page-logs", settings: "page-settings", users: "page-users", profile: "page-profile" };
+const ADMIN_PAGES = new Set(["settings", "users"]);
+const AUTH_PAGES = new Set(["accounts", "logs", "profile"]);
+
+function currentPageFromPath() {
+  const path = location.pathname.replace(/\/+$/, "") || "/";
+  if (path === "/accounts") return "accounts";
+  if (path === "/logs") return "logs";
+  if (path === "/settings") return "settings";
+  if (path === "/users") return "users";
+  if (path === "/profile") return "profile";
+  return "dashboard";
+}
+
+function isCurrentUserAdmin() {
+  return !!currentUser && currentUser.role === "admin";
+}
+
+// 标签页标题必须跟随当前页面：登录态刷新、配额保存等路径都会重新设置标题。
+function syncDocumentTitle(page = currentPageFromPath()) {
+  const systemTitle = (document.getElementById("main-system-title")?.innerText || "").trim() || "多账号保活控制台";
+  if (page === "accounts") document.title = `账号管理 - ${systemTitle}`;
+  else if (page === "logs") document.title = `运行日志 - ${systemTitle}`;
+  else if (page === "settings") document.title = `全局系统与平台调度 - ${systemTitle}`;
+  else if (page === "users") document.title = `平台用户与配额管理 - ${systemTitle}`;
+  else if (page === "profile") document.title = `个人中心 - ${systemTitle}`;
+  else document.title = `${systemTitle} - 多账号保活控制台`;
+}
+
+let lastShownPage = null;
+
+// 切换页面视图。load=false 仅切视图（启动阶段权限尚未确认时使用）。
+// 管理员页面在登录态确认前只隐藏、不展示，避免刷新时闪出管理页外壳。
+function showPage(page, options = {}) {
+  if (!PAGE_PATHS[page]) page = "dashboard";
+  const load = options.load !== false;
+  const canReveal = (!ADMIN_PAGES.has(page) || isCurrentUserAdmin())
+    && (!AUTH_PAGES.has(page) || !!currentUser);
+  const returningToDashboard = page === "dashboard" && lastShownPage && lastShownPage !== "dashboard";
+
+  Object.keys(PAGE_VIEW_IDS).forEach(key => {
+    const el = document.getElementById(PAGE_VIEW_IDS[key]);
+    if (el) el.classList.toggle("hidden", !canReveal || key !== page);
+  });
+  syncDocumentTitle(page);
+  try { if (typeof window.syncSidebarPage === "function") window.syncSidebarPage(page); } catch (e) { /* 侧边导航非必需 */ }
+  if (canReveal) lastShownPage = page;
+
+  if (!canReveal) return;
+  if (page === "dashboard") {
+    // 隐藏期间数据可能已过期：回到控制台时立即刷新一次，并恢复日志自动滚动位置。
+    if (returningToDashboard && load && currentUser) {
+      loadAccounts(true);
+      loadStatus();
+    }
+    renderOverviewDashboard();
+    requestAnimationFrame(() => {
+      const logBox = document.getElementById("log-content");
+      if (autoScroll && logBox) logBox.scrollTop = logBox.scrollHeight;
+    });
+    return;
+  }
+  if (page === "profile") { renderPersonalCenterProfile(); loadProfileSettings(); return; }
+  if (page === "accounts") { if (load) loadAccounts(true); return; }
+  if (page === "logs") {
+    requestAnimationFrame(() => {
+      const logBox = document.getElementById("log-content");
+      if (logBox) logBox.scrollTop = logBox.scrollHeight;
+    });
+    return;
+  }
+  if (!load || !isCurrentUserAdmin()) return;
+  if (page === "settings") loadSettingsForm();
+  else if (page === "users") loadAdminUsers();
+}
+
+// 登录态确认后调用：管理员页越权访问统一回退到控制台首页。
+function syncPageAfterAuth() {
+  const page = currentPageFromPath();
+  if (AUTH_PAGES.has(page) && !currentUser) {
+    if (location.pathname !== "/") history.replaceState({ page: "dashboard" }, "", "/");
+    showPage("dashboard", { load: false });
+    return;
+  }
+  if (ADMIN_PAGES.has(page) && !isCurrentUserAdmin()) {
+    showToast(currentUser ? "权限不足：仅超级管理员可访问该页面" : "请先登录后再访问该页面", "error");
+    if (location.pathname !== "/") history.replaceState({ page: "dashboard" }, "", "/");
+    showPage("dashboard", { load: false });
+    return;
+  }
+  showPage(page);
+}
+
+// 页面内导航（系统管理下拉菜单、返回控制台、浏览器前进/后退）
+function navigateToPage(page, options = {}) {
+  if (!PAGE_PATHS[page]) page = "dashboard";
+  if (AUTH_PAGES.has(page) && !currentUser) {
+    showToast("请先登录后再访问该页面", "warning");
+    page = "dashboard";
+  }
+  if (ADMIN_PAGES.has(page) && !isCurrentUserAdmin()) {
+    showToast("权限不足：仅超级管理员可访问该页面", "error");
+    page = "dashboard";
+  }
+  const url = PAGE_PATHS[page];
+  const currentPath = location.pathname.replace(/\/+$/, "") || "/";
+  if (currentPath !== url) {
+    const method = options.replace ? "replaceState" : "pushState";
+    history[method]({ page }, "", url);
+  }
+  hideSettingsMenu();
+  hideUserMenu();
+  showPage(page);
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+// 0. 站点访问统计（页脚：今日活跃 / 今日更新 / 累计访问 / 今日访问 / 访客 IP）
+// frp 隧道不转发真实客户端 IP，因此“您的 IP”由浏览器侧查询（多服务商兜底），
+// 其余计数仍由服务端 /api/site-stats 计算。
+function isPrivateIpText(ip) {
+  const v = String(ip || '').trim();
+  if (!v) return true;
+  return /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|0\.0\.0\.0|::1|unknown|—)/i.test(v)
+    || /^fe80:|^fc|^fd/i.test(v);
+}
+
+async function fetchIpWithTimeout(url, pick, timeoutMs = 2000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { cache: "no-store", signal: controller.signal });
+    if (!res.ok) return "";
+    const text = (await res.text()).trim();
+    if (!text) return "";
+    let data = text;
+    if (text.startsWith("{") || text.startsWith("[")) {
+      try { data = JSON.parse(text); } catch (e) { data = text; }
+    }
+    return String(pick ? pick(data) : data).trim();
+  } catch (e) {
+    return "";
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveVisitorIp() {
+  // 手机流量通常同时具备 IPv4/IPv6。优先显示 IPv4，避免用户看到一长串 IPv6 误以为 IP 不对；
+  // 只有网络确实拿不到公网 IPv4 时，才回退展示完整 IPv6。
+  const ipv4Providers = [
+    ["https://ipv4.icanhazip.com", (d) => d],
+    ["https://api-ipv4.ip.sb/ip", (d) => d]
+  ];
+  for (const [url, pick] of ipv4Providers) {
+    const ip = await fetchIpWithTimeout(url, pick, 1600);
+    if (ip && !ip.includes(":") && !isPrivateIpText(ip)) return ip;
+  }
+  const fallbackProviders = [
+    ["https://myip.ipip.net/json", (d) => d && d.data && d.data.ip],
+    ["https://api.ip.sb/geoip", (d) => d && d.ip],
+    ["https://ipapi.co/json/", (d) => d && d.ip],
+    ["https://api6.ipify.org?format=json", (d) => d && d.ip]
+  ];
+  for (const [url, pick] of fallbackProviders) {
+    const ip = await fetchIpWithTimeout(url, pick, 2200);
+    if (ip && !isPrivateIpText(ip)) return ip;
+  }
+  return "";
+}
+
+async function loadSiteStats() {
+  const setText = (id, text) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  };
+  try {
+    const res = await fetch("/api/site-stats", { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    const fmt = (n) => Number(n || 0).toLocaleString("zh-CN");
+    // 数字保持纯文本，避免前端再次格式化导致千分位不一致
+    setText("site-stat-active", fmt(data.todayActive));
+    setText("site-stat-updates", fmt(data.todayUpdates));
+    setText("site-stat-total", fmt(data.totalVisits));
+    setText("site-stat-today", fmt(data.todayVisits));
+    const ovUpdates = document.getElementById("ov-updates");
+    if (ovUpdates) ovUpdates.textContent = `${fmt(data.todayUpdates)} 次代码变更`;
+    // 先显示服务端值（若为内网地址则留空），再异步替换为浏览器侧真实公网 IP。
+    // IPv6 允许换行完整显示，不能再用单行省略号截断。
+    const setIpText = (value) => {
+      const el = document.getElementById("site-stat-ip");
+      if (!el) return;
+      const ip = String(value || "—");
+      el.textContent = ip;
+      const row = el.closest(".side-stats-ip");
+      if (row) row.classList.toggle("ipv6", ip.includes(":"));
+    };
+    setIpText(isPrivateIpText(data.ip) ? "—" : data.ip);
+    resolveVisitorIp().then((ip) => {
+      if (ip) setIpText(ip);
+    });
+  } catch (e) {
+    // 统计接口失败不影响控制台任何功能
+  }
+}
+
+// 运行时长：服务器累计运行时间，跨重启、代码更新持续累加，不清零。
+function formatServiceUptime(seconds) {
+  const total = Math.max(0, Math.floor(Number(seconds) || 0));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  if (days > 0) return `${days}天${hours}小时`;
+  if (hours > 0) return `${hours}小时${minutes}分`;
+  if (minutes > 0) return `${minutes}分钟`;
+  return `${total}秒`;
 }
 
 // 1. 加载系统统计
@@ -251,7 +774,16 @@ async function loadStatus() {
     document.getElementById("stat-online").innerText = data.onlineKeepAlive || 0;
     document.getElementById("stat-signed").innerText = data.signedToday || 0;
     document.getElementById("stat-points").innerText = data.totalEarnedPoints || 0;
+    const uptimeEl = document.getElementById("side-uptime");
+    if (uptimeEl && Number.isFinite(Number(data.uptimeSeconds))) {
+      uptimeEl.textContent = formatServiceUptime(data.uptimeSeconds);
+      uptimeEl.title = "服务器累计运行时长，重启、更新后继续累加，不会清零";
+    }
     cachedPointsDetails = data.pointsDetails || [];
+    const ovUptime = document.getElementById("ov-uptime");
+    if (ovUptime && Number.isFinite(Number(data.uptimeSeconds))) {
+      ovUptime.textContent = formatServiceUptime(data.uptimeSeconds);
+    }
   } catch (e) {
     console.error("加载状态异常:", e);
   }
@@ -278,17 +810,17 @@ function openPointsDetailModal() {
     let taskRows = (acc.tasks || []).map(t => {
       const isDone = t.completed || t.points > 0;
       return `
-        <div style="display:flex; justify-content:space-between; align-items:center; font-size:12.5px; padding:8px 0; border-bottom:1px dashed #e2e8f0;">
+        <div style="display:flex; justify-content:space-between; align-items:center; font-size:12.5px; padding:8px 0; border-bottom:1px dashed var(--border);">
           <div style="display:flex; align-items:center; gap:8px;">
             <span style="font-size:14px;">${isDone ? '✅' : '⏳'}</span>
-            <span style="font-weight:600; color:#0f172a;">${escapeHtml(t.name)}</span>
-            <span style="font-size:11px; font-weight:700; color:${isDone ? '#16a34a' : '#64748b'}; background:${isDone ? '#f0fdf4' : '#f1f5f9'}; padding:2px 8px; border-radius:9999px; border:1px solid ${isDone ? '#bbf7d0' : '#e2e8f0'};">
+            <span style="font-weight:600; color:var(--text-main);">${escapeHtml(t.name)}</span>
+            <span style="font-size:11px; font-weight:700; color:${isDone ? 'var(--success)' : 'var(--text-muted)'}; background:${isDone ? '#f0fdf4' : 'var(--bg-muted)'}; padding:2px 8px; border-radius:9999px; border:1px solid ${isDone ? '#bbf7d0' : 'var(--border)'};">
               ${isDone ? `+${t.points} 积分` : `进行中 (${t.progress || '0/1'})`}
             </span>
           </div>
           <div style="display:flex; align-items:center; gap:6px; font-size:12px;">
             <span style="color:var(--text-muted);">达成时间节点:</span>
-            <span style="font-family:monospace; font-weight:600; color:${isDone ? '#2563eb' : '#94a3b8'}; background:${isDone ? '#eff6ff' : '#f8fafc'}; padding:2px 8px; border-radius:4px; border:1px solid ${isDone ? '#dbeafe' : '#f1f5f9'};">
+            <span style="font-family:monospace; font-weight:600; color:${isDone ? 'var(--accent)' : 'var(--text-muted)'}; background:${isDone ? '#eff6ff' : 'var(--bg-muted)'}; padding:2px 8px; border-radius:4px; border:1px solid ${isDone ? '#dbeafe' : 'var(--bg-muted)'};">
               ${isDone ? `🕒 ${escapeHtml(t.completedAt || '今日已达成')}` : '等待今日达成'}
             </span>
           </div>
@@ -298,8 +830,8 @@ function openPointsDetailModal() {
 
     item.innerHTML = `
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid var(--border);">
-        <span style="font-size:14px; font-weight:700; color:#0f172a;">🖥️ ${escapeHtml(acc.accountName)}</span>
-        <span style="font-size:13px; color:#16a34a; font-weight:700;">今日获得: +${acc.todayPoints}分 (总积分: ${acc.totalPoints})</span>
+        <span style="font-size:14px; font-weight:700; color:var(--text-main);">🖥️ ${escapeHtml(acc.accountName)}</span>
+        <span style="font-size:13px; color:var(--success); font-weight:700;">今日获得: +${acc.todayPoints}分 (总积分: ${acc.totalPoints})</span>
       </div>
       <div style="display:flex; flex-direction:column; gap:2px;">
         ${taskRows}
@@ -317,9 +849,279 @@ async function loadAccounts(isSilent = false) {
     const res = await authFetch("/api/accounts");
     accounts = await res.json();
     renderAccounts();
+    renderOverviewDashboard();
     if (!isSilent) loadStatus();
   } catch (e) {
     if (!isSilent) showToast("加载账号列表失败: " + e.message, "error");
+  }
+}
+
+// ====================================================
+// 总览页：平台健康、异常待办、任务进度、快捷状态、重要动态
+// ====================================================
+const OVERVIEW_PLATFORM_META = [
+  { key: "ctyun", label: "天翼云电脑", icon: "☁️" },
+  { key: "ydpc", label: "移动爱家", icon: "🏠" },
+  { key: "ecloud", label: "移动公众", icon: "📡" },
+  { key: "cloudphone", label: "移动云手机", icon: "📱" },
+  { key: "migu", label: "咪咕云电脑", icon: "🎮" },
+  { key: "teleagent", label: "TeleAgent 云电脑", icon: "🤖" }
+];
+let overviewActivityTimer = null;
+
+function overviewTodayString() {
+  return new Date().toLocaleDateString("sv-SE", { timeZone: "Asia/Shanghai" });
+}
+
+function overviewAuthorized(acc) {
+  return !(acc && acc.access && acc.access.allowed === false);
+}
+
+function overviewPhones(acc) {
+  if (!acc) return [];
+  if (Array.isArray(acc.phones)) return acc.phones;
+  if (Array.isArray(acc.liveMetrics?.phones)) return acc.liveMetrics.phones;
+  return [];
+}
+
+function overviewAccountOnline(acc) {
+  if (!acc || acc.enabled === false || !overviewAuthorized(acc)) return false;
+  const m = acc.liveMetrics || {};
+  if (acc.platform === "cloudphone") {
+    if (acc.probe?.blocked === "session_expired" || acc.probe?.requiresRelogin === true) return false;
+    const now = Date.now();
+    return overviewPhones(acc).some(p => {
+      const pr = p && p.probe ? p.probe : null;
+      if (!pr || pr.lastOk !== true || pr.streamStuck === true || pr.updating === true) return false;
+      const at = Math.max(Number(pr.lastProbeAt) || 0, Number(pr.lastNativeReadyAt) || 0, Number(pr.lastViewerOkAt) || 0);
+      return at > 0 && now - at <= 2 * 60 * 60 * 1000;
+    }) || m.sessionState === "websocket_active";
+  }
+  if (acc.platform === "migu") {
+    const state = m.state || acc.state;
+    return m.connected === true || acc.connected === true
+      || state === "active" || state === "viewer_active";
+  }
+  if (acc.platform === "ydpc") {
+    // 只认客户端当前 metrics.status；不得回退到可能停留在几天前的 stats.keepAliveStatus，
+    // 否则会出现“最后成功是 11-21，却仍显示在线”的假在线。
+    return m.status === "online";
+  }
+  if (acc.platform === "ecloud") {
+    const desktops = Array.isArray(acc.desktops) ? acc.desktops : (Array.isArray(m.desktops) ? m.desktops : []);
+    return desktops.some(d => d && (d.keepAliveView?.running || d.keepAliveView?.powerState === "on"))
+      || acc.stats?.keepAliveStatus === "online" || m.status === "online";
+  }
+  return acc.stats?.keepAliveStatus === "online" || m.status === "online";
+}
+
+function overviewLoginIssue(acc) {
+  if (!acc) return false;
+  if (acc.sessionExpired === true) return true;
+  const state = acc.liveMetrics?.sessionState || acc.sessionState;
+  if (state === "login_required" || state === "error") return true;
+  if (acc.probe?.blocked === "session_expired" || acc.probe?.requiresRelogin === true) return true;
+  if (acc.platform === "ydpc" && acc.stats?.ydpcAuthFatal === true && Number(acc.stats?.ydpcAuthBlockedUntil) > Date.now()) return true;
+  return false;
+}
+
+function overviewCloudphoneStuck(acc) {
+  if (!acc || acc.platform !== "cloudphone") return false;
+  if (Number(acc.probe?.stuckCount || 0) > 0) return true;
+  return overviewPhones(acc).some(p => p && (p.probe?.streamStuck === true || p.probe?.updating === true));
+}
+
+function overviewPlatformBreakdown(list, predicate) {
+  const counts = new Map();
+  for (const acc of Array.isArray(list) ? list : []) {
+    if (!predicate(acc)) continue;
+    counts.set(acc.platform, (counts.get(acc.platform) || 0) + 1);
+  }
+  return OVERVIEW_PLATFORM_META
+    .filter(meta => counts.has(meta.key))
+    .map(meta => `${meta.label} ${counts.get(meta.key)} 台`)
+    .join(" · ");
+}
+
+function renderOverviewPlatforms() {
+  const box = document.getElementById("ov-platform-list");
+  if (!box) return;
+  const list = Array.isArray(accounts) ? accounts.filter(acc => acc && acc.platform) : [];
+  box.innerHTML = OVERVIEW_PLATFORM_META.map(meta => {
+    const platformAccounts = list.filter(acc => acc.platform === meta.key);
+    const total = platformAccounts.length;
+    const authorized = platformAccounts.filter(overviewAuthorized);
+    const online = platformAccounts.filter(overviewAccountOnline).length;
+    const login = platformAccounts.filter(overviewLoginIssue).length;
+    const stuck = platformAccounts.filter(overviewCloudphoneStuck).length;
+    const unauthorized = platformAccounts.length - authorized.length;
+    const offline = Math.max(0, authorized.filter(acc => !overviewAccountOnline(acc)).length);
+    const abnormal = Math.max(0, total - online);
+    const rate = total > 0 ? Math.round((online / total) * 1000) / 10 : 0;
+    const barClass = meta.key === "cloudphone" ? "warn" : (meta.key === "migu" ? "violet" : "");
+    const pills = [];
+    if (online > 0) pills.push(`<span class="ov-pill ok">${online} 正常</span>`);
+    if (login > 0) pills.push(`<span class="ov-pill bad">${login} 登录失效</span>`);
+    if (stuck > 0) pills.push(`<span class="ov-pill bad">${stuck} 画面卡死</span>`);
+    if (offline > 0) pills.push(`<span class="ov-pill warn">${offline} 离线</span>`);
+    if (unauthorized > 0) pills.push(`<span class="ov-pill info">${unauthorized} 未授权</span>`);
+    if (!pills.length) pills.push(`<span class="ov-pill info">暂无账号</span>`);
+    return `
+      <div class="ov-platform">
+        <div class="ov-pname">
+          <div class="ov-pico">${meta.icon}</div>
+          <div><b>${escapeHtml(meta.label)}</b><span>${online} / ${total} 在线</span></div>
+        </div>
+        <div>
+          <div class="ov-pbar"><i class="${barClass}" style="width:${total ? Math.min(100, rate) : 0}%"></i></div>
+          <div class="ov-pmeta"><span>${total ? rate + "%" : "暂无账号"}</span><span>${abnormal} 台异常</span></div>
+        </div>
+        <div class="ov-ppills">${pills.join("")}</div>
+      </div>`;
+  }).join("");
+}
+
+function renderOverviewAlerts() {
+  const box = document.getElementById("ov-alert-list");
+  if (!box) return;
+  const list = Array.isArray(accounts) ? accounts.filter(acc => acc && acc.platform) : [];
+  const authorized = list.filter(overviewAuthorized);
+  const loginCount = list.filter(overviewLoginIssue).length;
+  const stuckCount = list.filter(overviewCloudphoneStuck).length;
+  const offlineCount = authorized.filter(acc => acc.enabled !== false && !overviewAccountOnline(acc)).length;
+  const unauthorizedCount = list.length - authorized.length;
+  const membership = currentUser?.membership;
+  const memberExpiring = !!(membership && membership.active && !membership.permanent
+    && typeof membership.daysLeft === "number" && membership.daysLeft <= 7);
+  const membershipCount = unauthorizedCount + (memberExpiring ? 1 : 0);
+  const items = [
+    { key: "login", dot: "#dc2626", title: "登录态失效", count: loginCount, desc: overviewPlatformBreakdown(list, overviewLoginIssue) || "需要重新登录后恢复保活" },
+    { key: "stuck", dot: "#ea580c", title: "云手机画面卡死", count: stuckCount, desc: "移动云手机画面长期无法进入，需要人工检查或重启" },
+    { key: "offline", dot: "#d97706", title: "保活离线", count: offlineCount, desc: overviewPlatformBreakdown(authorized, acc => acc.enabled !== false && !overviewAccountOnline(acc)) || "账号当前不在保活在线状态" },
+    { key: "member", dot: "#7c3aed", title: "未授权 / 即将到期", count: membershipCount, desc: memberExpiring ? `当前账号会员仅剩 ${membership.daysLeft} 天，请及时续费` : `${unauthorizedCount} 个账号未获得正式授权` }
+  ].filter(item => item.count > 0);
+
+  if (!items.length) {
+    box.innerHTML = `<div style="padding:16px 10px;text-align:center;color:var(--success);font-size:11.5px;font-weight:650;">✅ 当前没有需要处理的异常</div>`;
+    const hint = document.getElementById("ov-alert-hint");
+    if (hint) hint.style.display = "none";
+    return;
+  }
+  const hint = document.getElementById("ov-alert-hint");
+  if (hint) hint.style.display = "block";
+  box.innerHTML = items.map(item => `
+    <div class="ov-alert" onclick="navigateToPage('accounts')" title="进入账号管理处理">
+      <span class="dot" style="background:${item.dot}"></span>
+      <div><b>${escapeHtml(item.title)}</b><span>${escapeHtml(item.desc)}</span></div>
+      <span class="count" style="color:${item.dot}">${item.count}</span>
+    </div>`).join("");
+}
+
+function redeemDoneOn(acc, today) {
+  const last = acc?.redeemConfig?.lastRedeemDate || acc?.stats?.lastRedeemDate || "";
+  return String(last).slice(0, 10) === today;
+}
+
+// 自动兑换不是每日任务：只有方案命中（每日 / 间隔 / 每月指定日）的账号才计入今日进度。
+// 原实现把全部 autoRedeem 账号都算进分母，月末策略账号会让进度长期看起来“从没成功”。
+function redeemDueOn(acc, today) {
+  if (!acc || acc.features?.autoRedeem !== true) return false;
+  const cfg = acc.redeemConfig || {};
+  if (!cfg.prodId) return false;
+  if (redeemDoneOn(acc, today)) return true;
+  if (cfg.scheduleType === "daily") return true;
+  if (cfg.scheduleType === "interval_days") {
+    const last = String(cfg.lastRedeemDate || acc.stats?.lastRedeemDate || "").slice(0, 10);
+    if (!last) return true;
+    const diff = Math.floor((Date.parse(today + "T00:00:00+08:00") - Date.parse(last + "T00:00:00+08:00")) / 86400000);
+    return diff >= (parseInt(cfg.intervalDays, 10) || 30);
+  }
+  const [year, month] = String(today).split("-").map(Number);
+  const day = Number(String(today).slice(8, 10));
+  const days = Array.isArray(cfg.monthlyDays) ? cfg.monthlyDays.map(Number) : [-1];
+  const lastDay = new Date(year, month, 0).getDate();
+  return days.includes(day) || (days.includes(-1) && day === lastDay);
+}
+
+function renderOverviewTasks() {
+  const box = document.getElementById("ov-task-list");
+  if (!box) return;
+  const list = Array.isArray(accounts) ? accounts.filter(acc => acc && acc.platform && acc.enabled !== false && overviewAuthorized(acc)) : [];
+  const today = overviewTodayString();
+  const ctyun = list.filter(acc => acc.platform === "ctyun");
+  const doneToday = (acc, field) => String(acc.stats?.[field] || "").startsWith(today);
+  const redeemDueAccounts = ctyun.filter(acc => redeemDueOn(acc, today));
+  const definitions = [
+    {
+      icon: "📅", name: "签到打卡", warn: "",
+      total: ctyun.filter(acc => acc.features?.autoSign !== false).length,
+      done: ctyun.filter(acc => acc.features?.autoSign !== false && doneToday(acc, "lastSignTime")).length
+    },
+    {
+      icon: "🤖", name: "AI 对话", warn: "",
+      total: ctyun.filter(acc => acc.features?.aiChat !== false).length,
+      done: ctyun.filter(acc => acc.features?.aiChat !== false && doneToday(acc, "lastAiChatTime")).length
+    },
+    {
+      icon: "🖥️", name: "挂机任务", warn: "",
+      total: ctyun.filter(acc => acc.features?.cloudHang !== false).length,
+      done: ctyun.filter(acc => acc.features?.cloudHang !== false && doneToday(acc, "lastHangTime")).length
+    },
+    {
+      icon: "🎁", name: "自动兑换", warn: "warn",
+      total: redeemDueAccounts.length,
+      done: redeemDueAccounts.filter(acc => redeemDoneOn(acc, today)).length
+    }
+  ];
+  box.innerHTML = definitions.map(task => {
+    const percent = task.total ? Math.min(100, Math.round((task.done / task.total) * 1000) / 10) : 0;
+    return `
+      <div class="ov-task">
+        <div class="ov-task-name"><em>${task.icon}</em>${escapeHtml(task.name)}</div>
+        <div class="ov-task-track"><i class="${task.warn}" style="width:${percent}%"></i></div>
+        <div class="ov-task-val">${task.total ? `<b>${task.done} / ${task.total}</b>${percent}%` : '<b>今日无需执行</b>'}</div>
+      </div>`;
+  }).join("");
+}
+
+function renderOverviewActivity() {
+  const box = document.getElementById("ov-activity-list");
+  if (!box) return;
+  const logs = (Array.isArray(allReceivedLogs) ? allReceivedLogs : [])
+    .filter(item => item && ["success", "warning", "error"].includes(item.level))
+    .slice(-12)
+    .sort((a, b) => String(b.timestamp || "").localeCompare(String(a.timestamp || "")))
+    .slice(0, 4);
+  if (!logs.length) {
+    box.innerHTML = `<div class="ov-empty">暂无重要动态</div>`;
+    return;
+  }
+  box.innerHTML = logs.map(item => {
+    const icon = item.level === "error" ? "⛔" : (item.level === "warning" ? "⚠️" : "✅");
+    const time = String(item.timestamp || "").slice(11, 16) || "--:--";
+    const account = item.accountName ? `<b>${escapeHtml(item.accountName)}</b> ` : "";
+    const repeat = Number(item.repeatCount || 1) > 1 ? ` <span style="color:var(--text-muted)">×${Number(item.repeatCount)}</span>` : "";
+    return `<div class="ov-act"><time>${escapeHtml(time)}</time><span class="ai">${icon}</span><p>${account}${escapeHtml(String(item.message || ""))}${repeat}</p></div>`;
+  }).join("");
+}
+
+function scheduleOverviewActivityRender() {
+  if (overviewActivityTimer) return;
+  overviewActivityTimer = setTimeout(() => {
+    overviewActivityTimer = null;
+    renderOverviewActivity();
+  }, 500);
+}
+
+function renderOverviewDashboard() {
+  if (!currentUser) return;
+  renderOverviewPlatforms();
+  renderOverviewAlerts();
+  renderOverviewTasks();
+  renderOverviewActivity();
+  const timeEl = document.getElementById("ov-task-time");
+  if (timeEl) {
+    timeEl.textContent = `今日实时统计 · ${new Date().toLocaleTimeString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false })}`;
   }
 }
 
@@ -329,10 +1131,16 @@ function switchAccountViewTab(tab) {
   const tabCt = document.getElementById("view-tab-ctyun");
   const tabYd = document.getElementById("view-tab-ydpc");
   const tabEc = document.getElementById("view-tab-ecloud");
+  const tabCp = document.getElementById("view-tab-cloudphone");
+  const tabMg = document.getElementById("view-tab-migu");
+  const tabTa = document.getElementById("view-tab-teleagent");
   if (tabAll) tabAll.className = tab === 'all' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
   if (tabCt) tabCt.className = tab === 'ctyun' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
   if (tabYd) tabYd.className = tab === 'ydpc' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
   if (tabEc) tabEc.className = tab === 'ecloud' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (tabCp) tabCp.className = tab === 'cloudphone' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (tabMg) tabMg.className = tab === 'migu' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (tabTa) tabTa.className = tab === 'teleagent' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
   renderAccounts();
 }
 
@@ -388,6 +1196,9 @@ function getFilteredAccounts() {
     if (activeAccountViewTab === 'ctyun') return acc.platform === 'ctyun' || !acc.platform;
     if (activeAccountViewTab === 'ydpc') return acc.platform === 'ydpc';
     if (activeAccountViewTab === 'ecloud') return acc.platform === 'ecloud';
+    if (activeAccountViewTab === 'cloudphone') return acc.platform === 'cloudphone';
+    if (activeAccountViewTab === 'migu') return acc.platform === 'migu';
+    if (activeAccountViewTab === 'teleagent') return acc.platform === 'teleagent';
     return true;
   });
 }
@@ -468,15 +1279,15 @@ function buildOfficialTasksHtml(m) {
       }
 
       return `
-        <div style="background: #ffffff; padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); box-shadow: 0 1px 2px rgba(0,0,0,0.02);">
+        <div style="background: var(--bg-surface); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); box-shadow: 0 1px 2px rgba(0,0,0,0.02);">
           <div style="display: flex; justify-content: space-between; align-items: center; font-size: 12px; margin-bottom: 5px; gap: 6px;">
-            <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">🎯 <b style="color:#0f172a;">${t.name}</b> <span style="color:#2563eb; font-weight:600;">(+${t.points}分)</span></span>
-            <span style="color: ${isDone ? '#16a34a' : '#d97706'}; font-weight: 700; flex-shrink: 0; font-size: 11px;">
+            <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">🎯 <b style="color:var(--text-main);">${t.name}</b> <span style="color:var(--accent); font-weight:600;">(+${t.points}分)</span></span>
+            <span style="color: ${isDone ? 'var(--success)' : 'var(--warning)'}; font-weight: 700; flex-shrink: 0; font-size: 11px;">
               ${isDone ? '✅ 已达成' : '⏳ ' + progressText}
             </span>
           </div>
-          <div style="background: #e2e8f0; height: 5px; border-radius: 4px; overflow: hidden;">
-            <div style="background: ${isDone ? '#16a34a' : '#2563eb'}; width: ${percent}%; height: 100%; transition: width 0.3s ease;"></div>
+          <div style="background: var(--border); height: 5px; border-radius: 4px; overflow: hidden;">
+            <div style="background: ${isDone ? 'var(--success)' : 'var(--accent)'}; width: ${percent}%; height: 100%; transition: width 0.3s ease;"></div>
           </div>
         </div>
       `;
@@ -532,11 +1343,11 @@ function buildIntervalOverviewText(acc) {
 // 只有"距下次巡检"倒计时在本地按 nextDueAt 现算，保证 5 秒轮询下始终新鲜。
 // ====================================================
 const YDPC_TONE_COLORS = {
-  ok: '#16a34a',     // 正常保活
-  idle: '#0284c7',   // 等待/即将执行
-  warn: '#d97706',   // 时长耗尽等需要注意
-  off: '#94a3b8',    // 未参与/已关闭
-  error: '#dc2626'   // 异常
+  ok: 'var(--success)',     // 正常保活
+  idle: 'var(--accent)',   // 等待/即将执行
+  warn: 'var(--warning)',   // 时长耗尽等需要注意
+  off: 'var(--text-muted)',    // 未参与/已关闭
+  error: 'var(--danger)'   // 异常
 };
 const YDPC_TONE_DOTS = {
   ok: '🟢', idle: '🔵', warn: '🟠', off: '⚪', error: '🔴'
@@ -573,14 +1384,14 @@ function buildYdpcVmMonitorHtml(acc) {
         <div class="vm-mon-row" style="display: flex; flex-direction: column; gap: 2px; padding: 5px 0; border-top: 1px dashed var(--border);">
           <div style="display: flex; align-items: baseline; gap: 5px; overflow: hidden; white-space: nowrap; min-width: 0;">
             <span style="flex-shrink: 0;">${running ? '🟢' : '⚪'}</span>
-            <span style="font-size: 12px; font-weight: 700; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(vmName)}</span>
+            <span style="font-size: 12px; font-weight: 700; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(vmName)}</span>
           </div>
-          <div style="font-size: 11.5px; color: #94a3b8; padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">当前动作: 等待后端状态同步…</div>
+          <div style="font-size: 11.5px; color: var(--text-muted); padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">当前动作: 等待后端状态同步…</div>
         </div>
       `;
     }
 
-    const toneColor = YDPC_TONE_COLORS[view.tone] || '#64748b';
+    const toneColor = YDPC_TONE_COLORS[view.tone] || 'var(--text-muted)';
     const dot = YDPC_TONE_DOTS[view.tone] || '⚪';
 
     // 周期文本
@@ -592,12 +1403,12 @@ function buildYdpcVmMonitorHtml(acc) {
     if (view.running && view.keepaliveOn && view.nextDueAt > 0) {
       const remainSec = (view.nextDueAt - Date.now()) / 1000;
       nextText = remainSec <= 0
-        ? ' · <b style="color: #0284c7;">即将巡检</b>'
-        : ` · 距下次 <b style="color: #0f172a;">${formatYdpcRemainText(remainSec)}</b>`;
+        ? ' · <b style="color: var(--accent);">即将巡检</b>'
+        : ` · 距下次 <b style="color: var(--text-main);">${formatYdpcRemainText(remainSec)}</b>`;
     }
 
     const timeLine = view.lastKeepAliveText
-      ? `上次保活: <b style="color: #0f172a;">${escapeHtml(view.lastKeepAliveText)}</b> · 周期: <b>${intervalText}</b>${nextText}`
+      ? `上次保活: <b style="color: var(--text-main);">${escapeHtml(view.lastKeepAliveText)}</b> · 周期: <b>${intervalText}</b>${nextText}`
       : `周期: <b>${intervalText}</b>${nextText}`;
 
     const actionLine = view.lastActionText
@@ -620,14 +1431,14 @@ function buildYdpcVmMonitorHtml(acc) {
       <div class="vm-mon-row" id="vm-mon-${acc.id}-${escapeHtml(usid)}" style="display: flex; flex-direction: column; gap: 2px; padding: 5px 0; border-top: 1px dashed var(--border);">
         <div style="display: flex; align-items: baseline; gap: 5px; overflow: hidden; white-space: nowrap; min-width: 0;">
           <span style="flex-shrink: 0;">${dot}</span>
-          <span style="font-size: 12px; font-weight: 700; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(vmName)}</span>
+          <span style="font-size: 12px; font-weight: 700; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(vmName)}</span>
         </div>
         <div style="display: flex; align-items: baseline; gap: 4px; overflow: hidden; white-space: nowrap; min-width: 0; padding-left: 16px;">
-          <span style="flex-shrink: 0; font-size: 11.5px; color: #64748b;">当前动作:</span>
+          <span style="flex-shrink: 0; font-size: 11.5px; color: var(--text-muted);">当前动作:</span>
           <span title="${escapeHtml(view.actionText || '')}" style="font-size: 11.5px; color: ${toneColor}; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(view.actionText || '待命中')}</span>
         </div>
-        <div title="${escapeHtml(timeLineFull)}" style="font-size: 11.5px; color: #475569; padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${timeLine}${actionLine ? ' · ' + actionLine : ''}</div>
-        ${view.hintText ? `<div style="font-size: 11px; color: #94a3b8; padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(view.hintText)}</div>` : ''}
+        <div title="${escapeHtml(timeLineFull)}" style="font-size: 11.5px; color: var(--text-secondary); padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${timeLine}${actionLine ? ' · ' + actionLine : ''}</div>
+        ${view.hintText ? `<div style="font-size: 11px; color: var(--text-muted); padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(view.hintText)}</div>` : ''}
       </div>
     `;
   }).join('');
@@ -645,17 +1456,17 @@ function buildYdpcVmMonitorHtml(acc) {
 // 视图数据一律来自后端下发的 desktop.keepAliveView（前端不臆造状态）。
 // ====================================================
 const ECLOUD_TONE_COLORS = {
-  ok: '#16a34a',     // 探针通过（与移动爱家 ok 同色 —— 用户 2026-09-24：三平台「当前动作」文字颜色要一致）
-  idle: '#0284c7',   // 等待/即将巡检
-  warn: '#d97706',   // 需注意（如周期未到但上次异常）
-  off: '#94a3b8',    // 未参与/已关闭
-  error: '#dc2626',  // 异常
+  ok: 'var(--success)',     // 探针通过（与移动爱家 ok 同色 —— 用户 2026-09-24：三平台「当前动作」文字颜色要一致）
+  idle: 'var(--accent)',   // 等待/即将巡检
+  warn: 'var(--warning)',   // 需注意（如周期未到但上次异常）
+  off: 'var(--text-muted)',    // 未参与/已关闭
+  error: 'var(--danger)',  // 异常
   unknown: '#7c3aed' // 尚未判定
 };
 const ECLOUD_TONE_DOTS = {
   ok: '🟢', idle: '🔵', warn: '🟠', off: '⚪', error: '🔴', unknown: '🟣'
 };
-// 【2026-09-24 用户要求·第二轮】移动公众的账号头像原先单独覆写品牌色（旧紫 #7c3aed → 后改 #0369a1），
+// 【2026-09-24 用户要求·第二轮】移动公众的账号头像原先单独覆写品牌色（旧紫 #7c3aed → 后改 var(--accent)），
 // 而另两平台头像都沿用 style.css 的 .account-avatar 默认浅色 → 被用户判为「搞特殊」。
 // 现**不再覆写**：三平台头像统一走 .account-avatar 默认样式（原用于头像的那个强调色常量已一并移除）。
 
@@ -709,15 +1520,15 @@ function buildEcloudDesktopMonitorHtml(acc) {
         <div class="ec-mon-row" style="display: flex; flex-direction: column; gap: 2px; padding: 5px 0; border-top: 1px dashed var(--border);">
           <div style="display: flex; align-items: baseline; gap: 5px; overflow: hidden; white-space: nowrap; min-width: 0;">
             <span style="flex-shrink: 0;">🟣</span>
-            <span style="font-size: 12px; font-weight: 700; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(name)}</span>
+            <span style="font-size: 12px; font-weight: 700; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(name)}</span>
           </div>
-          <div style="font-size: 11.5px; color: #94a3b8; padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">当前动作: 等待后端状态同步…</div>
+          <div style="font-size: 11.5px; color: var(--text-muted); padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">当前动作: 等待后端状态同步…</div>
         </div>
       `;
     }
 
     const tone = ecloudViewTone(view);
-    const toneColor = ECLOUD_TONE_COLORS[tone] || '#64748b';
+    const toneColor = ECLOUD_TONE_COLORS[tone] || 'var(--text-muted)';
     const dot = ECLOUD_TONE_DOTS[tone] || '⚪';
 
     const intervalSec = parseInt(view.intervalSec) || 300;
@@ -727,12 +1538,12 @@ function buildEcloudDesktopMonitorHtml(acc) {
     let nextText = '';
     if (view.enabled && view.elapsedSec > 0 && view.remainSec >= 0) {
       nextText = view.remainSec <= 0
-        ? ' · <b style="color: #0284c7;">即将巡检</b>'
-        : ` · 距下次 <b style="color: #0f172a;">${formatEcloudRemainText(view.remainSec)}</b>`;
+        ? ' · <b style="color: var(--accent);">即将巡检</b>'
+        : ` · 距下次 <b style="color: var(--text-main);">${formatEcloudRemainText(view.remainSec)}</b>`;
     }
 
     const lastText = view.elapsedSec > 0
-      ? `上次保活: <b style="color: #0f172a;">${formatEcloudRemainText(view.elapsedSec)}前</b> · 周期: <b>${intervalText}</b>${nextText}`
+      ? `上次保活: <b style="color: var(--text-main);">${formatEcloudRemainText(view.elapsedSec)}前</b> · 周期: <b>${intervalText}</b>${nextText}`
       : `周期: <b>${intervalText}</b>${nextText}`;
 
     const actionText = (view.lastAction && view.lastAction.text) || (view.enabled ? '待巡检' : (view.disabledReason || '未参与巡检'));
@@ -750,14 +1561,14 @@ function buildEcloudDesktopMonitorHtml(acc) {
       <div class="ec-mon-row" id="ec-mon-${acc.id}-${escapeHtml(iid)}" style="display: flex; flex-direction: column; gap: 2px; padding: 5px 0; border-top: 1px dashed var(--border);">
         <div style="display: flex; align-items: baseline; gap: 5px; overflow: hidden; white-space: nowrap; min-width: 0;">
           <span style="flex-shrink: 0;">${dot}</span>
-          <span style="font-size: 12px; font-weight: 700; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(name)}</span>
+          <span style="font-size: 12px; font-weight: 700; color: var(--text-main); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(name)}</span>
         </div>
         <div style="display: flex; align-items: baseline; gap: 4px; overflow: hidden; white-space: nowrap; min-width: 0; padding-left: 16px;">
-          <span style="flex-shrink: 0; font-size: 11.5px; color: #64748b;">当前动作:</span>
+          <span style="flex-shrink: 0; font-size: 11.5px; color: var(--text-muted);">当前动作:</span>
           <span title="${escapeHtml(actionText)}" style="font-size: 11.5px; color: ${toneColor}; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(actionText)}</span>
         </div>
-        <div title="${escapeHtml(lastTextFull)}" style="font-size: 11.5px; color: #475569; padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${lastText}${view.uptime ? ` · 在线时长: <b>${escapeHtml(String(view.uptime))}</b>` : ''}</div>
-        <div title="instanceId: ${escapeHtml(iid)}" style="font-size: 11px; color: #94a3b8; padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">instanceId: ${escapeHtml(iid)}</div>
+        <div title="${escapeHtml(lastTextFull)}" style="font-size: 11.5px; color: var(--text-secondary); padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${lastText}${view.uptime ? ` · 在线时长: <b>${escapeHtml(String(view.uptime))}</b>` : ''}</div>
+        <div title="instanceId: ${escapeHtml(iid)}" style="font-size: 11px; color: var(--text-muted); padding-left: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">instanceId: ${escapeHtml(iid)}</div>
       </div>
     `;
   }).join('');
@@ -767,10 +1578,17 @@ function buildEcloudDesktopMonitorHtml(acc) {
 function buildAccountCardElement(acc, slotIndex) {
   const card = document.createElement("div");
   card.className = "account-card";
+  card.dataset.platform = acc.platform || "ctyun";
   card.id = `acc-card-${acc.id}`;
   card.dataset.accId = acc.id;
   card.dataset.slot = slotIndex;
   card.draggable = true;
+
+  // 会员未覆盖该平台（到期/降级）：整卡冻结，操作区置灰。服务端仍是最终拦截方。
+  if (acc.access && acc.access.allowed === false) {
+    card.classList.add('account-card-frozen');
+    card.dataset.frozenReason = acc.access.reason || '当前会员等级不支持该平台';
+  }
 
   // 绑定 HTML5 原生无损拖拽事件
   card.addEventListener("dragstart", handleCardDragStart);
@@ -789,6 +1607,465 @@ function buildAccountCardElement(acc, slotIndex) {
   const isEditingThis = (activeEditingAccId === acc.id);
   const f = acc.features || {};
   const m = acc.liveMetrics || {};
+  const redeemError = String(acc.stats?.lastRedeemError || '');
+  const redeemLastDate = String(acc.stats?.lastRedeemDate || acc.redeemConfig?.lastRedeemDate || '').slice(0, 10);
+  const redeemBadge = acc.redeemConfig?.enabled
+    ? (redeemError ? '<b style="color:var(--danger)">异常</b>' : '<b style="color:var(--success)">已开</b>')
+    : '未开';
+  const redeemTitle = redeemError
+    ? `上次执行失败: ${redeemError}`
+    : (redeemLastDate ? `上次成功: ${redeemLastDate}` : '尚未执行自动兑换');
+
+  // ================= TeleAgent 卡片 =================
+  // 只展示协议驱动真实上报的状态；不臆造“在线”。
+  if (acc.platform === 'teleagent') {
+    const ch = m.channels || {};
+    const chRow = [['MAIN', '主通道'], ['DISPLAY', '画面'], ['INPUTS', '输入']].map(([key, label]) => {
+      const item = ch[key] || {};
+      const dot = item.ready ? '🟢' : '⚪';
+      const hb = Number(item.heartbeats || 0);
+      return `<span style="display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:${item.ready ? 'var(--success)' : 'var(--text-muted)'};">${dot}${label}${hb ? `·${hb}` : ''}</span>`;
+    }).join('');
+
+    const autoLogin = acc.hasPassword === true;
+    const stateText = m.status === 'online'
+      ? (m.mode === 'http' ? '管理面心跳正常' : '会话在线')
+      : m.status === 'yield'
+        ? '让位中'
+        : m.status === 'auth_required'
+          ? (autoLogin ? '自动登录续期中' : 'Token 失效')
+          : m.status === 'starting'
+            ? '建立会话中'
+            : m.status === 'error'
+              ? '重试等待中'
+              : '已停止';
+    const stateColor = m.status === 'online'
+      ? 'var(--success)'
+      : ((m.status === 'error' || (m.status === 'auth_required' && !autoLogin)) ? 'var(--danger)' : 'var(--warning)');
+    const yieldText = m.yieldUntil && m.yieldUntil > Date.now()
+      ? `约 ${Math.max(1, Math.ceil((m.yieldUntil - Date.now()) / 60000))} 分钟后重连`
+      : '';
+    const modeText = m.mode === 'http' ? '仅管理面' : (m.mode === 'pulse' ? '脉冲会话' : '会话保活');
+
+    card.innerHTML = `
+      <div class="card-top">
+        <div class="account-main-info">
+          <div class="account-avatar" style="background:#e0f2fe;color:#0e7490;">🤖</div>
+          <div class="account-name-block">
+            <div class="account-name-row">
+              <span class="account-name-text" onclick="editAccount('${acc.id}')" title="点击编辑">
+                <span class="name-label">${escapeHtml(displayName)}</span>
+                <span class="name-edit-icon">✏️</span>
+              </span>
+            </div>
+            <div class="account-phone">
+              <span>${fullPhone || 'TeleAgent'}</span>
+              <span class="badge" style="background:#ecfeff;color:#0e7490;border:1px solid #a5f3fc;">TeleAgent</span>
+            </div>
+          </div>
+        </div>
+        <div style="display: flex; gap: 4px; align-items: center; flex-shrink: 0;">
+          <button class="btn btn-sm" onclick="editAccount('${acc.id}')" title="编辑账号 / 更新 Token">✏️</button>
+          <button class="btn btn-sm btn-danger" onclick="deleteAccount('${acc.id}')" title="删除账号">🗑️</button>
+        </div>
+      </div>
+
+      <div style="background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12px; display:flex; flex-direction:column; gap:6px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+          <span style="color: var(--accent); font-weight: 700;">📡 TeleAgent 保活</span>
+          <span style="color:${stateColor}; font-weight: 700;">${stateText}</span>
+        </div>
+        <div style="display:flex; justify-content:space-between; gap:8px; color: var(--text-secondary);">
+          <span>实例: <b style="color:var(--text-main);">${escapeHtml(String(m.instanceId || acc.instanceId || '未绑定'))}</b></span>
+          <span>${escapeHtml(m.instanceStatusText || '')}</span>
+        </div>
+        <div style="display:flex; justify-content:space-between; gap:8px; color: var(--text-secondary);">
+          <span>模式: <b>${modeText}</b> · 输入 ACK: <b>${m.inputsAck || 0}</b></span>
+          <span>周期: <b>${Math.round((m.intervalSec || acc.keepaliveInterval || 300) / 60)} 分钟</b></span>
+        </div>
+        <div style="display:flex; gap:10px; flex-wrap:wrap; padding-top:2px; border-top:1px dashed var(--border);">
+          ${m.mode === 'http' ? '<span style="font-size:11.5px;color:var(--text-muted);">仅管理面模式不建立 CLINK 会话</span>' : chRow}
+        </div>
+        <div id="acc-ta-hb-text-${acc.id}" style="color: var(--text-muted); font-size: 11.5px; line-height:1.5; overflow:hidden; text-overflow:ellipsis;">
+          ${escapeHtml(m.lastHeartbeatResult || '等待保活启动')}${yieldText && m.status !== 'yield' ? `（${yieldText}）` : ''}
+        </div>
+        ${m.lastError ? `<div style="color:var(--danger); font-size:11.5px; overflow:hidden; text-overflow:ellipsis;" title="${escapeHtml(m.lastError)}">${escapeHtml(m.lastError)}</div>` : ''}
+      </div>
+
+      <details class="features-box" ${isDetailsOpen(acc.id, 'features-ta') ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'features-ta', this.open)">
+        <summary style="cursor:pointer; font-size:12.5px; font-weight:700; color:var(--text-secondary);">
+          ⚙️ 保活设置
+        </summary>
+        <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">
+          <div class="feature-row">
+            <span>📡 启用 TeleAgent 保活</span>
+            <label class="switch">
+              <input type="checkbox" ${f.keepAlive !== false ? 'checked' : ''} onchange="toggleFeature('${acc.id}', 'keepAlive', this.checked)">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="feature-row">
+            <span>被踢后等待</span>
+            <span style="font-size:12px;color:var(--text-muted);">${Math.round((m.kickWaitSec || acc.kickWaitSec || 1800) / 60)} 分钟</span>
+          </div>
+        </div>
+      </details>
+
+      <div class="card-actions">
+        <div class="card-action-tools">
+          <button class="btn btn-tool" onclick="openTeleAgentDesktop('${acc.id}')" title="打开云电脑入口（保活会先让位）">🖥️ 打开云电脑</button>
+          <button class="btn btn-tool" onclick="reconnectTeleAgent('${acc.id}')" title="清除让位/避让，立即重连">${m.status === 'yield' ? '✅ 恢复保活' : '🔌 立即重连'}</button>
+          ${acc.hasPassword ? `<button class="btn btn-tool" onclick="reloginTeleAgent('${acc.id}')" title="立即用保存的账号密码换取新 Token">🔑 账号密码登录</button>` : ''}
+          <button class="btn btn-tool" onclick="openPowerModal('${acc.id}')" title="启动 / 重启实例">⚡ 电源管理</button>
+        </div>
+      </div>
+    `;
+    return card;
+  }
+
+  if (acc.platform === 'cloudphone') {
+    const lifecycleMode = acc.lifecycleMode || 'continuous';
+    const probe = acc.probe || null;
+    const probeMode = isCloudphoneCoordinatorMode(lifecycleMode);
+    const nativeMode = lifecycleMode === 'native';
+    const probeLastSweep = Number(probe?.lastSweepAt || 0);
+    const probeNextSweep = Number(probe?.nextSweepAt || 0);
+    const probeNextCountdown = probeNextSweep
+      ? Math.max(0, Math.round((probeNextSweep - Date.now()) / 1000))
+      : 0;
+    const probeNextText = probeNextSweep
+      ? (probeNextCountdown > 0
+        ? `${Math.floor(probeNextCountdown / 3600)}h ${Math.floor((probeNextCountdown % 3600) / 60)}m 后`
+        : '即将开始')
+      : '等待首次重进';
+    const probeLastText = probeLastSweep ? new Date(probeLastSweep).toLocaleString() : '暂无';
+    const probeResultText = probe?.lastResult === 'ok' ? '成功'
+      : probe?.lastResult === 'partial' ? '部分失败'
+      : probe?.lastResult === 'failed' ? '失败'
+      : probe?.lastResult === 'blocked' ? '已暂停'
+      : '暂无';
+    const probeProgressText = probe ? `${Number(probe.batchDone || 0)}/${Number(probe.batchTotal || 0)}` : '0/0';
+    const probeDue = Number(probe?.dueCount || 0);
+    const probeTotal = Number(probe?.totalCount || 0);
+    const probeOverdue = Number(probe?.overdueCount || 0);
+    const probeStuck = Number(probe?.stuckCount || 0);
+    const probeBlocked = probe?.blocked || '';
+    // 重进间隔：账号级设置，每台手机仍按自己的上次重进时间独立计时。
+    const configuredReentrySec = parseInt(acc.configuredReentryIntervalSec, 10) || 0;
+    const effectiveReentrySec = Number(probe?.intervalSec || acc.reentryIntervalSec || 3600) || 3600;
+    const reentryMinutes = Math.max(1, Math.round(effectiveReentrySec / 60));
+    const sessionState = m.sessionState || acc.sessionState || 'stopped';
+    const sessionMessage = m.sessionMessage || acc.sessionMessage
+      || (nativeMode ? '原生 API 保活待命' : '原生保活未开启');
+    const connected = sessionState === 'websocket_active';
+    const cloudphoneStateLabels = {
+      websocket_active: '连接活跃',
+      websocket_idle: '已连接（空闲）',
+      instance_ready: '已进入云手机',
+      iframe_loaded: '画面已加载',
+      login_required: '等待登录',
+      native_idle: '原生待命',
+      native_ready: '原生就绪',
+      native_probing: '原生重进中',
+      native_error: '原生异常',
+      starting: '启动中',
+      stopping: '停止中',
+      stopped: '已停止',
+      error: '错误',
+      restarting: '重启中',
+      restoring_session: '恢复会话中',
+      recovering: '恢复中',
+      unknown: '未知状态'
+    };
+    const sessionStateLabel = cloudphoneStateLabels[sessionState] || '未知状态';
+    const hasSavedSession = m.hasSavedSession === true || acc.hasSavedSession === true;
+    const phoneId = m.phoneId || acc.phoneId || '';
+    const phones = Array.isArray(acc.phones) ? acc.phones : (Array.isArray(m.phones) ? m.phones : []);
+    const activePhoneId = acc.activePhoneId || phoneId || '';
+    const activePhone = phones.find(p => String(p.phoneId) === String(activePhoneId)) || null;
+    const activeSpecName = activePhone?.specification?.name || '';
+    const versionParts = [];
+    if (activePhone?.phoneName) versionParts.push(activePhone.phoneName);
+    if (activeSpecName && !String(activePhone?.phoneName || '').includes(activeSpecName)) versionParts.push(activeSpecName);
+    if (activePhone?.setMeal?.title) versionParts.push(activePhone.setMeal.title);
+    const versionText = versionParts.join(' · ');
+    // 浏览器保活（轮换 / 巡检 / 独立重进）界面已隐藏，不再读取对应的运行参数。
+    const phoneStatus = m.phoneStatus || acc.phoneStatus || 'unknown';
+    // 优先使用每台手机的平台状态（native 的 prepareProgress / 浏览器 WS），
+    // 多台时只要有任意一台开机就显示“开机运行中”，全部关机才显示“云机已关机”。
+    // 没有平台状态时再回退到账号级 phoneStatus。
+    const powerStates = (Array.isArray(phones) ? phones : []).map(p => p.powerState || 'unknown');
+    const runningPowerCount = powerStates.filter(state => state === 'running').length;
+    const stoppedPowerCount = powerStates.filter(state => state === 'stopped').length;
+    const activePowerState = runningPowerCount > 0
+      ? 'running'
+      : (powerStates.length > 0 && stoppedPowerCount === powerStates.length
+        ? 'stopped'
+        : ((activePhone && activePhone.powerState)
+          || (phoneStatus === 'running' ? 'running' : (phoneStatus === 'offline' ? 'stopped' : 'unknown'))));
+    const phoneStatusText = activePowerState === 'running'
+      ? '开机运行中'
+      : (activePowerState === 'stopped' ? '云机已关机' : '状态未知');
+    const phoneStatusClass = activePowerState === 'running'
+      ? 'badge-online'
+      : (activePowerState === 'stopped' ? 'badge-offline' : '');
+    const powerStateTitle = powerStates.length
+      ? `最近探针：${runningPowerCount}/${powerStates.length} 台开机`
+      : '';
+    const lastActivity = m.lastSocketActivity || acc.lastSocketActivity;
+    const vncUrl = buildVncUrl(acc);
+    const badgeClass = connected ? 'badge-online' : (sessionState === 'error' ? 'badge-offline' : '');
+    const activityText = lastActivity ? new Date(lastActivity * 1000).toLocaleString() : '暂无连接活动';
+
+    const isKeepAliveOn = f.keepAlive !== false;
+    const keepText = isKeepAliveOn ? '开' : '关';
+    const keepClass = isKeepAliveOn ? 'pill-on-keepalive' : 'pill-off-keepalive';
+    const nativePillClass = nativeMode ? 'pill-on-keepalive' : 'pill-off-keepalive';
+    const reentryOptionsHtml = `
+      <option value="" ${configuredReentrySec ? '' : 'selected'}>⏱️继承默认（${reentryMinutes}分钟）</option>
+      <option value="60" ${configuredReentrySec === 60 ? 'selected' : ''}>⏱️1分钟</option>
+      ${(nativeMode || configuredReentrySec === 180) ? `<option value="180" ${configuredReentrySec === 180 ? 'selected' : ''}>⏱️3分钟</option>` : ''}
+      <option value="300" ${configuredReentrySec === 300 ? 'selected' : ''}>⏱️5分钟</option>
+      <option value="600" ${configuredReentrySec === 600 ? 'selected' : ''}>⏱️10分钟</option>
+      <option value="1800" ${configuredReentrySec === 1800 ? 'selected' : ''}>⏱️30分钟</option>
+      <option value="3600" ${configuredReentrySec === 3600 ? 'selected' : ''}>⏱️60分钟</option>`;
+    const reentrySelectHtml = `<select class="pill-select" onchange="changeCloudphoneReentryInterval('${acc.id}', this.value)" title="账号级重进间隔；每台按自己的上次探针独立计时">${reentryOptionsHtml}</select>`;
+
+    // 名下云手机：沿用移动爱家 / 移动云电脑的 vm-device-item + pill 控件样式。
+    // 按用户要求不再渲染查看/开机/重启/关机按钮，只保留状态与保活参数。
+    const deviceRowsHtml = phones.map(p => {
+      const pid = String(p.phoneId || '').replace(/[^A-Za-z0-9_-]/g, '');
+      if (!pid) return '';
+      const isPrimary = pid === String(activePhoneId);
+      const phoneName = p.phoneName || pid;
+      const spec = p.specification?.name || '';
+      const meal = p.setMeal?.title || '';
+      // 型号：优先规格+套餐；列表尚未补齐时用手机名兜底，保证 phoneId 后一定有型号。
+      const modelParts = [spec, meal].filter(Boolean);
+      const modelText = modelParts.length ? modelParts.join(' · ') : phoneName;
+      const attrs = (p.attributes || []).map(a => a.value).filter(Boolean).slice(0, 3).join(' · ');
+      const powerState = p.powerState || 'unknown';
+      const powerLabel = powerState === 'running'
+        ? '开机运行中'
+        : (powerState === 'stopped' ? '云机已关机' : '状态未知');
+      const powerClass = powerState === 'running'
+        ? 'badge-online'
+        : (powerState === 'stopped' ? 'badge-offline' : '');
+      // 平台运行中但 H5 画面长期进不去：单独标记，避免被误认为“云机已关机”。
+      const streamStuck = p.probe && p.probe.streamStuck === true;
+      const platformUpdating = p.probe && p.probe.updating === true;
+      const platformTypeArg = String(p.platformType || '1').replace(/[^0-9]/g, '') || '1';
+      const trial = String(p.orderType || '').toUpperCase() === 'TRY';
+      const endText = p.endTime ? String(p.endTime).slice(0, 10) : '';
+      const planText = trial ? '试用' : (endText ? `有效期 ${endText}` : '');
+      const planColor = trial ? 'var(--warning)' : 'var(--success)';
+      return `
+        <div class="vm-device-item" id="cp-item-${acc.id}-${pid}">
+          <div class="vm-device-header">
+            <div style="display: flex; flex-direction: column; min-width: 0; flex: 1;">
+              <div style="display: flex; align-items: center; gap: 6px; min-width: 0;">
+                <span style="color: var(--text-main); font-weight: 700; min-width: 0; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;">${escapeHtml(phoneName)}</span>
+                ${isPrimary ? '<span class="badge" style="font-size:9.5px;padding:0 5px;line-height:1.3;">当前</span>' : ''}
+              </div>
+            </div>
+            <div style="display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex-shrink: 0; flex-wrap: wrap;">
+              <span class="badge ${powerClass}">${powerLabel}</span>
+              ${platformUpdating ? '<span class="badge badge-warning" title="平台正在更新/升级云手机，完成后会自动复查">云机更新中</span>' : (streamStuck ? '<span class="badge badge-offline" title="平台仍在运行，但 H5 画面长期无法进入">画面卡死</span>' : '')}
+              ${planText ? `<span style="font-size: 11.5px; font-weight: 600; color: ${planColor};">${escapeHtml(planText)}</span>` : ''}
+              <button class="btn btn-sm btn-primary" style="padding: 2px 7px; font-size: 11px; flex-shrink: 0; white-space: nowrap;" onclick="launchCloudphoneWebView('${acc.id}', '${pid}')" title="在新窗口打开云手机实时画面并操作">🚀 打开</button>
+              <button class="btn btn-sm" style="padding: 2px 7px; font-size: 11px; flex-shrink: 0; white-space: nowrap;" onclick="cloudphonePower('${acc.id}', 'reboot', '${pid}', '${platformTypeArg}')" title="人工重启云手机（需确认，不会自动执行）">🔄 重启</button>
+            </div>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; font-size: 11px; color: var(--text-muted); line-height: 1.5;">
+            <span style="min-width: 0; word-break: break-all;">phoneId: ${escapeHtml(pid)}${modelText ? ` · ${escapeHtml(modelText)}` : ''}${attrs ? ` · ${escapeHtml(attrs)}` : ''}</span>
+          </div>
+          <div class="vm-device-footer">
+            <div class="pill-btn-group">
+              <span class="pill-toggle-btn ${keepClass}" title="保活总开关状态">⚡保活: ${keepText}</span>
+              ${probeMode ? reentrySelectHtml : ''}
+              <button type="button" class="pill-toggle-btn ${nativePillClass}" onclick="changeCloudphoneNativeKeepalive('${acc.id}', ${nativeMode ? 'false' : 'true'})" title="账号级原生 API 保活，影响该账号下所有云手机">🧠原生: ${nativeMode ? '开' : '关'}</button>
+            </div>
+          </div>
+        </div>`;
+    }).join('');
+
+    // 监视区：逐台展示当前动作、上次探针、周期、下次到期与最近结果。
+    const monitorRowsHtml = phones.map(p => {
+      const pid = String(p.phoneId || '').replace(/[^A-Za-z0-9_-]/g, '');
+      if (!pid) return '';
+      const phoneName = p.phoneName || pid;
+      const probe = p.probe || null;
+      const powerState = p.powerState || 'unknown';
+      let action = '未运行';
+      let actionColor = 'var(--text-muted)';
+      if (nativeMode) {
+        if (probe?.updating) { action = '云机更新中，等待平台完成'; actionColor = 'var(--warning)'; }
+        else if (powerState === 'running') { action = '原生 API 保活中'; actionColor = 'var(--success)'; }
+        else if (powerState === 'stopped') { action = '已关机，等待下次拉起'; actionColor = 'var(--warning)'; }
+        else { action = '等待首次探针'; }
+      } else if (sessionState === 'login_required') {
+        action = '需要重新登录';
+        actionColor = 'var(--warning)';
+      } else {
+        action = '未启用原生保活';
+        actionColor = 'var(--warning)';
+      }
+      const lastProbeText = probe?.lastProbeAt
+        ? new Date(probe.lastProbeAt).toLocaleString('zh-CN', { hour12: false })
+        : '暂无';
+      const nextAt = Number(probe?.nextProbeAt || 0);
+      const nextText = nextAt
+        ? (nextAt <= Date.now() ? '即将开始' : `${Math.max(1, Math.round((nextAt - Date.now()) / 60000))} 分钟后`)
+        : '等待首次探针';
+      const recovered = String(probe?.progressBeforePrepare) === '1';
+      // 浏览器保活已隐藏：非原生账号不再展示浏览器探针结果。
+      const probeLabel = !nativeMode
+        ? '未启用原生保活'
+        : (probe?.platformConfirmed ? '平台已确认' : (probe?.lastAttemptAt ? '平台未确认' : '未探针'));
+      const tokenText = p.tokenReady
+        ? `token 已记录${p.tokenCapturedAt ? ' ' + new Date(p.tokenCapturedAt).toLocaleTimeString() : ''}`
+        : '';
+      const probeMessage = probe?.message ? escapeHtml(probe.message) : '';
+      const lastVisitedText = p.lastVisitedAt
+        ? `上次进入 ${new Date(p.lastVisitedAt * 1000).toLocaleTimeString()}`
+        : '';
+      return `
+        <div style="border-bottom: 1px dashed var(--border); padding: 6px 0;">
+          <div style="font-size: 12px; font-weight: 600; color: var(--text-main);">${escapeHtml(phoneName)}</div>
+          <div style="font-size: 11.5px; color: var(--text-secondary); display: flex; gap: 10px; flex-wrap: wrap;">
+            <span>当前动作：<b style="color: ${actionColor};">${action}</b></span>
+            <span>上次探针：${lastProbeText}</span>
+            <span>周期：${reentryMinutes} 分钟</span>
+            <span>下次：${nextText}</span>
+          </div>
+          <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">
+            ${probeLabel}${tokenText ? ' · ' + tokenText : ''}${recovered ? ' · 上次检测到已关机，已原生 API 拉起' : ''}${lastVisitedText ? ' · ' + escapeHtml(lastVisitedText) : ''}${probeMessage ? ' · ' + probeMessage : ''}
+          </div>
+        </div>`;
+    }).join('');
+
+    // 【2026-10-31 用户要求】移动云手机隐藏浏览器保活，界面只呈现原生 API（Node 直连）状态。
+    const modeBadgeText = isKeepAliveOn
+      ? (nativeMode ? '🟢 原生 API 保活中' : '⚪ 原生保活未开启')
+      : '⚪ 全局保活已关闭';
+    const modeBadgeColor = isKeepAliveOn && nativeMode ? 'var(--success)' : 'var(--text-muted)';
+
+    const multiPhone = phones.length > 1;
+    const deviceListBody = `
+        <div style="display: flex; flex-direction: column; gap: 6px;">
+          ${deviceRowsHtml || '<div style="font-size: 12px; color: var(--text-muted); text-align: center; padding: 8px;">正在获取列表；请稍候或点下方「刷新列表」</div>'}
+        </div>`;
+    const deviceListHtml = multiPhone
+      ? `
+      <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;">
+        <details ${isDetailsOpen(acc.id, 'cp-phones-v2', true) ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'cp-phones-v2', this.open)">
+          <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12px; font-weight: 700; color: var(--text-secondary); gap: 8px; list-style: none; user-select: none;">
+            <span>📱 名下云手机 (${phones.length}台)</span>
+            <span style="display: flex; align-items: center; gap: 8px; font-weight: 600; color: ${modeBadgeColor};">
+              ${modeBadgeText}
+              <span style="font-size: 11px; color: var(--text-muted); font-weight: normal; white-space: nowrap;">点击收起/展开</span>
+            </span>
+          </summary>
+          <div style="margin-top: 6px;">${deviceListBody}</div>
+        </details>
+      </div>`
+      : `
+      <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;">
+        <div style="font-size: 12px; font-weight: 700; color: var(--text-secondary); margin-bottom: 6px; display: flex; justify-content: space-between; gap: 8px;">
+          <span>📱 名下云手机 (${phones.length}台)</span>
+          <span style="font-weight: 600; color: ${modeBadgeColor};">${modeBadgeText}</span>
+        </div>
+        ${deviceListBody}
+      </div>`;
+
+    const monitorDetailsHtml = `
+      <details class="features-box" ${isDetailsOpen(acc.id, 'cp-monitor-v2', true) ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'cp-monitor-v2', this.open)">
+        <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--text-secondary); user-select: none; gap: 6px;">
+          <span style="color: var(--accent); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">📱 云手机原生保活监视</span>
+          <span style="font-size: 11px; color: var(--text-muted); font-weight: normal; flex-shrink: 0; white-space: nowrap;">点击收起/展开</span>
+        </summary>
+        <div style="color: var(--text-secondary); line-height: 1.7; display: flex; flex-direction: column; gap: 3px;">
+          ${monitorRowsHtml || '<div style="font-size: 12px; color: var(--text-muted);">暂无名下云手机</div>'}
+          <div style="font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">账号汇总: <b style="color: var(--text-main);">${escapeHtml(sessionMessage)}</b> · 周期: <b>${reentryMinutes} 分钟</b></div>
+          <div style="font-size: 11px; color: var(--text-muted);">${escapeHtml(activityText)} · ${hasSavedSession ? '登录态已加密保存' : '首次登录后加密保存'}</div>
+          ${probeOverdue ? `<span class="badge badge-offline">${probeOverdue} 台超 20h</span>` : ''}
+          ${probeStuck ? `<span class="badge badge-offline">${probeStuck} 台持续失败需人工</span>` : ''}
+          ${probe?.paused ? '<span class="badge">已暂停（查看/登录中）</span>' : ''}
+          ${probeBlocked ? `<span class="badge badge-offline">${escapeHtml(probeBlocked === 'session_expired' ? '登录态失效，等待重新登录' : probeBlocked)}</span>` : ''}
+        </div>
+      </details>`;
+
+    const togglesHtml = `
+      <details class="features-box" ${isDetailsOpen(acc.id, 'cp-features-v4', true) ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'cp-features-v4', this.open)">
+        <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--text-secondary); user-select: none; gap: 6px;">
+          <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">⚙️ 原生保活开关<span class="badge" style="margin-left:6px;${nativeMode ? 'background:#ecfdf5;color:#166534;border:1px solid #bbf7d0;' : 'background:var(--bg-muted);color:var(--text-muted);border:1px solid var(--border);'}">${nativeMode ? '原生 API' : '未开启'}</span></span>
+          <span style="font-size: 11px; color: var(--text-muted); font-weight: normal; flex-shrink: 0; white-space: nowrap;">点击收起/展开</span>
+        </summary>
+        <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 8px;">
+          <div class="feature-row">
+            <span title="由 Node 直接调用平台接口做日常拉起；不常驻浏览器。登录/查看仍用浏览器。">🧠 原生 API 保活（Node 直连）</span>
+            <label class="switch">
+              <input type="checkbox" ${nativeMode ? 'checked' : ''} ${hasSavedSession ? '' : 'disabled'} onchange="changeCloudphoneNativeKeepalive('${acc.id}', this.checked)">
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="feature-row"><span>💓 探针周期</span><span style="font-size: 12px; font-weight: 600; color: var(--text-secondary);">${reentryMinutes} 分钟</span></div>
+          <div class="feature-row"><span>🔐 登录态</span><span style="font-size: 11.5px; color: ${hasSavedSession ? '#166534' : '#9a3412'};">${hasSavedSession ? '已加密保存' : '未登录'}</span></div>
+        </div>
+      </details>`;
+
+    // 【2026-10-31 用户要求】移动云手机隐藏浏览器保活：不再渲染浏览器保活设置面板
+    // （会话巡检间隔 / 轮换停留 / 独立重进），卡片只保留原生 API（Node 直连）开关。
+
+    const primaryActionHtml = probeMode
+      ? `<button class="btn btn-tool" onclick="triggerCloudphoneProbe('${acc.id}')" title="立即把该账号待重进的云手机加入队列">🔁 立即重进</button>`
+      : `<button class="btn btn-tool" onclick="reconnectCloudphone('${acc.id}')" title="无头重连，保留已保存的登录态；不会切换到有头浏览器">🔄 重连</button>`;
+
+    const actionsHtml = `
+      <div class="card-actions">
+        <div class="card-action-tools" style="grid-template-columns: repeat(auto-fit, minmax(80px, 1fr));">
+          ${primaryActionHtml}
+          <button class="btn btn-tool" onclick="refreshCloudphonePhones('${acc.id}')" title="重新拉取名下云手机列表">🔄 刷新列表</button>
+          <button class="btn btn-tool" onclick="launchCloudphoneSession('${acc.id}')" title="面板内短信重新登录；不会打开可见浏览器">📲 重新登录</button>
+        </div>
+      </div>`;
+
+    card.innerHTML = `
+      <div class="card-top">
+        <div class="account-main-info">
+          <div class="account-avatar" id="acc-avatar-${acc.id}">${escapeHtml((displayName || '云')[0].toUpperCase())}</div>
+          <div class="account-name-block">
+            <div class="account-name-row">
+              <span class="account-name-text ${isEditingThis ? 'hidden' : ''}" id="acc-name-text-${acc.id}" onclick="startInlineEditName('${acc.id}')" title="点击直接修改账号备注">
+                <span class="name-label" id="acc-name-val-${acc.id}">${escapeHtml(displayName)}</span>
+                <span class="name-edit-icon" title="点击直接修改备注">✏️</span>
+              </span>
+              <input type="text" class="inline-name-input ${isEditingThis ? '' : 'hidden'}" id="acc-name-input-${acc.id}" value="${escapeHtml(displayName)}" onkeydown="handleInlineNameKey(event, '${acc.id}')" onblur="saveInlineName('${acc.id}')" maxlength="30">
+            </div>
+            <div class="account-phone">
+              <span>${escapeHtml(acc.user || '')}</span>
+              <span class="badge" style="background:#ffedd5;color:#9a3412;border:1px solid #fed7aa;">移动云手机</span>
+              <span class="badge" style="background:${nativeMode ? '#ecfdf5' : 'var(--bg-muted)'};color:${nativeMode ? '#166534' : 'var(--text-muted)'};border:1px solid ${nativeMode ? '#bbf7d0' : 'var(--border)'};">${nativeMode ? '原生 API' : '原生保活未开'}</span>
+            </div>
+            <div style="margin-top: 4px; font-size: 11px; color: var(--text-secondary); display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+              <span class="badge ${phoneStatusClass}" title="${powerStateTitle}">${phoneStatusText}</span>
+              <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(sessionMessage)}</span>
+            </div>
+          </div>
+        </div>
+        <div style="display: flex; gap: 4px; align-items: center; flex-shrink: 0;">
+          <button class="btn btn-sm" onclick="startInlineEditName('${acc.id}')" title="修改账号备注">✏️</button>
+          <button class="btn btn-sm btn-danger" onclick="deleteAccount('${acc.id}')" title="删除云手机租户">🗑️</button>
+        </div>
+      </div>
+
+      ${deviceListHtml}
+      ${monitorDetailsHtml}
+      ${togglesHtml}
+      ${actionsHtml}
+    `;
+    return card;
+  }
 
   if (isEcloud) {
     // ====================================================
@@ -805,16 +2082,16 @@ function buildAccountCardElement(acc, slotIndex) {
 
     let ecMultiStatusBadge = '';
     if (isGlobalKeepAliveOff) {
-      ecMultiStatusBadge = `<span style="color: #94a3b8; font-weight: 600;">⚪ 全局保活已关闭</span>`;
+      ecMultiStatusBadge = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 全局保活已关闭</span>`;
     } else {
       const anyKeepOn = desktops.some(d => d.keepaliveEnabled !== false);
       const allKeepOn = desktops.every(d => d.keepaliveEnabled !== false);
       if (allKeepOn && desktops.length > 1) {
-        ecMultiStatusBadge = `<span style="color: #10b981; font-weight: 600;">🟢 全量多机保活已激活</span>`;
+        ecMultiStatusBadge = `<span style="color: var(--success); font-weight: 600;">🟢 全量多机保活已激活</span>`;
       } else if (anyKeepOn) {
-        ecMultiStatusBadge = `<span style="color: #0284c7; font-weight: 600;">🟡 按单机策略保活中</span>`;
+        ecMultiStatusBadge = `<span style="color: var(--accent); font-weight: 600;">🟡 按单机策略保活中</span>`;
       } else {
-        ecMultiStatusBadge = `<span style="color: #94a3b8; font-weight: 600;">⚪ 单机保活已全关</span>`;
+        ecMultiStatusBadge = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 单机保活已全关</span>`;
       }
     }
 
@@ -826,8 +2103,8 @@ function buildAccountCardElement(acc, slotIndex) {
     let desktopsHtml = '';
     if (desktops.length > 0) {
       desktopsHtml = `
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px;">
-          <div style="font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 6px; display: flex; justify-content: space-between;">
+        <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;">
+          <div style="font-size: 12px; font-weight: 700; color: var(--text-secondary); margin-bottom: 6px; display: flex; justify-content: space-between;">
             <span>🖥️ ${desktopsCountText}</span>
             <span id="acc-multi-status-${acc.id}">${ecMultiStatusBadge}</span>
           </div>
@@ -848,7 +2125,11 @@ function buildAccountCardElement(acc, slotIndex) {
                 ? `<span class="badge badge-online" title="依据：${escapeHtml(powerEvidence)}；平台原始 resourceStatus: ${statusRaw}">运行中</span>`
                 : (powerState === 'off'
                   ? `<span class="badge badge-offline" title="依据：${escapeHtml(powerEvidence)}；平台原始 resourceStatus: ${statusRaw}">已关机</span>`
-                  : `<span class="badge" style="background:#f1f5f9;color:#64748b;border:1px solid #cbd5e1;" title="尚未取到运行状态（getDesktopStatus 未返回）">状态未知</span>`);
+                  : `<span class="badge" style="background:var(--bg-muted);color:var(--text-muted);border:1px solid var(--border-strong);" title="尚未取到运行状态（getDesktopStatus 未返回）">状态未知</span>`);
+              const autoBootError = String((view && view.autoBootError) || '');
+              const autoBootFailBadge = (powerState === 'off' && autoBootError)
+                ? `<span class="badge badge-offline" title="自动开机失败：${escapeHtml(autoBootError)}">开机失败</span>`
+                : '';
 
               // instanceId 很长（CCA-<32hex>）且整行会被 ellipsis 截断 ⇒ 悬停用 title 给出完整文本
               const iidLineText = `instanceId: ${iid || '—'}`;
@@ -865,14 +2146,15 @@ function buildAccountCardElement(acc, slotIndex) {
                   <div class="vm-device-header">
                     <div style="display: flex; flex-direction: column; min-width: 0; flex: 1;">
                       <div style="display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap;">
-                        <span style="font-size: 12px; color: #0f172a; font-weight: 700; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;">${escapeHtml(d.machineName || '移动公众云电脑')}</span>
+                        <span style="font-size: 12px; color: var(--text-main); font-weight: 700; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;">${escapeHtml(d.machineName || '移动公众云电脑')}</span>
                         ${d.originCompanyCode ? `<span class="badge" style="background:#f0fdf4;color:#166534;border:1px solid #bbf7d0;font-size:9.5px;padding:0 5px;line-height:1.3;">${escapeHtml(d.originCompanyCode)}</span>` : ''}
                       </div>
                       <!-- instanceId 过长：整行省略号截断，鼠标悬停显示完整 ID -->
-                      <div title="${escapeHtml(iidLineText)}" style="font-size: 11px; color: #64748b; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(iidLineText)}</div>
+                      <div title="${escapeHtml(iidLineText)}" style="font-size: 11px; color: var(--text-muted); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${escapeHtml(iidLineText)}</div>
                     </div>
                     <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
                       ${powerBadge}
+                      ${autoBootFailBadge}
                     </div>
                   </div>
                   <div class="vm-device-footer">
@@ -901,7 +2183,7 @@ function buildAccountCardElement(acc, slotIndex) {
         </div>
       `;
     } else {
-      desktopsHtml = `<div style="font-size: 12px; color: var(--text-muted); text-align: center; padding: 8px; background:#f8fafc; border-radius:6px; border:1px solid #e2e8f0;">暂未拉取到名下云主机，点击下方「同步桌面」自动拉取</div>`;
+      desktopsHtml = `<div style="font-size: 12px; color: var(--text-muted); text-align: center; padding: 8px; background:var(--bg-muted); border-radius:6px; border:1px solid var(--border);">暂未拉取到名下云主机，点击下方「同步桌面」自动拉取</div>`;
     }
 
     // 【2026-09-25 用户要求·第七轮】本栏目已更名为「名下云主机」，与移动爱家列表标题统一口径
@@ -922,7 +2204,7 @@ function buildAccountCardElement(acc, slotIndex) {
             </div>
             <div class="account-phone">
               <span>${fullPhone}</span>
-              <span class="badge" style="background:#e0f2fe;color:#0369a1;border:1px solid #bae6fd;">移动公众</span>
+              <span class="badge" style="background:#e0f2fe;color:var(--accent);border:1px solid #bae6fd;">移动公众</span>
             </div>
           </div>
         </div>
@@ -943,15 +2225,15 @@ function buildAccountCardElement(acc, slotIndex) {
            否则会撞到"后缀必须删除"的反向断言）。删的只是**标题后缀文字**，
            "分层明细走日志流"这条事实与实现完全不变。 -->
       <details class="features-box" ${isDetailsOpen(acc.id, 'ec-monitor') ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'ec-monitor', this.open)">
-        <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: #334155; user-select: none; gap: 6px;">
-          <span style="color: #0369a1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">📡 移动公众 保活监视</span>
+        <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--text-secondary); user-select: none; gap: 6px;">
+          <span style="color: var(--accent); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">📡 移动公众 保活监视</span>
           <span style="font-size: 11px; color: var(--text-muted); font-weight: normal; flex-shrink: 0; white-space: nowrap;">点击收起/展开</span>
         </summary>
-        <div style="color: #475569; line-height: 1.7; display: flex; flex-direction: column; gap: 3px;">
+        <div style="color: var(--text-secondary); line-height: 1.7; display: flex; flex-direction: column; gap: 3px;">
           <div id="acc-ec-mon-actions-${acc.id}" style="display: flex; flex-direction: column;">
             ${buildEcloudDesktopMonitorHtml(acc)}
           </div>
-          <div id="acc-active-info-${acc.id}" style="font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">账号汇总: <b style="color: #0f172a;">${escapeHtml(m.lastHeartbeatResult || '保活巡检待命')}</b> · 周期: <b>${buildIntervalOverviewText(acc)}</b></div>
+          <div id="acc-active-info-${acc.id}" style="font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">账号汇总: <b style="color: var(--text-main);">${escapeHtml(m.lastHeartbeatResult || '保活巡检待命')}</b> · 周期: <b>${buildIntervalOverviewText(acc)}</b></div>
           <!-- 【2026-09-24 用户要求】原卡片底部的免责说明框已删除（卡片只留逐台状态）。
                口径前移到日志流：ecloud_client.js 的 _logLayerSummary() 每轮都会附带
                「说明: L1/L2 是 HTTP 层探针，成功不代表云电脑不会被关机」。 -->
@@ -959,8 +2241,8 @@ function buildAccountCardElement(acc, slotIndex) {
       </details>
 
       <!-- ⚙️ 分层自动化保活开关（独立于另两平台的分层命名） -->
-      <details class="features-box" ${isDetailsOpen(acc.id, 'features') ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'features', this.open)">
-        <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: #334155; user-select: none; gap: 6px;">
+      <details class="features-box" ${isDetailsOpen(acc.id, 'features-v4') ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'features-v4', this.open)">
+        <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--text-secondary); user-select: none; gap: 6px;">
           <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">⚙️ 分层自动化保活开关</span>
           <span style="font-size: 11px; color: var(--text-muted); font-weight: normal; flex-shrink: 0; white-space: nowrap;">点击收起/展开</span>
         </summary>
@@ -1020,8 +2302,12 @@ function buildAccountCardElement(acc, slotIndex) {
     // 📱 移动云电脑专属卡片呈现
     // ====================================================
     const typeBadge = acc.accountType === 'sub'
-      ? `<span class="badge" style="background:#f1f5f9;color:#475569;border:1px solid #cbd5e1;">独立子账号</span>`
-      : `<span class="badge" style="background:#fef3c7;color:#b45309;border:1px solid #fde68a;">和家亲主账号</span>`;
+      ? `<span class="badge" style="background:var(--bg-muted);color:var(--text-secondary);border:1px solid var(--border-strong);">独立子账号</span>`
+      : `<span class="badge" style="background:#fef3c7;color:var(--warning);border:1px solid #fde68a;">和家亲主账号</span>`;
+    const ydpcAuthBlocked = acc.stats?.ydpcAuthFatal === true && Number(acc.stats?.ydpcAuthBlockedUntil) > Date.now();
+    const ydpcAuthBadge = ydpcAuthBlocked
+      ? `<span class="badge badge-danger" style="cursor:pointer;" title="${escapeHtml(String(acc.stats?.lastYdpcAuthError || '需要重新验证'))}" onclick="editAccount('${acc.id}')">⚠️ SOHO 登录失效</span>`
+      : '';
 
     const vms = acc.vms || m.vms || [];
 
@@ -1049,7 +2335,7 @@ function buildAccountCardElement(acc, slotIndex) {
       ? 'background:#f0fdfa;color:#0f766e;border:1px solid #99f6e4;'
       : (_ydpcAllZte
         ? 'background:#f5f3ff;color:#6d28d9;border:1px solid #ddd6fe;'
-        : 'background:#f1f5f9;color:#64748b;border:1px solid #cbd5e1;');
+        : 'background:var(--bg-muted);color:var(--text-muted);border:1px solid var(--border-strong);');
     const _ydpcBaseNote = _ydpcAllScg
       ? 'SCG 数据面：裸 TCP → auth 包 → 同 socket 升 TLS → trunk 帧 + SPICE 通道认证（材料取自 firm-auth 的 scgIp/scAuthCode；无 cagIp / connectStr）'
       : (_ydpcAllZte
@@ -1065,16 +2351,16 @@ function buildAccountCardElement(acc, slotIndex) {
 
     let ydpcMultiStatusBadge = '';
     if (isGlobalKeepAliveOff) {
-      ydpcMultiStatusBadge = `<span style="color: #94a3b8; font-weight: 600;">⚪ 全局保活已关闭</span>`;
+      ydpcMultiStatusBadge = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 全局保活已关闭</span>`;
     } else {
       const anyKeepOn = vms.some(v => v.keepaliveEnabled !== false);
       const allKeepOn = vms.every(v => v.keepaliveEnabled !== false);
       if (allKeepOn && vms.length > 1) {
-        ydpcMultiStatusBadge = `<span style="color: #10b981; font-weight: 600;">🟢 全量多机保活已激活</span>`;
+        ydpcMultiStatusBadge = `<span style="color: var(--success); font-weight: 600;">🟢 全量多机保活已激活</span>`;
       } else if (anyKeepOn) {
-        ydpcMultiStatusBadge = `<span style="color: #0284c7; font-weight: 600;">🟡 按单机策略保活中</span>`;
+        ydpcMultiStatusBadge = `<span style="color: var(--accent); font-weight: 600;">🟡 按单机策略保活中</span>`;
       } else {
-        ydpcMultiStatusBadge = `<span style="color: #94a3b8; font-weight: 600;">⚪ 单机保活已全关</span>`;
+        ydpcMultiStatusBadge = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 单机保活已全关</span>`;
       }
     }
 
@@ -1082,8 +2368,8 @@ function buildAccountCardElement(acc, slotIndex) {
     if (vms.length > 0) {
 
       vmsHtml = `
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px;">
-          <div style="font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 6px; display: flex; justify-content: space-between;">
+        <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;">
+          <div style="font-size: 12px; font-weight: 700; color: var(--text-secondary); margin-bottom: 6px; display: flex; justify-content: space-between;">
             <span>🖥️ ${vmsCountText}</span>
             <span id="acc-multi-status-${acc.id}">${ydpcMultiStatusBadge}</span>
           </div>
@@ -1109,14 +2395,14 @@ function buildAccountCardElement(acc, slotIndex) {
                   <div class="vm-device-header">
                     <div style="display: flex; flex-direction: column; min-width: 0; flex: 1;">
                       <div style="display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap;">
-                        <span style="color: #0f172a; font-weight: 700; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;">${escapeHtml(vm.vmName || '移动云电脑')}</span>
+                        <span style="color: var(--text-main); font-weight: 700; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;">${escapeHtml(vm.vmName || '移动云电脑')}</span>
                         ${vm.vendorName ? `<span class="badge" style="background:#f0fdf4;color:#166534;border:1px solid #bbf7d0;font-size:9.5px;padding:0 5px;line-height:1.3;">${escapeHtml(vm.vendorName)}</span>` : ''}
                       </div>
-                      <span style="font-size: 11px; color: #64748b;">USID: ${usid}${specSuffix}</span>
+                      <span style="font-size: 11px; color: var(--text-muted);">USID: ${usid}${specSuffix}</span>
                     </div>
                     <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
                       <span class="badge ${isRunning ? 'badge-online' : 'badge-offline'}">${isRunning ? '运行中' : '已关机'}</span>
-                      <span style="font-size: 11.5px; font-weight: 600; color: ${vm.durationMode === 'limited' ? '#b45309' : '#059669'};">${vm.remainText || '♾️ 永久'}</span>
+                      <span style="font-size: 11.5px; font-weight: 600; color: ${vm.durationMode === 'limited' ? 'var(--warning)' : 'var(--success)'};">${vm.remainText || '♾️ 永久'}</span>
                     </div>
                   </div>
                   <div class="vm-device-footer">
@@ -1144,7 +2430,7 @@ function buildAccountCardElement(acc, slotIndex) {
         </div>
       `;
     } else {
-      vmsHtml = `<div style="font-size: 12px; color: var(--text-muted); text-align: center; padding: 8px; background:#f8fafc; border-radius:6px; border:1px solid #e2e8f0;">暂未拉取到名下云主机，点击下方心跳或握手自动同步</div>`;
+      vmsHtml = `<div style="font-size: 12px; color: var(--text-muted); text-align: center; padding: 8px; background:var(--bg-muted); border-radius:6px; border:1px solid var(--border);">暂未拉取到名下云主机，点击下方心跳或握手自动同步</div>`;
     }
 
     const primaryUsid = vms[0]?.userServiceId || '';
@@ -1163,8 +2449,9 @@ function buildAccountCardElement(acc, slotIndex) {
             </div>
             <div class="account-phone">
               <span>${fullPhone}</span>
-              <span class="badge" style="background:#e0f2fe;color:#0369a1;border:1px solid #bae6fd;">移动爱家</span>
+              <span class="badge" style="background:#e0f2fe;color:var(--accent);border:1px solid #bae6fd;">移动爱家</span>
               ${typeBadge}
+              ${ydpcAuthBadge}
             </div>
           </div>
         </div>
@@ -1180,24 +2467,24 @@ function buildAccountCardElement(acc, slotIndex) {
       <!-- 📡 移动云专属 CAG 握手与心跳监视 -->
       <!-- 【2026-09-24 用户要求·第三轮】账号级「保活在线」徽章已删除；本板块改为可点击收起/展开。 -->
       <details class="features-box" ${isDetailsOpen(acc.id, 'yd-monitor') ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'yd-monitor', this.open)">
-        <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: #334155; user-select: none; gap: 6px;">
-          <span style="color: #0369a1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${_ydpcAllScg ? '📡 移动爱家 SCG 数据面监视' : '📡 移动爱家 ZTEC 握手与心跳监视'}</span>
+        <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--text-secondary); user-select: none; gap: 6px;">
+          <span style="color: var(--accent); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">${_ydpcAllScg ? '📡 移动爱家 SCG 数据面监视' : '📡 移动爱家 ZTEC 握手与心跳监视'}</span>
           <span style="font-size: 11px; color: var(--text-muted); font-weight: normal; flex-shrink: 0; white-space: nowrap;">点击收起/展开</span>
         </summary>
-        <div style="color: #475569; line-height: 1.7; display: flex; flex-direction: column; gap: 3px;">
+        <div style="color: var(--text-secondary); line-height: 1.7; display: flex; flex-direction: column; gap: 3px;">
           <!-- 【2026-09-23 按主机维度】原先是单行账号级"当前动作"，多机（如ZTE样本主号下 2 台）
                状态不同时无法区分，且运行中时该文案永不刷新 → 长期停在「保活巡检待命中」。
                现改为逐台主机渲染，状态由后端 describeVmKeepAlive 统一下发。 -->
           <div id="acc-vm-actions-${acc.id}" style="display: flex; flex-direction: column;">
             ${buildYdpcVmMonitorHtml(acc)}
           </div>
-          <div id="acc-active-info-${acc.id}" style="font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">账号汇总: <b style="color: #0f172a;">${escapeHtml(m.lastHeartbeatResult || '保活巡检待命')}</b> · 周期: <b>${buildIntervalOverviewText(acc)}</b></div>
+          <div id="acc-active-info-${acc.id}" style="font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">账号汇总: <b style="color: var(--text-main);">${escapeHtml(m.lastHeartbeatResult || '保活巡检待命')}</b> · 周期: <b>${buildIntervalOverviewText(acc)}</b></div>
         </div>
       </details>
 
       <!-- 专属功能开关 (精致折叠设计，状态持久化) -->
-      <details class="features-box" ${isDetailsOpen(acc.id, 'features') ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'features', this.open)">
-        <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: #334155; user-select: none; gap: 6px;">
+      <details class="features-box" ${isDetailsOpen(acc.id, 'features-v4') ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'features-v4', this.open)">
+        <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--text-secondary); user-select: none; gap: 6px;">
           <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">⚙️ 自动化保活开关<span class="badge" style="margin-left:6px;${_ydpcBaseChipStyle}" title="${escapeHtml(_ydpcBaseNote)}">${escapeHtml(_ydpcBaseLabel)}</span></span>
           <span style="font-size: 11px; color: var(--text-muted); font-weight: normal; flex-shrink: 0; white-space: nowrap;">点击收起/展开</span>
         </summary>
@@ -1260,6 +2547,138 @@ function buildAccountCardElement(acc, slotIndex) {
     return card;
   }
 
+  if (acc.platform === 'migu') {
+    // ====================================================
+    // 🎮 咪咕快游云电脑专属卡片呈现
+    // ----------------------------------------------------
+    // 浏览器只负责启动/重新登录；卡片展示的是 Node 直连 union-access 的心跳状态。
+    // ====================================================
+    const miguState = m.state || acc.state || 'idle';
+    const miguStateLabels = {
+      idle: '待启动',
+      launching: '等待登录 / 启动中',
+      connecting: '连接中',
+      active: '心跳保活中',
+      reconnecting: '重连中',
+      login_required: '需要重新登录',
+      error: '错误',
+      stopped: '已停止',
+      viewer_starting: '正在打开画面',
+      viewer_active: '画面浏览中',
+      viewer_stopping: '正在关闭画面'
+    };
+    const miguStateLabel = miguStateLabels[miguState] || miguState;
+    const miguConnected = m.connected === true || acc.connected === true;
+    const miguViewerActive = m.viewerActive === true || acc.viewerActive === true;
+    const miguViewerLost = m.viewerLost === true || acc.viewerLost === true;
+    const miguBadgeClass = (miguConnected || miguState === 'viewer_active')
+      ? 'badge-online'
+      : (miguState === 'error' || miguState === 'login_required' ? 'badge-offline' : '');
+    const miguHeartbeatOk = Number(m.heartbeatOkCount || acc.heartbeatOkCount || 0);
+    const miguHeartbeatSent = Number(m.heartbeatCount || acc.heartbeatCount || 0);
+    const miguInterval = Math.max(1, Math.round(Number(m.heartbeatMs || acc.heartbeatMs || 5000) / 1000));
+    const miguLastOk = Number(m.lastHeartbeatOkAt || acc.lastHeartbeatOkAt || 0);
+    const miguLastOkText = miguLastOk ? new Date(miguLastOk).toLocaleTimeString() : '暂无';
+    const miguAgeSec = Math.max(0, Number(m.sessionAgeSec || acc.sessionAgeSec || 0));
+    const miguAgeText = miguAgeSec >= 3600
+      ? `${Math.floor(miguAgeSec / 3600)}h ${Math.floor((miguAgeSec % 3600) / 60)}m`
+      : miguAgeSec >= 60
+        ? `${Math.floor(miguAgeSec / 60)}m ${miguAgeSec % 60}s`
+        : `${miguAgeSec}s`;
+    const miguFlowId = m.flowId || acc.flowId || '';
+    const miguTtlText = Number(m.ttlHintMs || 0) > 0
+      ? `约 ${Math.round(Number(m.ttlHintMs) / 60000)} 分钟`
+      : '未返回';
+    const miguMessage = m.sessionMessage || '尚未启动';
+    const miguHasSaved = m.hasSavedSession === true || acc.hasSavedSession === true;
+    const miguSessionInfo = m.sessionInfo || acc.sessionInfo || null;
+    const miguVncUrl = buildVncUrl(acc);
+
+    card.innerHTML = `
+      <div class="card-top">
+        <div class="account-main-info">
+          <div class="account-avatar" id="acc-avatar-${acc.id}">${(displayName)[0].toUpperCase()}</div>
+          <div class="account-name-block">
+            <div class="account-name-row">
+              <span class="account-name-text ${isEditingThis ? 'hidden' : ''}" id="acc-name-text-${acc.id}" onclick="startInlineEditName('${acc.id}')" title="点击直接修改账号备注">
+                <span class="name-label" id="acc-name-val-${acc.id}">${escapeHtml(displayName)}</span>
+                <span class="name-edit-icon" title="点击直接修改备注">✏️</span>
+              </span>
+              <input type="text" class="inline-name-input ${isEditingThis ? '' : 'hidden'}" id="acc-name-input-${acc.id}" value="${escapeHtml(displayName)}" onkeydown="handleInlineNameKey(event, '${acc.id}')" onblur="saveInlineName('${acc.id}')" maxlength="30">
+            </div>
+            <div class="account-phone">
+              <span>${fullPhone}</span>
+              <span class="badge" style="background:#fdf2f8;color:#9d174d;border:1px solid #fbcfe8;">🎮 咪咕云电脑</span>
+            </div>
+          </div>
+        </div>
+        <div style="display: flex; gap: 4px; align-items: center; flex-shrink: 0;">
+          <button class="btn btn-sm btn-danger" onclick="deleteAccount('${acc.id}')" title="删除账号">🗑️</button>
+        </div>
+      </div>
+
+      <div style="background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap; margin-bottom:6px;">
+          <span style="color:#9d174d; font-weight:700;">📡 原生长链保活</span>
+          <span class="badge ${miguBadgeClass}">${escapeHtml(miguStateLabel)}</span>
+        </div>
+        <div style="color:var(--text-secondary); line-height:1.75; display:flex; flex-direction:column; gap:2px;">
+          <div>常驻画面：<b style="color:${miguViewerActive ? 'var(--success)' : 'var(--text-muted)'};">${miguViewerActive ? '在线（关闭弹窗不影响会话）' : '未打开'}</b>
+               · 原生链：<b style="color:${miguConnected ? 'var(--success)' : 'var(--danger)'};">${miguConnected ? '心跳正常' : '未连接'}</b></div>
+          <div>心跳：<b style="color:var(--accent);">${miguHeartbeatOk}</b> / ${miguHeartbeatSent} 次成功 · 间隔 <b>${miguInterval}s</b></div>
+          <div>最近心跳：<b>${escapeHtml(miguLastOkText)}</b> · 会话时长：<b>${escapeHtml(miguAgeText)}</b></div>
+          <div>flowId：<span style="font-family:monospace; color:var(--text-secondary);">${escapeHtml(miguFlowId || '待获取')}</span> · 服务端 TTL：<b>${escapeHtml(miguTtlText)}</b></div>
+          ${miguSessionInfo && miguSessionInfo.host ? `<div>会话主机：${escapeHtml(miguSessionInfo.host)}:${escapeHtml(String(miguSessionInfo.port || '-'))}</div>` : ''}
+          ${miguViewerLost ? '<div style="color:#b91c1c; font-weight:600;">画面浏览器曾意外关闭；重新打开会重新进入云电脑并重启桌面</div>' : ''}
+          <div style="color:var(--text-muted);">${escapeHtml(miguMessage)}</div>
+        </div>
+      </div>
+
+      <details class="features-box" ${isDetailsOpen(acc.id, 'features-v4') ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'features-v4', this.open)">
+        <summary style="display:flex; justify-content:space-between; align-items:center; cursor:pointer; font-size:12.5px; font-weight:700; color:var(--text-secondary); user-select:none; gap:6px;">
+          <span>⚙️ 保活开关</span>
+          <span style="font-size:11px; color:var(--text-muted); font-weight:normal;">点击收起/展开</span>
+        </summary>
+        <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">
+          <div class="feature-row">
+            <span>📡 启用 union-access 心跳保活</span>
+            <label class="switch">
+              <input type="checkbox" ${f.keepAlive !== false ? 'checked' : ''} onchange="toggleFeature('${acc.id}', 'keepAlive', this.checked)">
+              <span class="slider"></span>
+            </label>
+          </div>
+        </div>
+      </details>
+
+      <div class="card-actions">
+        <div class="card-action-tools" style="grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));">
+          ${miguVncUrl
+            ? `<button class="btn btn-tool" onclick="openMiguVnc('${acc.id}')" title="按需启动 noVNC 并打开当前已存在的画面窗口；不会新建会话、不会重置桌面。若显示空白，说明常驻画面未运行，需重新登录（会新建会话）">🖥️ 查看画面（noVNC）</button>`
+            : ''}
+          ${miguViewerActive
+            ? `<button class="btn btn-tool" style="color:var(--warning);" onclick="closeMiguViewerKeepNative('${acc.id}')" title="关闭浏览器画面并释放显示资源；原生链单独最多维持约 2 小时，超过后平台会回收；再次打开会重新进入云电脑并重启桌面">🛑 关闭画面（保留原生链）</button>`
+            : ''}
+          ${(miguViewerActive || miguConnected || miguHasSaved)
+            ? `<button class="btn btn-tool" style="color:#b91c1c;" onclick="endMiguSession('${acc.id}')" title="结束会话会关闭常驻浏览器和原生链，可能清空云电脑数据">⛔ 结束会话</button>`
+            : ''}
+          <button class="btn btn-tool" onclick="relaunchMiguAccount('${acc.id}')" title="重新登录并获取新的云电脑会话（可能清空数据）">🌐 重新登录</button>
+          <button class="btn btn-tool" onclick="loadAccounts(true)" title="立即刷新卡片状态">🔄 刷新状态</button>
+        </div>
+      </div>
+
+      <div style="font-size:11px; color:${miguHasSaved ? '#166534' : '#9a3412'}; line-height:1.6;">
+        ${miguHasSaved
+          ? '特别说明：<br>'
+            + '1. 查看画面（noVNC）不会常驻，只用于第一次登录时看一眼画面；进去后请安装 <b>UU 远程</b>，之后都用 UU 远程控制电脑。<br>'
+            + '2. <b>日常不要点「查看画面」</b>：点它就是重新进入一次云电脑，桌面会被重置。<br>'
+            + '3. UU 远程登录后关闭 noVNC 即可，后台原生通道只负责保活，不会动你的桌面。<br>'
+            + '4. 平台结束会话（如凌晨统一回收）时，系统会自动重新进入云电脑恢复保活，无需人工处理。'
+          : '尚未保存会话；点击「重新登录」完成一次面板内登录后即可转入双链保活。'}
+      </div>
+    `;
+    return card;
+  }
+
   // ====================================================
   // ☁️ 天翼云电脑专属卡片呈现
   // ====================================================
@@ -1286,16 +2705,16 @@ function buildAccountCardElement(acc, slotIndex) {
 
   let ctyunMultiStatusBadge = '';
   if (f.keepAlive === false) {
-    ctyunMultiStatusBadge = `<span style="color: #94a3b8; font-weight: 600;">⚪ 全局保活已关闭</span>`;
+    ctyunMultiStatusBadge = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 全局保活已关闭</span>`;
   } else {
     const anyKeepOn = dList.some(d => d.keepaliveEnabled !== false);
     const allKeepOn = dList.every(d => d.keepaliveEnabled !== false);
     if (allKeepOn && dList.length > 1) {
-      ctyunMultiStatusBadge = `<span style="color: #10b981; font-weight: 600;">🟢 全量多机保活已激活</span>`;
+      ctyunMultiStatusBadge = `<span style="color: var(--success); font-weight: 600;">🟢 全量多机保活已激活</span>`;
     } else if (anyKeepOn) {
-      ctyunMultiStatusBadge = `<span style="color: #0284c7; font-weight: 600;">🟡 按单机策略保活中</span>`;
+      ctyunMultiStatusBadge = `<span style="color: var(--accent); font-weight: 600;">🟡 按单机策略保活中</span>`;
     } else {
-      ctyunMultiStatusBadge = `<span style="color: #94a3b8; font-weight: 600;">⚪ 单机保活已全关</span>`;
+      ctyunMultiStatusBadge = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 单机保活已全关</span>`;
     }
   }
 
@@ -1306,8 +2725,8 @@ function buildAccountCardElement(acc, slotIndex) {
     // 【2026-09-25·第七轮补】用户要求三平台口径统一：本卡片栏目名也改成「名下云主机」。
     // 注意：源码注释里**不得复述旧名**，否则会撞"旧栏目名已全平台废弃"的反向断言（模板串内的 HTML 注释剥不掉）。
     desktopsHtml = `
-      <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; margin-bottom: 8px;">
-        <div style="font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 6px; display: flex; justify-content: space-between;">
+      <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-bottom: 8px;">
+        <div style="font-size: 12px; font-weight: 700; color: var(--text-secondary); margin-bottom: 6px; display: flex; justify-content: space-between;">
           <span>🖥️ 名下云主机 (${dList.length}台)</span>
           <span id="acc-multi-status-${acc.id}">${ctyunMultiStatusBadge}</span>
         </div>
@@ -1367,10 +2786,10 @@ function buildAccountCardElement(acc, slotIndex) {
                   <div class="vm-device-header">
                     <div style="display: flex; flex-direction: column; min-width: 0; flex: 1; overflow: hidden;">
                       <div style="display: flex; align-items: center; gap: 6px; overflow: hidden; white-space: nowrap;">
-                        <span title="${escapeHtml(d.desktopName || '天翼云电脑')}" style="color: #0f172a; font-weight: 700; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; cursor: help;">${escapeHtml(d.desktopName || '天翼云电脑')}</span>
-                        ${d.flavorName ? `<span style="font-size: 10.5px; background: #eff6ff; color: #2563eb; padding: 1px 6px; border-radius: 4px; flex-shrink: 0; white-space: nowrap;">${escapeHtml(d.flavorName)}</span>` : ''}
+                        <span title="${escapeHtml(d.desktopName || '天翼云电脑')}" style="color: var(--text-main); font-weight: 700; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; cursor: help;">${escapeHtml(d.desktopName || '天翼云电脑')}</span>
+                        ${d.flavorName ? `<span style="font-size: 10.5px; background: #eff6ff; color: var(--accent); padding: 1px 6px; border-radius: 4px; flex-shrink: 0; white-space: nowrap;">${escapeHtml(d.flavorName)}</span>` : ''}
                       </div>
-                      <span style="font-size: 11px; color: #64748b; margin-top: 1px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;" title="设备ID: ${escapeHtml(idText)}${escapeHtml(specSuffix)}">ID: ${escapeHtml(idText)}${escapeHtml(specSuffix)}</span>
+                      <span style="font-size: 11px; color: var(--text-muted); margin-top: 1px; text-overflow: ellipsis; overflow: hidden; white-space: nowrap;" title="设备ID: ${escapeHtml(idText)}${escapeHtml(specSuffix)}">ID: ${escapeHtml(idText)}${escapeHtml(specSuffix)}</span>
                     </div>
                     <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0; white-space: nowrap;">
                       <span class="badge ${isRunning ? 'badge-online' : 'badge-offline'}">${isRunning ? '运行中' : '已关机'}</span>
@@ -1435,29 +2854,29 @@ function buildAccountCardElement(acc, slotIndex) {
     <!-- 🖥️ 名下云主机列表 -->
     ${desktopsHtml}
 
-    <!-- 📡 真实 WebSocket 保活心跳状态监视 -->
+    <!-- 📡 真实连接保活心跳状态监视 -->
     <div style="background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12px;">
       <div style="display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 6px; gap: 6px; flex-wrap: wrap;">
-        <span style="color: #2563eb; font-weight: 700; flex-shrink: 0;">📡 状态与心跳监视</span>
-        <span id="acc-countdown-${acc.id}" style="color: var(--text-muted); font-size: 11px; text-align: right; flex-shrink: 1;">${m.isTaskHanging ? `模式: <b style="color:#d97706;">定时挂机中</b> (剩余: <b style="color:#2563eb;">${m.cycleCountdown || 0}s</b>)` : `脉冲周期: <b>${buildIntervalOverviewText(acc)}</b> (倒计时: <b style="color:#16a34a;">${m.cycleCountdown || 30}s</b>)`}</span>
+        <span style="color: var(--accent); font-weight: 700; flex-shrink: 0;">📡 状态与心跳监视</span>
+        <span id="acc-countdown-${acc.id}" style="color: var(--text-muted); font-size: 11px; text-align: right; flex-shrink: 1;">${m.isTaskHanging ? `模式: <b style="color:var(--warning);">定时挂机中</b> (剩余: <b style="color:var(--accent);">${m.cycleCountdown || 0}s</b>)` : `脉冲周期: <b>${buildIntervalOverviewText(acc)}</b> (倒计时: <b style="color:var(--success);">${m.cycleCountdown || 30}s</b>)`}</span>
       </div>
-      <div style="color: #475569; line-height: 1.7; display: flex; flex-direction: column; gap: 3px;">
+      <div style="color: var(--text-secondary); line-height: 1.7; display: flex; flex-direction: column; gap: 3px;">
         <div style="display: flex; align-items: baseline; gap: 4px; overflow: hidden; white-space: nowrap; min-width: 0;">
-          <span style="flex-shrink: 0; font-size: 11.5px; color: #64748b;">目标设备:</span>
-          <span id="acc-host-${acc.id}" title="${targetDeviceDisplay}" style="color: #0f172a; font-weight: 600; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; flex: 1; min-width: 0; cursor: help;">${targetDeviceDisplay}</span>
+          <span style="flex-shrink: 0; font-size: 11.5px; color: var(--text-muted);">目标设备:</span>
+          <span id="acc-host-${acc.id}" title="${targetDeviceDisplay}" style="color: var(--text-main); font-weight: 600; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; flex: 1; min-width: 0; cursor: help;">${targetDeviceDisplay}</span>
         </div>
         <div style="display: flex; align-items: baseline; gap: 4px; overflow: hidden; white-space: nowrap; min-width: 0;">
-          <span style="flex-shrink: 0; font-size: 11.5px; color: #64748b;">当前动作:</span>
-          <span id="acc-hb-text-${acc.id}" title="${escapeHtml(m.lastHeartbeatResult || '正在建立心跳通道...')}" style="font-size: 11.5px; color: ${(m.lastHeartbeatResult || '').includes('避让') ? '#d97706' : '#16a34a'}; font-weight: 600; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; flex: 1; min-width: 0; cursor: help;">${escapeHtml(m.lastHeartbeatResult || '正在建立心跳通道...')}</span>
+          <span style="flex-shrink: 0; font-size: 11.5px; color: var(--text-muted);">当前动作:</span>
+          <span id="acc-hb-text-${acc.id}" title="${escapeHtml(m.lastHeartbeatResult || '正在建立心跳通道...')}" style="font-size: 11.5px; color: ${(m.lastHeartbeatResult || '').includes('避让') ? 'var(--warning)' : 'var(--success)'}; font-weight: 600; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; flex: 1; min-width: 0; cursor: help;">${escapeHtml(m.lastHeartbeatResult || '正在建立心跳通道...')}</span>
         </div>
-        <div style="font-size: 11.5px; color: #475569;">当日成功轮次: <span id="acc-success-count-${acc.id}" style="color: #2563eb; font-weight: 600;">${m.successCount || 0} 轮</span></div>
+        <div style="font-size: 11.5px; color: var(--text-secondary);">当日成功轮次: <span id="acc-success-count-${acc.id}" style="color: var(--accent); font-weight: 600;">${m.successCount || 0} 轮</span></div>
       </div>
     </div>
 
     <!-- 🏆 天翼云官方真实任务看板 (精致可折叠设计，状态持久化) -->
     <details class="card-collapse-box" ${isDetailsOpen(acc.id, 'tasks') ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'tasks', this.open)">
       <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-weight: 700; user-select: none; gap: 6px;">
-        <span style="color: #b45309; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">🏆 官方任务进度 (总分: <b id="acc-points-val-${acc.id}" style="color:#16a34a;">${m.userPoints || 0}</b>)</span>
+        <span style="color: var(--warning); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">🏆 官方任务进度 (总分: <b id="acc-points-val-${acc.id}" style="color:var(--success);">${m.userPoints || 0}</b>)</span>
         <span style="font-size: 11px; color: var(--text-muted); font-weight: normal; flex-shrink: 0; white-space: nowrap;">点击收起/展开</span>
       </summary>
       <div id="acc-tasks-list-${acc.id}" style="display: flex; flex-direction: column; gap: 6px; margin-top: 8px;">
@@ -1466,8 +2885,8 @@ function buildAccountCardElement(acc, slotIndex) {
     </details>
 
     <!-- 功能开关 (精致折叠设计，状态持久化) -->
-    <details class="features-box" ${isDetailsOpen(acc.id, 'features') ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'features', this.open)">
-      <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: #334155; user-select: none; gap: 6px;">
+    <details class="features-box" ${isDetailsOpen(acc.id, 'features-v4') ? 'open' : ''} ontoggle="saveDetailsState('${acc.id}', 'features-v4', this.open)">
+      <summary style="display: flex; justify-content: space-between; align-items: center; cursor: pointer; font-size: 12.5px; font-weight: 700; color: var(--text-secondary); user-select: none; gap: 6px;">
         <span style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">⚙️ 自动化任务与保活开关</span>
         <span style="font-size: 11px; color: var(--text-muted); font-weight: normal; flex-shrink: 0; white-space: nowrap;">点击收起/展开</span>
       </summary>
@@ -1501,7 +2920,7 @@ function buildAccountCardElement(acc, slotIndex) {
           </label>
         </div>
         <div class="feature-row">
-          <span>🎁 自动兑换/抽奖 (${acc.redeemConfig?.enabled ? '<b style=\"color:#16a34a\">已开</b>' : '未开'})</span>
+          <span title="${escapeHtml(redeemTitle)}">🎁 自动兑换/抽奖 (${redeemBadge}${redeemError ? ' ⚠️' : ''})</span>
           <button class="btn btn-sm btn-warning" onclick="openRedeemModal('${acc.id}')" style="flex-shrink:0;padding:3px 8px;font-size:11.5px;">⚙️ 奖品设置</button>
         </div>
       </div>
@@ -1533,6 +2952,11 @@ function updateAccountsInPlace(filteredAccounts) {
     const card = document.getElementById(`acc-card-${acc.id}`);
     if (!card) return;
 
+    if (acc.platform === 'cloudphone' || acc.platform === 'migu' || acc.platform === 'teleagent') {
+      card.replaceWith(buildAccountCardElement(acc, parseInt(card.dataset.slot, 10) || 0));
+      return;
+    }
+
     const isYdpc = acc.platform === 'ydpc';
     const isEcloud = acc.platform === 'ecloud';
     const m = acc.liveMetrics || {};
@@ -1549,7 +2973,7 @@ function updateAccountsInPlace(filteredAccounts) {
         const hbResult = m.lastHeartbeatResult || '正在建立心跳通道...';
         hbTextEl.innerText = hbResult;
         hbTextEl.title = hbResult;
-        hbTextEl.style.color = hbResult.includes('避让') ? '#d97706' : '#16a34a';
+        hbTextEl.style.color = hbResult.includes('避让') ? 'var(--warning)' : 'var(--success)';
       }
     }
 
@@ -1583,8 +3007,8 @@ function updateAccountsInPlace(filteredAccounts) {
     const cdEl = document.getElementById(`acc-countdown-${acc.id}`);
     if (cdEl) {
       cdEl.innerHTML = m.isTaskHanging
-        ? `模式: <b style="color:#d97706;">定时挂机中</b> (剩余: <b style="color:#2563eb;">${m.cycleCountdown || 0}s</b>)`
-        : `脉冲周期: <b>${buildIntervalOverviewText(acc)}</b> (倒计时: <b style="color:#16a34a;">${m.cycleCountdown || 30}s</b>)`;
+        ? `模式: <b style="color:var(--warning);">定时挂机中</b> (剩余: <b style="color:var(--accent);">${m.cycleCountdown || 0}s</b>)`
+        : `脉冲周期: <b>${buildIntervalOverviewText(acc)}</b> (倒计时: <b style="color:var(--success);">${m.cycleCountdown || 30}s</b>)`;
     }
 
     const successEl = document.getElementById(`acc-success-count-${acc.id}`);
@@ -1596,7 +3020,7 @@ function updateAccountsInPlace(filteredAccounts) {
     if (isYdpc || isEcloud) {
       const activeInfoEl = document.getElementById(`acc-active-info-${acc.id}`);
       if (activeInfoEl) {
-        activeInfoEl.innerHTML = `账号汇总: <b style="color: #0f172a;">${escapeHtml(m.lastHeartbeatResult || '保活巡检待命')}</b> · 周期: <b>${buildIntervalOverviewText(acc)}</b>`;
+        activeInfoEl.innerHTML = `账号汇总: <b style="color: var(--text-main);">${escapeHtml(m.lastHeartbeatResult || '保活巡检待命')}</b> · 周期: <b>${buildIntervalOverviewText(acc)}</b>`;
       }
     }
 
@@ -1619,16 +3043,16 @@ function updateAccountsInPlace(filteredAccounts) {
 
       if (multiStatusEl) {
         if (isGlobalKeepAliveOff) {
-          multiStatusEl.innerHTML = `<span style="color: #94a3b8; font-weight: 600;">⚪ 全局保活已关闭</span>`;
+          multiStatusEl.innerHTML = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 全局保活已关闭</span>`;
         } else {
           const anyKeepOn = acc.vms.some(v => v.keepaliveEnabled !== false);
           const allKeepOn = acc.vms.every(v => v.keepaliveEnabled !== false);
           if (allKeepOn && acc.vms.length > 1) {
-            multiStatusEl.innerHTML = `<span style="color: #10b981; font-weight: 600;">🟢 全量多机保活已激活</span>`;
+            multiStatusEl.innerHTML = `<span style="color: var(--success); font-weight: 600;">🟢 全量多机保活已激活</span>`;
           } else if (anyKeepOn) {
-            multiStatusEl.innerHTML = `<span style="color: #0284c7; font-weight: 600;">🟡 按单机策略保活中</span>`;
+            multiStatusEl.innerHTML = `<span style="color: var(--accent); font-weight: 600;">🟡 按单机策略保活中</span>`;
           } else {
-            multiStatusEl.innerHTML = `<span style="color: #94a3b8; font-weight: 600;">⚪ 单机保活已全关</span>`;
+            multiStatusEl.innerHTML = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 单机保活已全关</span>`;
           }
         }
       }
@@ -1676,16 +3100,16 @@ function updateAccountsInPlace(filteredAccounts) {
 
       if (multiStatusEl) {
         if (isGlobalKeepAliveOff) {
-          multiStatusEl.innerHTML = `<span style="color: #94a3b8; font-weight: 600;">⚪ 全局保活已关闭</span>`;
+          multiStatusEl.innerHTML = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 全局保活已关闭</span>`;
         } else {
           const anyKeepOn = acc.desktops.some(d => d.keepaliveEnabled !== false);
           const allKeepOn = acc.desktops.every(d => d.keepaliveEnabled !== false);
           if (allKeepOn && acc.desktops.length > 1) {
-            multiStatusEl.innerHTML = `<span style="color: #10b981; font-weight: 600;">🟢 全量多机保活已激活</span>`;
+            multiStatusEl.innerHTML = `<span style="color: var(--success); font-weight: 600;">🟢 全量多机保活已激活</span>`;
           } else if (anyKeepOn) {
-            multiStatusEl.innerHTML = `<span style="color: #0284c7; font-weight: 600;">🟡 按单机策略保活中</span>`;
+            multiStatusEl.innerHTML = `<span style="color: var(--accent); font-weight: 600;">🟡 按单机策略保活中</span>`;
           } else {
-            multiStatusEl.innerHTML = `<span style="color: #94a3b8; font-weight: 600;">⚪ 单机保活已全关</span>`;
+            multiStatusEl.innerHTML = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 单机保活已全关</span>`;
           }
         }
       }
@@ -1715,16 +3139,16 @@ function updateAccountsInPlace(filteredAccounts) {
 
       if (multiStatusEl) {
         if (isGlobalKeepAliveOff) {
-          multiStatusEl.innerHTML = `<span style="color: #94a3b8; font-weight: 600;">⚪ 全局保活已关闭</span>`;
+          multiStatusEl.innerHTML = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 全局保活已关闭</span>`;
         } else {
           const anyKeepOn = acc.desktops.some(d => d.keepaliveEnabled !== false);
           const allKeepOn = acc.desktops.every(d => d.keepaliveEnabled !== false);
           if (allKeepOn && acc.desktops.length > 1) {
-            multiStatusEl.innerHTML = `<span style="color: #10b981; font-weight: 600;">🟢 全量多机保活已激活</span>`;
+            multiStatusEl.innerHTML = `<span style="color: var(--success); font-weight: 600;">🟢 全量多机保活已激活</span>`;
           } else if (anyKeepOn) {
-            multiStatusEl.innerHTML = `<span style="color: #0284c7; font-weight: 600;">🟡 按单机策略保活中</span>`;
+            multiStatusEl.innerHTML = `<span style="color: var(--accent); font-weight: 600;">🟡 按单机策略保活中</span>`;
           } else {
-            multiStatusEl.innerHTML = `<span style="color: #94a3b8; font-weight: 600;">⚪ 单机保活已全关</span>`;
+            multiStatusEl.innerHTML = `<span style="color: var(--text-muted); font-weight: 600;">⚪ 单机保活已全关</span>`;
           }
         }
       }
@@ -1777,13 +3201,13 @@ function renderAccounts(isSilent = false) {
     container.innerHTML = `
       <div style="grid-column: 1 / -1; text-align: center; padding: 48px 24px; background: var(--bg-secondary); border-radius: var(--radius); border: 1px dashed var(--border); box-shadow: var(--shadow);">
         <div style="font-size: 40px; margin-bottom: 12px;">🔒</div>
-        <h3 style="font-size: 17px; font-weight: 700; color: #0f172a; margin-bottom: 8px;">请登录后查看与管理云电脑</h3>
+        <h3 style="font-size: 17px; font-weight: 700; color: var(--text-main); margin-bottom: 8px;">请登录后查看与管理云电脑</h3>
         <p style="font-size: 13.5px; color: var(--text-muted); max-width: 500px; margin: 0 auto 20px auto;">
           为保障账号隐私安全与多用户隔离，未登录访客无法查看或添加云电脑。请登录已有账号，或免费注册新账号开启独立后台。
         </p>
         <div style="display: flex; gap: 12px; justify-content: center;">
-          <button class="btn btn-primary" onclick="openAuthModal('login')">🔑 立即登录</button>
-          <button class="btn" onclick="openAuthModal('register')">✨ 免费注册新用户</button>
+          <button class="btn btn-primary" onclick="location.href = '/login'">🔑 立即登录</button>
+          <button class="btn" onclick="location.href = '/login?mode=register'">✨ 免费注册新用户</button>
         </div>
       </div>
     `;
@@ -1802,7 +3226,7 @@ function renderAccounts(isSilent = false) {
       activeAccountViewTab = 'all'; // 自动还原
     }
   }
-  const tabBtnMap = { ctyun: 'view-tab-ctyun', ydpc: 'view-tab-ydpc', ecloud: 'view-tab-ecloud' };
+  const tabBtnMap = { ctyun: 'view-tab-ctyun', ydpc: 'view-tab-ydpc', ecloud: 'view-tab-ecloud', cloudphone: 'view-tab-cloudphone', migu: 'view-tab-migu', teleagent: 'view-tab-teleagent' };
   for (const [pf, btnId] of Object.entries(tabBtnMap)) {
     const btn = document.getElementById(btnId);
     if (!btn) continue;
@@ -1815,7 +3239,7 @@ function renderAccounts(isSilent = false) {
   const filteredAccounts = getFilteredAccounts();
 
   if (!filteredAccounts || filteredAccounts.length === 0) {
-    const tabNameMap = { ydpc: '移动爱家', ctyun: '天翼云电脑', ecloud: '移动公众' };
+    const tabNameMap = { ydpc: '移动爱家', ctyun: '天翼云电脑', ecloud: '移动公众', cloudphone: '移动云手机', migu: '咪咕云电脑', teleagent: 'TeleAgent 云电脑' };
     const tabName = tabNameMap[activeAccountViewTab] || '云电脑';
     container.innerHTML = `
       <div style="grid-column: 1 / -1; text-align: center; padding: 40px; color: var(--text-muted); background: var(--bg-secondary); border-radius: var(--radius); border: 1px dashed var(--border);">
@@ -2149,6 +3573,10 @@ async function toggleVmFeature(accId, vmKey, featureName, nextVal) {
     acc.desktops = acc.desktops || [];
     const targetD = acc.desktops.find(d => String(d.instanceId) === String(vmKey));
     if (targetD) targetD[featureName] = nextVal;
+  } else if (acc.platform === 'cloudphone') {
+    acc.instances = acc.instances || [];
+    const targetInstance = acc.instances.find(instance => String(instance.instanceId) === String(vmKey));
+    if (targetInstance) targetInstance[featureName] = nextVal;
   } else {
     acc.desktops = acc.desktops || [];
     const targetD = acc.desktops.find(d => String(d.desktopId || d.objId) === String(vmKey));
@@ -2227,6 +3655,10 @@ async function changeVmInterval(accId, vmKey, value) {
     acc.desktops = acc.desktops || [];
     const targetD = acc.desktops.find(d => String(d.instanceId) === String(vmKey));
     if (targetD) targetD.keepaliveInterval = finalVal;
+  } else if (acc.platform === 'cloudphone') {
+    acc.instances = acc.instances || [];
+    const targetInstance = acc.instances.find(instance => String(instance.instanceId) === String(vmKey));
+    if (targetInstance) targetInstance.keepaliveInterval = finalVal;
   } else {
     acc.desktops = acc.desktops || [];
     const targetD = acc.desktops.find(d => String(d.desktopId || d.objId) === String(vmKey));
@@ -2339,7 +3771,7 @@ async function loadQrCodeForModal() {
 
   if (imgEl) imgEl.style.display = "none";
   if (loadingEl) { loadingEl.style.display = "flex"; loadingEl.innerText = "正在生成官方二维码..."; }
-  if (hintEl) { hintEl.innerText = "等待扫码确认中..."; hintEl.style.color = "#2563eb"; }
+  if (hintEl) { hintEl.innerText = "等待扫码确认中..."; hintEl.style.color = "var(--accent)"; }
 
   try {
     const res = await authFetch("/api/account/qrcode/generate", { method: "POST" });
@@ -2366,7 +3798,7 @@ async function loadQrCodeForModal() {
           const sData = await sRes.json();
           if (sData.success) {
             if (sData.codeStatus === 'scaned') {
-              if (hintEl) { hintEl.innerText = "📱 手机端已扫描，请在手机上点击【确认登录】..."; hintEl.style.color = "#16a34a"; }
+              if (hintEl) { hintEl.innerText = "📱 手机端已扫描，请在手机上点击【确认登录】..."; hintEl.style.color = "var(--success)"; }
             } else if (sData.codeStatus === 'authorize') {
               if (qrPollingTimer) { clearInterval(qrPollingTimer); qrPollingTimer = null; }
               showToast(sData.isReAuth ? "🎉 官方扫码重新授权成功！已恢复在线保活！" : "🎉 官方扫码授权成功！云电脑已上线！", "success");
@@ -2374,7 +3806,7 @@ async function loadQrCodeForModal() {
               loadAccounts();
             } else if (sData.codeStatus === 'expire') {
               if (qrPollingTimer) { clearInterval(qrPollingTimer); qrPollingTimer = null; }
-              if (hintEl) { hintEl.innerText = "⚠️ 二维码已失效，点击刷新重试"; hintEl.style.color = "#ef4444"; }
+              if (hintEl) { hintEl.innerText = "⚠️ 二维码已失效，点击刷新重试"; hintEl.style.color = "var(--danger)"; }
               if (imgEl) imgEl.style.display = "none";
               if (loadingEl) {
                 loadingEl.style.display = "flex";
@@ -2393,6 +3825,11 @@ async function loadQrCodeForModal() {
 }
 
 function openAddAccountModal() {
+  // 会员未开通/已到期：任何平台都不能添加，直接给出明确提示。
+  if (currentUser && getMembershipPlatforms().length === 0) {
+    showToast('当前账号未开通会员或会员已到期，无法添加账号。请联系管理员开通 VIP / SVIP。', 'error');
+    return;
+  }
   document.getElementById("acc-id").value = "";
   document.getElementById("acc-name").value = "";
   document.getElementById("acc-user").value = "";
@@ -2433,6 +3870,42 @@ function openAddAccountModal() {
   if (ecInterval) ecInterval.value = "300";
   resetEcloudSmsGroup();
 
+  const cpName = document.getElementById('cloudphone-name');
+  if (cpName) cpName.value = '';
+  resetCloudphoneAddLoginUi();
+  const mgName = document.getElementById('migu-name');
+  if (mgName) mgName.value = '';
+  const mgNamePwd = document.getElementById('migu-name-pwd');
+  if (mgNamePwd) mgNamePwd.value = '';
+  const mgUser = document.getElementById('migu-user');
+  if (mgUser) mgUser.value = '';
+  const mgPassword = document.getElementById('migu-password');
+  if (mgPassword) mgPassword.value = '';
+  const mgCaptcha = document.getElementById('migu-add-captcha');
+  if (mgCaptcha) mgCaptcha.value = '';
+  resetMiguAddLoginUi();
+
+  // TeleAgent：token 不回显（服务端也不下发），新增时必须重新粘贴
+  const taNameEl = document.getElementById('teleagent-name');
+  if (taNameEl) taNameEl.value = '';
+  const taTokenEl = document.getElementById('teleagent-token');
+  if (taTokenEl) taTokenEl.value = '';
+  const taUserEl = document.getElementById('teleagent-user');
+  if (taUserEl) taUserEl.value = '';
+  const taPwdEl = document.getElementById('teleagent-password');
+  if (taPwdEl) taPwdEl.value = '';
+  const taAuthEl = document.getElementById('teleagent-auth-mode');
+  if (taAuthEl) taAuthEl.value = 'password';
+  switchTeleAgentAuthMode('password');
+  const taModeEl = document.getElementById('teleagent-mode');
+  if (taModeEl) taModeEl.value = 'session';
+  const taIntervalEl = document.getElementById('teleagent-interval');
+  if (taIntervalEl) taIntervalEl.value = '300';
+  const taKickEl = document.getElementById('teleagent-kickwait');
+  if (taKickEl) taKickEl.value = '1800';
+  const taMoveEl = document.getElementById('teleagent-move');
+  if (taMoveEl) taMoveEl.value = '30';
+
   const platformTabs = document.getElementById("platform-tabs-container");
   if (platformTabs) platformTabs.style.display = "flex";
 
@@ -2440,7 +3913,11 @@ function openAddAccountModal() {
   if (tabContainer) tabContainer.style.display = "flex";
 
   openModal("account-modal");
-  switchAddAccountPlatform('ctyun');
+  refreshAddPlatformTabs();
+  // 默认落在当前会员可用的第一个平台，避免打开就被锁定的面板挡住。
+  const firstAllowed = ['ctyun', 'ydpc', 'ecloud', 'cloudphone', 'migu', 'teleagent']
+    .find(p => getMembershipPlatforms().includes(p)) || 'ctyun';
+  switchAddAccountPlatform(firstAllowed);
 }
 
 async function refreshYdpcModalCaptcha() {
@@ -2477,12 +3954,21 @@ function switchAddAccountPlatform(platform) {
   const tabCt = document.getElementById("platform-tab-ctyun");
   const tabYd = document.getElementById("platform-tab-ydpc");
   const tabEc = document.getElementById("platform-tab-ecloud");
+  const tabCp = document.getElementById("platform-tab-cloudphone");
+  const tabMg = document.getElementById("platform-tab-migu");
+  const tabTa = document.getElementById("platform-tab-teleagent");
   const panelCt = document.getElementById("panel-add-ctyun");
   const panelYd = document.getElementById("panel-add-ydpc");
   const panelEc = document.getElementById("panel-add-ecloud");
+  const panelCp = document.getElementById("panel-add-cloudphone");
+  const panelMg = document.getElementById("panel-add-migu");
+  const panelTa = document.getElementById("panel-add-teleagent");
   const btnSaveCt = document.getElementById("btn-save-account-pwd");
   const btnSaveYd = document.getElementById("btn-save-account-ydpc");
   const btnSaveEc = document.getElementById("btn-save-account-ecloud");
+  const btnSaveCp = document.getElementById("btn-save-account-cloudphone");
+  const btnSaveMg = document.getElementById("btn-save-account-migu");
+  const btnSaveTa = document.getElementById("btn-save-account-teleagent");
   const loginTabs = document.getElementById("acc-login-tabs");
   const modalTitle = document.getElementById("modal-account-title");
   const isNew = !document.getElementById("acc-id").value;
@@ -2491,12 +3977,52 @@ function switchAddAccountPlatform(platform) {
   if (tabCt) tabCt.className = "btn btn-sm";
   if (tabYd) tabYd.className = "btn btn-sm";
   if (tabEc) tabEc.className = "btn btn-sm";
+  if (tabCp) tabCp.className = "btn btn-sm";
+  if (tabMg) tabMg.className = "btn btn-sm";
+  if (tabTa) tabTa.className = "btn btn-sm";
   if (panelCt) panelCt.classList.add("hidden");
   if (panelYd) panelYd.classList.add("hidden");
   if (panelEc) panelEc.classList.add("hidden");
+  if (panelCp) panelCp.classList.add("hidden");
+  if (panelMg) panelMg.classList.add("hidden");
+  if (panelTa) panelTa.classList.add("hidden");
   if (btnSaveCt) btnSaveCt.style.display = "none";
   if (btnSaveYd) btnSaveYd.style.display = "none";
   if (btnSaveEc) btnSaveEc.style.display = "none";
+  if (btnSaveCp) btnSaveCp.style.display = "none";
+  if (btnSaveMg) btnSaveMg.style.display = "none";
+  if (btnSaveTa) btnSaveTa.style.display = "none";
+
+  if (platform === 'teleagent') {
+    if (tabTa) tabTa.className = "btn btn-sm btn-primary";
+    if (panelTa) panelTa.classList.remove("hidden");
+    if (btnSaveTa) btnSaveTa.style.display = "inline-block";
+    if (modalTitle && isNew) modalTitle.innerText = "添加 TeleAgent 云电脑";
+    if (loginTabs) loginTabs.style.display = "none";
+    if (qrPollingTimer) { clearInterval(qrPollingTimer); qrPollingTimer = null; }
+    return;
+  }
+
+  if (platform === 'migu') {
+    if (tabMg) tabMg.className = "btn btn-sm btn-primary";
+    if (panelMg) panelMg.classList.remove("hidden");
+    if (btnSaveMg) btnSaveMg.style.display = "inline-block";
+    if (modalTitle) modalTitle.innerText = "添加咪咕快游云电脑";
+    if (loginTabs) loginTabs.style.display = "none";
+    if (qrPollingTimer) { clearInterval(qrPollingTimer); qrPollingTimer = null; }
+    if (!miguAddLoginState.accId) switchMiguAddLoginTab('qr');
+    return;
+  }
+
+  if (platform === 'cloudphone') {
+    if (tabCp) tabCp.className = "btn btn-sm btn-primary";
+    if (panelCp) panelCp.classList.remove("hidden");
+    if (btnSaveCp) btnSaveCp.style.display = "inline-block";
+    if (modalTitle) modalTitle.innerText = "添加移动云手机账号";
+    if (loginTabs) loginTabs.style.display = "none";
+    if (qrPollingTimer) { clearInterval(qrPollingTimer); qrPollingTimer = null; }
+    return;
+  }
 
   if (platform === 'ydpc') {
     if (tabYd) tabYd.className = "btn btn-sm btn-primary";
@@ -2781,6 +4307,2200 @@ async function saveEcloudAccount() {
   }
 }
 
+function resetCloudphoneAddLoginUi() {
+  const state = cloudphoneAddLoginState;
+  state.accId = null;
+  state.success = false;
+  state.submitting = false;
+  state.lastSubmittedCode = '';
+  if (state.statusTimer) { clearTimeout(state.statusTimer); state.statusTimer = null; }
+  if (state.smsTimer) { clearInterval(state.smsTimer); state.smsTimer = null; }
+  if (state.closeFallbackTimer) { clearTimeout(state.closeFallbackTimer); state.closeFallbackTimer = null; }
+  const codeInput = document.getElementById('cloudphone-sms-code');
+  if (codeInput) codeInput.oninput = null;
+  ['cloudphone-name', 'cloudphone-phone', 'cloudphone-sms-code'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  const status = document.getElementById('cloudphone-sms-status');
+  if (status) status.innerText = '';
+  const sendBtn = document.getElementById('cloudphone-sms-send');
+  if (sendBtn) { sendBtn.disabled = false; sendBtn.innerText = '获取验证码'; }
+  const saveBtn = document.getElementById('btn-save-account-cloudphone');
+  if (saveBtn) { saveBtn.disabled = false; saveBtn.innerText = '保存并发送验证码'; }
+}
+
+function armCloudphoneSmsAutoSubmit(accId) {
+  // 用户输入满 6 位验证码即自动提交，不需要再点「登录」。
+  const input = document.getElementById('cloudphone-sms-code');
+  if (!input || !accId) return;
+  input.oninput = () => {
+    const raw = String(input.value || '');
+    const digits = raw.replace(/[^\d]/g, '');
+    if (digits !== raw) input.value = digits;
+    if (cloudphoneAddLoginState.success || cloudphoneAddLoginState.submitting) return;
+    if (digits.length < 6) return;
+    if (digits === cloudphoneAddLoginState.lastSubmittedCode) return;
+    cloudphoneAddLoginState.lastSubmittedCode = digits;
+    submitCloudphoneAddSmsCode(accId);
+  };
+}
+
+function cloudphoneLoginHttpError(res, data, fallback) {
+  // 老进程仍在运行时，新接口会落到 server.js 的兜底 404（error: 'Not Found'）。
+  if (res.status === 404) {
+    return new Error('服务端尚未加载云手机短信登录接口，请重启 dashboard 进程后再试');
+  }
+  return new Error((data && (data.message || data.error)) || `${fallback}（HTTP ${res.status}）`);
+}
+
+async function startCloudphonePanelLogin(accId, phone) {
+  // 启动后台无头短信登录会话；不会打开任何可见浏览器窗口。
+  const res = await authFetch(`/api/accounts/${accId}/cloudphone/login/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phone })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.success) {
+    throw cloudphoneLoginHttpError(res, data, '启动短信登录失败');
+  }
+  return data;
+}
+
+async function requestCloudphoneAddSmsCode(accId) {
+  const phone = document.getElementById('cloudphone-phone')?.value.trim() || '';
+  const status = document.getElementById('cloudphone-sms-status');
+  const sendBtn = document.getElementById('cloudphone-sms-send');
+  if (!/^1\d{10}$/.test(phone)) {
+    if (status) status.innerText = '请输入正确的 11 位手机号';
+    return false;
+  }
+  if (sendBtn) { sendBtn.disabled = true; sendBtn.innerText = '发送中…'; }
+  if (status) status.innerText = '正在发送验证码；后台会自动完成安全验证，繁忙时可能需要 1–3 分钟，请耐心等待…';
+  // 发送请求可能因滑块耗时较长而阻塞；先开始轮询，让用户看到求解进度。
+  pollCloudphoneAddLoginStatus(accId);
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/cloudphone/login/sms/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      throw cloudphoneLoginHttpError(res, data, '发送验证码失败');
+    }
+    if (status) status.innerText = data.message || '验证码已发送，请查收短信';
+    showToast(data.message || '验证码已发送，请查收短信', 'success');
+    startMiguSmsCountdown('cloudphone-sms-send', cloudphoneAddLoginState);
+    armCloudphoneSmsAutoSubmit(accId);
+    const codeInput = document.getElementById('cloudphone-sms-code');
+    if (codeInput) codeInput.focus();
+    pollCloudphoneAddLoginStatus(accId);
+    return true;
+  } catch (error) {
+    if (status) status.innerText = `发送失败：${error.message}`;
+    if (sendBtn) { sendBtn.disabled = false; sendBtn.innerText = '获取验证码'; }
+    return false;
+  }
+}
+
+async function submitCloudphoneAddSmsCode(accId) {
+  const state = cloudphoneAddLoginState;
+  if (!accId || state.success || state.submitting) return false;
+  const phone = document.getElementById('cloudphone-phone')?.value.trim() || '';
+  const code = document.getElementById('cloudphone-sms-code')?.value.trim() || '';
+  const status = document.getElementById('cloudphone-sms-status');
+  const saveBtn = document.getElementById('btn-save-account-cloudphone');
+  if (!code) {
+    if (status) status.innerText = '请输入短信验证码';
+    return false;
+  }
+  state.submitting = true;
+  if (saveBtn) { saveBtn.disabled = true; saveBtn.innerText = '正在登录…'; }
+  if (status) status.innerText = '正在提交验证码…';
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/cloudphone/login/sms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, code })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      throw cloudphoneLoginHttpError(res, data, '短信登录失败');
+    }
+    if (status) status.innerText = data.message || '已提交验证码，正在等待登录结果…';
+    if (data.loggedIn) {
+      onCloudphoneAddLoginSuccess(false);
+      return true;
+    }
+    // 快速轮询（500ms）；最多再等 5 秒就收尾，后台继续完成登录。
+    pollCloudphoneAddLoginStatus(accId, 500);
+    if (state.closeFallbackTimer) clearTimeout(state.closeFallbackTimer);
+    state.closeFallbackTimer = setTimeout(() => {
+      state.closeFallbackTimer = null;
+      if (state.accId === accId && !state.success) onCloudphoneAddLoginSuccess(true);
+    }, 5000);
+    return true;
+  } catch (error) {
+    state.submitting = false;
+    if (status) status.innerText = `登录失败：${error.message}`;
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.innerText = '登录'; }
+    return false;
+  }
+}
+
+async function sendCloudphoneAddSmsCode() {
+  const phone = document.getElementById('cloudphone-phone')?.value.trim() || '';
+  const status = document.getElementById('cloudphone-sms-status');
+  if (!/^1\d{10}$/.test(phone)) {
+    if (status) status.innerText = '请输入正确的 11 位手机号';
+    return;
+  }
+  // 账号尚未创建时，走保存流程：创建账号 → 启动无头登录 → 发送验证码。
+  if (!cloudphoneAddLoginState.accId) {
+    await saveCloudphoneAccount();
+    return;
+  }
+  try {
+    await startCloudphonePanelLogin(cloudphoneAddLoginState.accId, phone);
+  } catch (error) {
+    if (status) status.innerText = error.message;
+    showToast(error.message, 'error');
+    return;
+  }
+  await requestCloudphoneAddSmsCode(cloudphoneAddLoginState.accId);
+}
+
+async function saveCloudphoneAccount() {
+  // 自动提交与手动点击可能同时触发：登录中/已成功时直接忽略，避免重复登录把刚建立的会话重启。
+  if (cloudphoneAddLoginState.success || cloudphoneAddLoginState.submitting) return;
+  const rawName = document.getElementById('cloudphone-name')?.value.trim() || '';
+  const phone = document.getElementById('cloudphone-phone')?.value.trim() || '';
+  const code = document.getElementById('cloudphone-sms-code')?.value.trim() || '';
+  const status = document.getElementById('cloudphone-sms-status');
+  if (!/^1\d{10}$/.test(phone)) {
+    if (status) status.innerText = '请输入正确的 11 位手机号';
+    showToast('请输入正确的 11 位手机号', 'error');
+    return;
+  }
+  const name = rawName || phone;
+
+  const button = document.getElementById('btn-save-account-cloudphone');
+  try {
+    if (!cloudphoneAddLoginState.accId) {
+      if (button) { button.disabled = true; button.innerText = '正在创建账号…'; }
+      const res = await authFetch('/api/accounts/cloudphone/add', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, user: phone })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        showToast(data.error || `添加云手机账号失败（HTTP ${res.status}）`, 'error');
+        if (button) { button.disabled = false; button.innerText = '保存并发送验证码'; }
+        return;
+      }
+      cloudphoneAddLoginState.accId = data.account?.id || null;
+      // 登录完成后再刷新账号列表；这里刷新会拉全部账号的 liveMetrics，
+      // 与启动浏览器/发短信争抢服务端资源，明显拖慢登录。
+    }
+    const accId = cloudphoneAddLoginState.accId;
+    if (!accId) throw new Error('账号创建失败');
+    if (button) { button.disabled = true; button.innerText = code ? '正在登录…' : '正在打开短信登录…'; }
+    await startCloudphonePanelLogin(accId, phone);
+    if (code) {
+      await submitCloudphoneAddSmsCode(accId);
+    } else {
+      await requestCloudphoneAddSmsCode(accId);
+    }
+  } catch (error) {
+    if (status) status.innerText = error.message;
+    showToast(error.message, 'error');
+  } finally {
+    // 登录中/已成功时保持禁用，等待轮询自动关闭弹窗；失败才恢复可点。
+    if (button && !cloudphoneAddLoginState.success && !cloudphoneAddLoginState.submitting) {
+      button.disabled = false;
+      button.innerText = cloudphoneAddLoginState.accId ? '登录' : '保存并发送验证码';
+    }
+  }
+}
+
+function pollCloudphoneAddLoginStatus(accId, intervalMs = 2000) {
+  if (!accId || cloudphoneAddLoginState.success) return;
+  const delay = Math.max(300, Number(intervalMs) || 2000);
+  if (cloudphoneAddLoginState.statusTimer) clearTimeout(cloudphoneAddLoginState.statusTimer);
+  cloudphoneAddLoginState.statusTimer = setTimeout(async () => {
+    if (cloudphoneAddLoginState.success || cloudphoneAddLoginState.accId !== accId) return;
+    const modal = document.getElementById('account-modal');
+    // 弹窗已关闭就不再继续轮询（登录 worker 仍会在后台完成并保存登录态）。
+    if (modal && modal.classList.contains('hidden')) return;
+    try {
+      const res = await authFetch(`/api/accounts/${accId}/cloudphone/login/status`, { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      // 登录成功的判定：已保存登录态，或面板登录 worker 已退出并转入无头保活。
+      const keepaliveReady = data.hasSavedSession === true
+        && data.panelLogin === false
+        && ['starting', 'restoring_session', 'instance_ready', 'websocket_idle', 'websocket_active'].includes(data.sessionState);
+      if (res.ok && (data.loggedIn || keepaliveReady)) {
+        onCloudphoneAddLoginSuccess();
+        return;
+      }
+      const status = document.getElementById('cloudphone-sms-status');
+      if (status && res.ok) {
+        if (data.sliderState === 'solving' && data.sliderMessage) status.innerText = data.sliderMessage;
+        else if (data.sessionState === 'error' && data.sessionMessage) status.innerText = data.sessionMessage;
+      }
+    } catch (error) { /* 继续轮询 */ }
+    const stillOpen = document.getElementById('account-modal');
+    if (cloudphoneAddLoginState.accId === accId
+        && stillOpen && !stillOpen.classList.contains('hidden')) {
+      pollCloudphoneAddLoginStatus(accId, delay);
+    }
+  }, delay);
+}
+
+function onCloudphoneAddLoginSuccess(provisional = false) {
+  if (cloudphoneAddLoginState.success) return;
+  cloudphoneAddLoginState.success = true;
+  cloudphoneAddLoginState.submitting = true;
+  const accId = cloudphoneAddLoginState.accId;
+  if (cloudphoneAddLoginState.statusTimer) { clearTimeout(cloudphoneAddLoginState.statusTimer); cloudphoneAddLoginState.statusTimer = null; }
+  if (cloudphoneAddLoginState.closeFallbackTimer) { clearTimeout(cloudphoneAddLoginState.closeFallbackTimer); cloudphoneAddLoginState.closeFallbackTimer = null; }
+  const status = document.getElementById('cloudphone-sms-status');
+  if (status) status.innerText = provisional ? '验证码已提交，后台正在完成登录…' : '登录成功，正在转入后台保活…';
+  showToast(
+    provisional ? '验证码已提交，后台正在完成登录' : '移动云手机登录成功，已加密保存登录态',
+    provisional ? 'info' : 'success'
+  );
+  setTimeout(() => {
+    closeModal('account-modal');
+    resetCloudphoneAddLoginUi();
+    loadAccounts(true);
+    setTimeout(() => loadAccounts(true), 2500);
+    setTimeout(() => loadAccounts(true), 8000);
+    if (accId) cloudphoneLastPhoneByAccount.delete(accId);
+  }, 900);
+}
+
+// 已有账号「重新登录」：同样走面板内短信验证，不再打开可见浏览器。
+async function openCloudphoneReloginModal(accId) {
+  const acc = accounts.find(a => a.id === accId);
+  if (!acc) return;
+  const sessionState = acc?.liveMetrics?.sessionState || acc?.sessionState;
+  if (sessionState === 'websocket_active' &&
+      !confirm('当前云手机会话正常。重新登录会结束当前会话并需要重新接收短信验证码。确定继续吗？')) {
+    return;
+  }
+  if (!(await stopCloudphoneHeadfulIfActive(accId))) return;
+  resetCloudphoneAddLoginUi();
+  cloudphoneAddLoginState.accId = accId;
+  const accIdEl = document.getElementById('acc-id');
+  if (accIdEl) accIdEl.value = accId;
+  const tabs = document.getElementById('platform-tabs-container');
+  if (tabs) tabs.style.display = 'none';
+  openModal('account-modal');
+  switchAddAccountPlatform('cloudphone');
+  const title = document.getElementById('modal-account-title');
+  if (title) title.innerText = `重新登录移动云手机 [${acc.name || acc.user}]`;
+  const nameEl = document.getElementById('cloudphone-name');
+  if (nameEl) nameEl.value = acc.name || '';
+  const phoneEl = document.getElementById('cloudphone-phone');
+  if (phoneEl) phoneEl.value = /^1\d{10}$/.test(String(acc.user || '')) ? acc.user : '';
+  const codeEl = document.getElementById('cloudphone-sms-code');
+  if (codeEl) codeEl.value = '';
+  const saveBtn = document.getElementById('btn-save-account-cloudphone');
+  if (saveBtn) { saveBtn.disabled = false; saveBtn.innerText = '发送验证码'; }
+  const status = document.getElementById('cloudphone-sms-status');
+  if (status) status.innerText = '请输入手机号获取验证码；出现安全验证滑块时会自动完成。';
+}
+
+function switchMiguAddLoginTab(tab) {
+  miguAddLoginState.tab = tab === 'pwd' ? 'pwd' : (tab === 'sms' ? 'sms' : 'qr');
+  const tabQr = document.getElementById('migu-add-tab-qr');
+  const tabSms = document.getElementById('migu-add-tab-sms');
+  const tabPwd = document.getElementById('migu-add-tab-pwd');
+  const panelQr = document.getElementById('migu-add-panel-qr');
+  const panelSms = document.getElementById('migu-add-panel-sms');
+  const panelPwd = document.getElementById('migu-add-panel-pwd');
+  const saveBtn = document.getElementById('btn-save-account-migu');
+  if (tabQr) tabQr.className = miguAddLoginState.tab === 'qr' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (tabSms) tabSms.className = miguAddLoginState.tab === 'sms' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (tabPwd) tabPwd.className = miguAddLoginState.tab === 'pwd' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (panelQr) panelQr.classList.toggle('hidden', miguAddLoginState.tab !== 'qr');
+  if (panelSms) panelSms.classList.toggle('hidden', miguAddLoginState.tab !== 'sms');
+  if (panelPwd) panelPwd.classList.toggle('hidden', miguAddLoginState.tab !== 'pwd');
+  if (saveBtn) {
+    const currentTab = miguAddLoginState.tab;
+    if (!miguAddLoginState.accId) {
+      saveBtn.disabled = false;
+      saveBtn.innerText = currentTab === 'qr' ? '保存并生成二维码' : (currentTab === 'sms' ? '保存并发送验证码' : '保存并登录');
+    } else {
+      saveBtn.disabled = false;
+      saveBtn.innerText = currentTab === 'qr' ? '刷新二维码' : '登录';
+    }
+  }
+}
+
+function resetMiguAddLoginUi() {
+  miguAddLoginState.accId = null;
+  miguAddLoginState.tab = 'qr';
+  miguAddLoginState.success = false;
+  if (miguAddLoginState.qrTimer) { clearTimeout(miguAddLoginState.qrTimer); miguAddLoginState.qrTimer = null; }
+  if (miguAddLoginState.statusTimer) { clearTimeout(miguAddLoginState.statusTimer); miguAddLoginState.statusTimer = null; }
+  const qrImg = document.getElementById('migu-add-qr-img');
+  const loading = document.getElementById('migu-add-qr-loading');
+  const status = document.getElementById('migu-add-qr-status');
+  const refresh = document.getElementById('migu-add-qr-refresh');
+  const captchaGroup = document.getElementById('migu-add-captcha-group');
+  const smsCaptchaGroup = document.getElementById('migu-add-sms-captcha-group');
+  if (qrImg) { qrImg.removeAttribute('src'); qrImg.style.display = 'none'; }
+  if (loading) { loading.style.display = 'flex'; loading.innerText = '点击下方「保存并生成二维码」'; }
+  if (status) status.innerText = '等待生成二维码…';
+  if (refresh) refresh.style.display = 'none';
+  if (captchaGroup) captchaGroup.classList.add('hidden');
+  if (smsCaptchaGroup) smsCaptchaGroup.classList.add('hidden');
+  ['migu-user-sms', 'migu-add-sms-code', 'migu-add-sms-captcha'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.value = '';
+  });
+  const smsStatus = document.getElementById('migu-add-sms-status');
+  if (smsStatus) smsStatus.innerText = '';
+  if (miguAddLoginState.smsTimer) { clearInterval(miguAddLoginState.smsTimer); miguAddLoginState.smsTimer = null; }
+  const smsSendBtn = document.getElementById('migu-add-sms-send');
+  if (smsSendBtn) { smsSendBtn.disabled = false; smsSendBtn.innerText = '获取验证码'; }
+  const button = document.getElementById('btn-save-account-migu');
+  if (button) { button.disabled = false; button.innerText = '保存并生成二维码'; }
+  switchMiguAddLoginTab('qr');
+}
+
+async function saveMiguAccount() {
+  const tab = miguAddLoginState.tab;
+  const nameInput = tab === 'qr' ? 'migu-name' : (tab === 'sms' ? 'migu-name-sms' : 'migu-name-pwd');
+  const userInput = tab === 'sms' ? 'migu-user-sms' : 'migu-user';
+  const rawName = document.getElementById(nameInput)?.value.trim() || '';
+  const user = document.getElementById(userInput)?.value.trim() || '';
+  const password = document.getElementById('migu-password')?.value || '';
+  const code = document.getElementById('migu-add-sms-code')?.value.trim() || '';
+  const name = rawName || ((tab !== 'qr' && user) ? user : `咪咕云电脑-${String(Date.now()).slice(-6)}`);
+
+  if (tab === 'pwd' && (!user || !password)) {
+    showToast('请填写手机号和密码', 'error');
+    return;
+  }
+  if (tab === 'sms' && !/^1\d{10}$/.test(user)) {
+    showToast('请填写正确的 11 位手机号', 'error');
+    return;
+  }
+
+  const button = document.getElementById('btn-save-account-migu');
+  // 二维码刷新/验证码重试时账号已经创建，不能再走 add。
+  if (!miguAddLoginState.accId) {
+    if (button) { button.disabled = true; button.innerText = '正在创建账号…'; }
+    try {
+      const res = await authFetch('/api/accounts/migu/add', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, user: user || name })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        showToast(data.error || `添加咪咕账号失败（HTTP ${res.status}）`, 'error');
+        if (button) {
+          button.disabled = false;
+          button.innerText = tab === 'qr' ? '保存并生成二维码' : (tab === 'sms' ? '保存并发送验证码' : '保存并登录');
+        }
+        return;
+      }
+      miguAddLoginState.accId = data.account.id;
+      await loadAccounts(true);
+    } catch (error) {
+      showToast('网络请求异常: ' + error.message, 'error');
+      if (button) { button.disabled = false; }
+      return;
+    }
+  }
+
+  if (tab === 'qr') {
+    await startMiguAddQr(miguAddLoginState.accId);
+  } else if (tab === 'sms') {
+    if (code) {
+      await submitMiguAddSmsLogin(miguAddLoginState.accId);
+    } else {
+      await requestMiguAddSmsCode(miguAddLoginState.accId);
+    }
+  } else {
+    await submitMiguAddPassword(miguAddLoginState.accId);
+  }
+}
+
+async function requestMiguAddSmsCode(accId) {
+  const phone = document.getElementById('migu-user-sms')?.value.trim() || '';
+  const captcha = document.getElementById('migu-add-sms-captcha')?.value.trim() || '';
+  const status = document.getElementById('migu-add-sms-status');
+  const button = document.getElementById('migu-add-sms-send');
+  if (!/^1\d{10}$/.test(phone)) {
+    if (status) status.innerText = '请输入正确的 11 位手机号';
+    return;
+  }
+  if (button) { button.disabled = true; button.innerText = '发送中…'; }
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/login/sms/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, captcha })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    const message = (data.result && data.result.message) || '验证码已发送，请查收短信';
+    const captchaImage = data.login && data.login.captcha;
+    if (captchaImage) {
+      applyMiguCaptcha('migu-add-sms-captcha-group', 'migu-add-sms-captcha-img', captchaImage);
+      if (status) status.innerText = message.includes('图形') ? message : `${message}（需输入图形验证码后重新获取）`;
+      if (button) { button.disabled = false; button.innerText = '获取验证码'; }
+      return;
+    }
+    applyMiguCaptcha('migu-add-sms-captcha-group', 'migu-add-sms-captcha-img', '');
+    if (status) status.innerText = message;
+    showToast(message, 'success');
+    startMiguSmsCountdown('migu-add-sms-send', miguAddLoginState);
+    pollMiguAddLoginStatus();
+  } catch (error) {
+    if (status) status.innerText = `发送失败：${error.message}`;
+    if (button) { button.disabled = false; button.innerText = '获取验证码'; }
+  } finally {
+    // 账号已创建，底部主按钮切换为「登录」（输入验证码后使用）。
+    const saveBtn = document.getElementById('btn-save-account-migu');
+    if (saveBtn) { saveBtn.disabled = false; saveBtn.innerText = '登录'; }
+  }
+}
+
+async function sendMiguAddSmsCode() {
+  if (!miguAddLoginState.accId) {
+    // 账号还没创建：创建后 saveMiguAccount 会直接发送验证码。
+    await saveMiguAccount();
+    return;
+  }
+  await requestMiguAddSmsCode(miguAddLoginState.accId);
+}
+
+async function submitMiguAddSmsLogin(accId) {
+  const phone = document.getElementById('migu-user-sms')?.value.trim() || '';
+  const code = document.getElementById('migu-add-sms-code')?.value.trim() || '';
+  const captcha = document.getElementById('migu-add-sms-captcha')?.value.trim() || '';
+  const status = document.getElementById('migu-add-sms-status');
+  const button = document.getElementById('btn-save-account-migu');
+  if (!phone || !code) {
+    if (status) status.innerText = '请填写手机号和短信验证码';
+    return;
+  }
+  if (button) { button.disabled = true; button.innerText = '登录中…'; }
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/login/sms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, code, captcha })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (data.login && data.login.loggedIn) {
+      onMiguAddLoginSuccess();
+      return;
+    }
+    if (data.login && data.login.captcha) {
+      applyMiguCaptcha('migu-add-sms-captcha-group', 'migu-add-sms-captcha-img', data.login.captcha);
+      if (status) status.innerText = '需要图形验证码，请输入后再次登录';
+      return;
+    }
+    if (status) status.innerText = (data.result && data.result.message) || '已提交登录，请稍候…';
+    pollMiguAddLoginStatus();
+  } catch (error) {
+    if (status) status.innerText = `登录失败：${error.message}`;
+  } finally {
+    if (button) { button.disabled = false; button.innerText = '登录'; }
+  }
+}
+
+async function startMiguAddQr(accId, forceRefresh = false) {
+  const status = document.getElementById('migu-add-qr-status');
+  const qrImg = document.getElementById('migu-add-qr-img');
+  const loading = document.getElementById('migu-add-qr-loading');
+  const refresh = document.getElementById('migu-add-qr-refresh');
+  const button = document.getElementById('btn-save-account-migu');
+  miguAddLoginState.accId = accId;
+  miguAddLoginState.qrSeq += 1;
+  const seq = miguAddLoginState.qrSeq;
+  if (miguAddLoginState.qrTimer) { clearTimeout(miguAddLoginState.qrTimer); miguAddLoginState.qrTimer = null; }
+  if (status) status.innerText = '正在生成二维码…';
+  if (loading) { loading.style.display = 'flex'; loading.innerText = '正在生成二维码…'; }
+  if (qrImg) qrImg.style.display = 'none';
+  if (button) { button.disabled = true; button.innerText = '二维码登录中…'; }
+  try {
+    await authFetch(`/api/accounts/${accId}/migu/login/start`, { method: 'POST' });
+    const res = await authFetch(`/api/accounts/${accId}/migu/login/qr`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh: forceRefresh === true })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (seq !== miguAddLoginState.qrSeq) return;
+    if (!res.ok || !data.success || !data.qrcUrl) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (qrImg) { qrImg.src = data.qrcUrl; qrImg.style.display = 'block'; }
+    if (loading) loading.style.display = 'none';
+    if (status) status.innerText = '请使用微信扫一扫登录「咪咕用户中心」并确认（过期请点刷新）';
+    if (refresh) refresh.style.display = 'inline-block';
+    pollMiguAddLoginStatus();
+  } catch (error) {
+    if (seq !== miguAddLoginState.qrSeq) return;
+    if (status) status.innerText = `二维码生成失败：${error.message}`;
+    if (loading) { loading.style.display = 'flex'; loading.innerText = '二维码生成失败'; }
+    if (button) { button.disabled = false; button.innerText = miguAddLoginState.accId ? '刷新二维码' : '保存并生成二维码'; }
+  }
+}
+
+async function refreshMiguAddQr() {
+  if (!miguAddLoginState.accId) return;
+  await startMiguAddQr(miguAddLoginState.accId, true);
+}
+
+function scheduleMiguAddQrPoll(delayMs = 2000) {
+  if (!miguAddLoginState.accId) return;
+  if (miguAddLoginState.qrTimer) clearTimeout(miguAddLoginState.qrTimer);
+  miguAddLoginState.qrTimer = setTimeout(pollMiguAddQr, delayMs);
+}
+
+async function pollMiguAddQr() {
+  const accId = miguAddLoginState.accId;
+  if (!accId) return;
+  const status = document.getElementById('migu-add-qr-status');
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/login/qr/status`, { cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) throw new Error(data.error || `HTTP ${res.status}`);
+    const qr = data.qr || {};
+    const login = data.login || {};
+    if (login.loggedIn) { onMiguAddLoginSuccess(); return; }
+    if (qr.status === 2000) {
+      if (status) status.innerText = '扫码已确认，正在完成登录…';
+      scheduleMiguAddQrPoll(1000);
+      return;
+    }
+    if (qr.status === 4072) {
+      if (status) status.innerText = '二维码已过期，请点「刷新二维码」';
+      const refresh = document.getElementById('migu-add-qr-refresh');
+      if (refresh) refresh.style.display = 'inline-block';
+      return;
+    }
+    if (status) status.innerText = qr.status === 4074 ? '等待微信扫码…' : (qr.message || '等待微信扫码…');
+    scheduleMiguAddQrPoll(2000);
+  } catch (error) {
+    if (status) status.innerText = `查询扫码状态失败：${error.message}`;
+    scheduleMiguAddQrPoll(3000);
+  }
+}
+
+async function submitMiguAddPassword(accId) {
+  const user = document.getElementById('migu-user')?.value.trim() || '';
+  const password = document.getElementById('migu-password')?.value || '';
+  const captcha = document.getElementById('migu-add-captcha')?.value.trim() || '';
+  const status = document.getElementById('migu-add-pwd-status');
+  const button = document.getElementById('btn-save-account-migu');
+  if (!user || !password) {
+    showToast('请填写手机号和密码', 'error');
+    return;
+  }
+  if (button) { button.disabled = true; button.innerText = '登录中…'; }
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/login/password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone: user, password, captcha })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    if (data.login && data.login.loggedIn) { onMiguAddLoginSuccess(); return; }
+    if (data.login && data.login.captcha) {
+      const group = document.getElementById('migu-add-captcha-group');
+      const img = document.getElementById('migu-add-captcha-img');
+      if (group) group.classList.remove('hidden');
+      if (img) img.src = data.login.captcha;
+      if (status) status.innerText = '需要图形验证码，请输入后再次点「登录」';
+      if (button) { button.disabled = false; button.innerText = '登录'; }
+      return;
+    }
+    if (status) status.innerText = (data.result && data.result.message) || '已提交登录，请稍候…';
+    pollMiguAddLoginStatus();
+  } catch (error) {
+    if (status) status.innerText = `登录失败：${error.message}`;
+    if (button) { button.disabled = false; button.innerText = '登录'; }
+  }
+}
+
+function pollMiguAddLoginStatus() {
+  const accId = miguAddLoginState.accId;
+  if (!accId) return;
+  if (miguAddLoginState.statusTimer) clearTimeout(miguAddLoginState.statusTimer);
+  miguAddLoginState.statusTimer = setTimeout(async () => {
+    if (!miguAddLoginState.accId) return;
+    try {
+      const res = await authFetch(`/api/accounts/${miguAddLoginState.accId}/migu/login/status`, { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.loggedIn) { onMiguAddLoginSuccess(); return; }
+      if (res.ok && data.captcha) {
+        const group = document.getElementById('migu-add-captcha-group');
+        const img = document.getElementById('migu-add-captcha-img');
+        if (group) group.classList.remove('hidden');
+        if (img) img.src = data.captcha;
+      }
+    } catch (error) { /* 继续轮询 */ }
+    if (miguAddLoginState.accId) pollMiguAddLoginStatus();
+  }, 2000);
+}
+
+function onMiguAddLoginSuccess() {
+  const accId = miguAddLoginState.accId;
+  miguAddLoginState.success = true;
+  if (miguAddLoginState.qrTimer) { clearTimeout(miguAddLoginState.qrTimer); miguAddLoginState.qrTimer = null; }
+  if (miguAddLoginState.statusTimer) { clearTimeout(miguAddLoginState.statusTimer); miguAddLoginState.statusTimer = null; }
+  const status = document.getElementById('migu-add-qr-status');
+  if (status) status.innerText = '登录成功，正在打开云电脑…';
+  showToast('咪咕登录成功，正在建立画面会话；稍后点卡片上的「查看画面（noVNC）」', 'success');
+  setTimeout(() => {
+    closeModal('account-modal');
+    resetMiguAddLoginUi();
+    loadAccounts(true);
+    setTimeout(() => loadAccounts(true), 2500);
+    setTimeout(() => loadAccounts(true), 8000);
+  }, 800);
+}
+
+async function relaunchMiguAccount(accId) {
+  if (!confirm('重新登录会结束当前会话并关闭常驻画面，云电脑内数据可能被清空、挂机任务会掉线。确定继续吗？')) return;
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/relaunch`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      showToast(data.message || '请完成扫码或手机密码登录', 'success');
+      await loadAccounts(true);
+      openMiguLogin(accId);
+    } else {
+      showToast(data.error || `重新登录失败（HTTP ${res.status}）`, 'error');
+    }
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+  }
+}
+
+// 按需启动 x11vnc 后再打开 noVNC：只连接已经存在的有头浏览器窗口，不会新建会话。
+async function openMiguVnc(accId) {
+  // 必须在 await 之前同步开窗，否则会被浏览器当成弹窗拦截。
+  const win = window.open('about:blank', '_blank');
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/vnc/open`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.url) throw new Error(data.error || `打开画面失败（HTTP ${res.status}）`);
+    if (data.viewerActive === false) {
+      // 没有浏览器窗口时 noVNC 必然是空白：关掉空标签页，引导用户显式启动画面。
+      if (win) win.close();
+      showToast('当前没有画面窗口；启动会重新进入云电脑并重启桌面', 'warning');
+      startMiguViewer(accId);
+      return;
+    }
+    if (win) win.location.href = data.url;
+    else window.open(data.url, '_blank', 'noopener');
+  } catch (error) {
+    if (win) win.close();
+    showToast(`打开画面失败：${error.message}`, 'error');
+  }
+}
+
+// 关闭画面但保留原生链：释放 Chromium/Xvfb/x11vnc，原生链继续维持会话。
+// 约 2 小时内重新打开可附着同一 flow；超过后平台会回收，再次打开将重置桌面。
+async function closeMiguViewerKeepNative(accId) {
+  if (!confirm('关闭画面会释放 Chromium 和显示资源，但原生链单独最多维持约 2 小时；超过后平台会以 flow inactive timeout 回收会话。\n\n再次打开会重新进入云电脑并重启桌面。\n\n确定关闭画面吗？')) return;
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/viewer/stop`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    showToast('画面已关闭，原生链继续保活；请尽量在 2 小时内重新打开', 'success');
+    await loadAccounts(true);
+    setTimeout(() => loadAccounts(true), 1500);
+  } catch (error) {
+    showToast(`关闭画面失败：${error.message}`, 'error');
+  }
+}
+
+// 【2026-10-30 用户要求】卡片不再提供内置查看器入口：查看画面统一走 noVNC 链接，
+// 避免 startViewer() 新建会话导致云电脑重置。此函数保留仅为兼容旧页面缓存，不再被卡片调用。
+function startMiguViewer(accId) {
+  const acc = accounts.find(item => item.id === accId);
+  if (acc && acc.hasStorageState === false) {
+    openMiguLogin(accId);
+    return;
+  }
+  const viewerLost = acc && (acc.viewerLost === true || acc.liveMetrics?.viewerLost === true);
+  const nativeOnly = acc
+    && acc.viewerActive !== true
+    && acc.liveMetrics?.viewerActive !== true
+    && (acc.connected === true || acc.liveMetrics?.connected === true);
+  const message = nativeOnly
+    ? `${viewerLost ? '常驻画面曾意外关闭。' : ''}当前只有原生长链在保活，但没有画面窗口。启动画面会重新进入云电脑，导致桌面重启；只有保持 viewer 常开、用 noVNC 查看才不会重启。确定启动吗？`
+    : '当前原生链未在保活，启动画面会新建云电脑会话并重置桌面。确定启动吗？';
+  const modal = document.getElementById('migu-start-confirm-modal');
+  if (!modal) {
+    // 旧页面缓存没有新弹窗时，退回直接启动，避免卡住。
+    openMiguViewer(accId);
+    return;
+  }
+  const text = document.getElementById('migu-start-confirm-text');
+  if (text) text.innerText = message;
+  const ok = document.getElementById('migu-start-confirm-ok');
+  if (ok) {
+    ok.onclick = () => {
+      closeModal('migu-start-confirm-modal');
+      openMiguViewer(accId);
+    };
+  }
+  openModal('migu-start-confirm-modal');
+}
+
+async function endMiguSession(accId) {
+  if (!confirm('结束会话会关闭常驻画面浏览器和原生长链，云电脑内数据可能被平台清空、挂机任务会掉线。确定结束？')) {
+    return;
+  }
+  if (miguViewerState.accId === accId) closeMiguViewer();
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/session/stop`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      showToast('咪咕会话已结束（云电脑数据可能已清空）', 'warning');
+      await loadAccounts(true);
+    } else {
+      showToast(data.error || `结束会话失败（HTTP ${res.status}）`, 'error');
+    }
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+  }
+}
+
+function openMiguLogin(accId) {
+  const modal = document.getElementById('migu-login-modal');
+  const qrStatus = document.getElementById('migu-login-qr-status');
+  const globalStatus = document.getElementById('migu-login-global-status');
+  if (!modal) return;
+  closeMiguLoginTimers();
+  miguLoginState.accId = accId;
+  miguLoginState.success = false;
+  miguLoginState.tab = 'qr';
+  const qrImg = document.getElementById('migu-login-qr-img');
+  if (qrImg) qrImg.removeAttribute('src');
+  if (qrStatus) qrStatus.innerText = '正在生成二维码…';
+  if (globalStatus) globalStatus.innerText = '正在启动咪咕登录…';
+  const captchaGroup = document.getElementById('migu-login-captcha-group');
+  if (captchaGroup) captchaGroup.classList.add('hidden');
+  const pwdStatus = document.getElementById('migu-login-pwd-status');
+  if (pwdStatus) pwdStatus.innerText = '';
+  document.getElementById('migu-login-phone') && (document.getElementById('migu-login-phone').value = '');
+  document.getElementById('migu-login-password') && (document.getElementById('migu-login-password').value = '');
+  document.getElementById('migu-login-captcha') && (document.getElementById('migu-login-captcha').value = '');
+  document.getElementById('migu-login-sms-phone') && (document.getElementById('migu-login-sms-phone').value = '');
+  document.getElementById('migu-login-sms-code') && (document.getElementById('migu-login-sms-code').value = '');
+  document.getElementById('migu-login-sms-captcha') && (document.getElementById('migu-login-sms-captcha').value = '');
+  const smsCaptchaGroup = document.getElementById('migu-login-sms-captcha-group');
+  if (smsCaptchaGroup) smsCaptchaGroup.classList.add('hidden');
+  const smsStatus = document.getElementById('migu-login-sms-status');
+  if (smsStatus) smsStatus.innerText = '';
+  if (miguLoginState.smsTimer) { clearInterval(miguLoginState.smsTimer); miguLoginState.smsTimer = null; }
+  const smsSendBtn = document.getElementById('migu-login-sms-send');
+  if (smsSendBtn) { smsSendBtn.disabled = false; smsSendBtn.innerText = '获取验证码'; }
+  // 初始打开只由下面的 /login/start 回调生成二维码，避免两次并发刷新：
+  // 后生成的 iframe 会销毁前一张二维码，用户扫到旧图就会“确认后没反应”。
+  switchMiguLoginTab('qr', { skipRefresh: true });
+  modal.classList.remove('hidden');
+
+  authFetch(`/api/accounts/${accId}/migu/login/start`, { method: 'POST' })
+    .then(async (res) => {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (globalStatus) globalStatus.innerText = data.error || `启动登录失败（HTTP ${res.status}）`;
+        return;
+      }
+      if (globalStatus) globalStatus.innerText = '登录会话已就绪，请扫码或使用手机密码登录';
+      refreshMiguLoginQr();
+      pollMiguLoginStatus();
+    })
+    .catch((error) => {
+      if (globalStatus) globalStatus.innerText = `启动登录失败：${error.message}`;
+    });
+}
+
+function closeMiguLoginTimers() {
+  if (miguLoginState.qrTimer) {
+    clearTimeout(miguLoginState.qrTimer);
+    miguLoginState.qrTimer = null;
+  }
+  if (miguLoginState.statusTimer) {
+    clearTimeout(miguLoginState.statusTimer);
+    miguLoginState.statusTimer = null;
+  }
+  if (miguLoginState.smsTimer) {
+    clearInterval(miguLoginState.smsTimer);
+    miguLoginState.smsTimer = null;
+  }
+}
+
+function closeMiguLogin() {
+  const accId = miguLoginState.accId;
+  const success = miguLoginState.success;
+  closeMiguLoginTimers();
+  miguLoginState.accId = null;
+  miguLoginState.success = false;
+  closeModal('migu-login-modal');
+  if (accId && !success) {
+    authFetch(`/api/accounts/${accId}/migu/login/stop`, { method: 'POST' }).catch(() => {});
+  }
+}
+
+function switchMiguLoginTab(tab, options = {}) {
+  miguLoginState.tab = tab === 'pwd' ? 'pwd' : (tab === 'sms' ? 'sms' : 'qr');
+  const tabQr = document.getElementById('migu-login-tab-qr');
+  const tabSms = document.getElementById('migu-login-tab-sms');
+  const tabPwd = document.getElementById('migu-login-tab-pwd');
+  const panelQr = document.getElementById('migu-login-panel-qr');
+  const panelSms = document.getElementById('migu-login-panel-sms');
+  const panelPwd = document.getElementById('migu-login-panel-pwd');
+  if (tabQr) tabQr.className = miguLoginState.tab === 'qr' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (tabSms) tabSms.className = miguLoginState.tab === 'sms' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (tabPwd) tabPwd.className = miguLoginState.tab === 'pwd' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (panelQr) panelQr.classList.toggle('hidden', miguLoginState.tab !== 'qr');
+  if (panelSms) panelSms.classList.toggle('hidden', miguLoginState.tab !== 'sms');
+  if (panelPwd) panelPwd.classList.toggle('hidden', miguLoginState.tab !== 'pwd');
+  if (miguLoginState.tab === 'qr' && !options.skipRefresh) refreshMiguLoginQr();
+}
+
+async function refreshMiguLoginQr(force = false) {
+  const accId = miguLoginState.accId;
+  if (!accId) return;
+  const status = document.getElementById('migu-login-qr-status');
+  const img = document.getElementById('migu-login-qr-img');
+  if (miguLoginState.qrTimer) {
+    clearTimeout(miguLoginState.qrTimer);
+    miguLoginState.qrTimer = null;
+  }
+  // 只允许最后一次请求更新界面，避免旧响应把新二维码覆盖掉。
+  miguLoginState.qrSeq += 1;
+  const seq = miguLoginState.qrSeq;
+  if (status) status.innerText = '正在生成二维码…';
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/login/qr`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh: force === true })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (seq !== miguLoginState.qrSeq) return;
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (img && data.qrcUrl) img.src = data.qrcUrl;
+    if (status) status.innerText = '请使用微信扫一扫登录「咪咕用户中心」并确认（过期请点刷新）';
+    pollMiguLoginStatus();
+  } catch (error) {
+    if (seq === miguLoginState.qrSeq && status) status.innerText = `二维码生成失败：${error.message}`;
+  }
+}
+
+function scheduleMiguQrPoll(delayMs = 2000) {
+  if (!miguLoginState.accId) return;
+  if (miguLoginState.qrTimer) clearTimeout(miguLoginState.qrTimer);
+  miguLoginState.qrTimer = setTimeout(pollMiguQrStatus, delayMs);
+}
+
+async function pollMiguQrStatus() {
+  const accId = miguLoginState.accId;
+  if (!accId) return;
+  const status = document.getElementById('migu-login-qr-status');
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/login/qr/status`, { cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    const qr = data.qr || {};
+    const login = data.login || {};
+    if (login.loggedIn) {
+      onMiguLoginSuccess();
+      return;
+    }
+    if (qr.status === 2000) {
+      if (status) status.innerText = '扫码已确认，正在完成登录…';
+      scheduleMiguQrPoll(1000);
+      return;
+    }
+    if (qr.status === 4072) {
+      if (status) status.innerText = '二维码已过期，请点「刷新二维码」';
+      return;
+    }
+    if (status) status.innerText = qr.status === 4074 ? '等待微信扫码…' : (qr.message || '等待微信扫码…');
+    scheduleMiguQrPoll(2000);
+  } catch (error) {
+    if (status) status.innerText = `查询扫码状态失败：${error.message}`;
+    scheduleMiguQrPoll(3000);
+  }
+}
+
+function pollMiguLoginStatus() {
+  const accId = miguLoginState.accId;
+  if (!accId) return;
+  if (miguLoginState.statusTimer) clearTimeout(miguLoginState.statusTimer);
+  miguLoginState.statusTimer = setTimeout(async () => {
+    if (!miguLoginState.accId) return;
+    try {
+      const res = await authFetch(`/api/accounts/${miguLoginState.accId}/migu/login/status`, { cache: 'no-store' });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.loggedIn) {
+        onMiguLoginSuccess();
+        return;
+      }
+      if (res.ok && data.captcha) {
+        const group = document.getElementById('migu-login-captcha-group');
+        const img = document.getElementById('migu-login-captcha-img');
+        if (group) group.classList.remove('hidden');
+        if (img) img.src = data.captcha;
+      }
+    } catch (error) { /* 继续轮询 */ }
+    if (miguLoginState.accId) pollMiguLoginStatus();
+  }, 2000);
+}
+
+function onMiguLoginSuccess() {
+  const accId = miguLoginState.accId;
+  miguLoginState.success = true;
+  closeMiguLoginTimers();
+  const status = document.getElementById('migu-login-global-status');
+  if (status) status.innerText = '登录成功，正在打开云电脑…';
+  showToast('咪咕登录成功，正在建立画面会话；稍后点卡片上的「查看画面（noVNC）」', 'success');
+  setTimeout(() => {
+    closeMiguLogin();
+    loadAccounts(true);
+    setTimeout(() => loadAccounts(true), 2500);
+    setTimeout(() => loadAccounts(true), 8000);
+  }, 600);
+}
+
+async function submitMiguPasswordLogin() {
+  const accId = miguLoginState.accId;
+  if (!accId) return;
+  const phone = document.getElementById('migu-login-phone')?.value.trim() || '';
+  const password = document.getElementById('migu-login-password')?.value || '';
+  const captcha = document.getElementById('migu-login-captcha')?.value.trim() || '';
+  const status = document.getElementById('migu-login-pwd-status');
+  const button = document.getElementById('migu-login-pwd-submit');
+  if (!phone || !password) {
+    if (status) status.innerText = '请填写手机号和密码';
+    return;
+  }
+  if (button) { button.disabled = true; button.innerText = '登录中…'; }
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/login/password`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, password, captcha })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (data.login && data.login.loggedIn) {
+      onMiguLoginSuccess();
+      return;
+    }
+    if (data.login && data.login.captcha) {
+      const group = document.getElementById('migu-login-captcha-group');
+      const img = document.getElementById('migu-login-captcha-img');
+      if (group) group.classList.remove('hidden');
+      if (img) img.src = data.login.captcha;
+      if (status) status.innerText = '该账号需要图形验证码，请输入后再次登录';
+      return;
+    }
+    if (status) status.innerText = (data.result && data.result.message) || '已提交登录，请稍候…';
+    pollMiguLoginStatus();
+  } catch (error) {
+    if (status) status.innerText = `登录失败：${error.message}`;
+  } finally {
+    if (button) { button.disabled = false; button.innerText = '登录'; }
+  }
+}
+
+function handleMiguLoginPasswordKey(event) {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    submitMiguPasswordLogin();
+  }
+}
+
+function handleMiguSmsKey(event) {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    submitMiguSmsLogin();
+  }
+}
+
+function applyMiguCaptcha(groupId, imgId, dataUrl) {
+  const group = document.getElementById(groupId);
+  const img = document.getElementById(imgId);
+  if (dataUrl) {
+    if (group) group.classList.remove('hidden');
+    if (img) img.src = dataUrl;
+  } else {
+    if (group) group.classList.add('hidden');
+  }
+}
+
+function startMiguSmsCountdown(buttonId, state) {
+  const button = document.getElementById(buttonId);
+  if (!button) return;
+  if (state.smsTimer) { clearInterval(state.smsTimer); state.smsTimer = null; }
+  let seconds = 60;
+  button.disabled = true;
+  button.innerText = `${seconds}s 后重发`;
+  state.smsTimer = setInterval(() => {
+    seconds -= 1;
+    if (seconds <= 0) {
+      clearInterval(state.smsTimer);
+      state.smsTimer = null;
+      button.disabled = false;
+      button.innerText = '获取验证码';
+      return;
+    }
+    button.innerText = `${seconds}s 后重发`;
+  }, 1000);
+}
+
+async function sendMiguSmsCode() {
+  const accId = miguLoginState.accId;
+  if (!accId) return;
+  const phone = document.getElementById('migu-login-sms-phone')?.value.trim() || '';
+  const captcha = document.getElementById('migu-login-sms-captcha')?.value.trim() || '';
+  const status = document.getElementById('migu-login-sms-status');
+  const button = document.getElementById('migu-login-sms-send');
+  if (!/^1\d{10}$/.test(phone)) {
+    if (status) status.innerText = '请输入正确的 11 位手机号';
+    return;
+  }
+  if (button) { button.disabled = true; button.innerText = '发送中…'; }
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/login/sms/send`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, captcha })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.success) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    const message = (data.result && data.result.message) || '验证码已发送，请查收短信';
+    const captchaImage = data.login && data.login.captcha;
+    if (captchaImage) {
+      applyMiguCaptcha('migu-login-sms-captcha-group', 'migu-login-sms-captcha-img', captchaImage);
+      if (status) status.innerText = message.includes('图形') ? message : `${message}（需输入图形验证码后重新获取）`;
+      if (button) { button.disabled = false; button.innerText = '获取验证码'; }
+      return;
+    }
+    applyMiguCaptcha('migu-login-sms-captcha-group', 'migu-login-sms-captcha-img', '');
+    if (status) status.innerText = message;
+    showToast(message, 'success');
+    startMiguSmsCountdown('migu-login-sms-send', miguLoginState);
+    pollMiguLoginStatus();
+  } catch (error) {
+    if (status) status.innerText = `发送失败：${error.message}`;
+    if (button) { button.disabled = false; button.innerText = '获取验证码'; }
+  }
+}
+
+async function submitMiguSmsLogin() {
+  const accId = miguLoginState.accId;
+  if (!accId) return;
+  const phone = document.getElementById('migu-login-sms-phone')?.value.trim() || '';
+  const code = document.getElementById('migu-login-sms-code')?.value.trim() || '';
+  const captcha = document.getElementById('migu-login-sms-captcha')?.value.trim() || '';
+  const status = document.getElementById('migu-login-sms-status');
+  const button = document.getElementById('migu-login-sms-submit');
+  if (!phone || !code) {
+    if (status) status.innerText = '请填写手机号和短信验证码';
+    return;
+  }
+  if (button) { button.disabled = true; button.innerText = '登录中…'; }
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/login/sms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phone, code, captcha })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    if (data.login && data.login.loggedIn) {
+      onMiguLoginSuccess();
+      return;
+    }
+    if (data.login && data.login.captcha) {
+      applyMiguCaptcha('migu-login-sms-captcha-group', 'migu-login-sms-captcha-img', data.login.captcha);
+      if (status) status.innerText = '需要图形验证码，请输入后再次登录';
+      return;
+    }
+    if (status) status.innerText = (data.result && data.result.message) || '已提交登录，请稍候…';
+    pollMiguLoginStatus();
+  } catch (error) {
+    if (status) status.innerText = `登录失败：${error.message}`;
+  } finally {
+    if (button) { button.disabled = false; button.innerText = '登录'; }
+  }
+}
+
+
+function openMiguViewer(accId) {
+  const modal = document.getElementById('migu-viewer-modal');
+  const img = document.getElementById('migu-viewer-img');
+  const status = document.getElementById('migu-viewer-status');
+  if (!modal || !img || !status) return;
+
+  if (miguViewerState.timer) {
+    clearTimeout(miguViewerState.timer);
+    miguViewerState.timer = null;
+  }
+  if (miguViewerState.objectUrl) {
+    URL.revokeObjectURL(miguViewerState.objectUrl);
+    miguViewerState.objectUrl = null;
+  }
+  miguViewerState.accId = accId;
+  miguViewerState.inFlight = false;
+  miguViewerState.dragging = false;
+  miguViewerState.gesture = null;
+
+  img.removeAttribute('src');
+  img.onpointerdown = handleMiguViewerPointerDown;
+  img.onpointermove = handleMiguViewerPointerMove;
+  img.onpointerup = handleMiguViewerPointerUp;
+  img.onpointercancel = handleMiguViewerPointerCancel;
+
+  const acc = accounts.find(item => item.id === accId);
+  const vncUrl = buildVncUrl(acc);
+  const vncLink = document.getElementById('migu-viewer-vnc');
+  if (vncLink) {
+    if (vncUrl) {
+      vncLink.href = vncUrl;
+      vncLink.classList.remove('hidden');
+    } else {
+      vncLink.classList.add('hidden');
+    }
+  }
+
+  status.innerText = '正在打开咪咕云电脑画面…首次登录请在窗口内完成短信验证';
+  modal.classList.remove('hidden');
+
+  authFetch(`/api/accounts/${accId}/migu/viewer/start`, { method: 'POST' })
+    .then(async (res) => {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        status.innerText = data.error || `打开画面失败（HTTP ${res.status}）`;
+      }
+    })
+    .catch((error) => {
+      status.innerText = `打开画面失败：${error.message}`;
+    });
+
+  refreshMiguViewer();
+}
+
+function closeMiguViewer() {
+  if (miguViewerState.timer) {
+    clearTimeout(miguViewerState.timer);
+    miguViewerState.timer = null;
+  }
+  if (miguViewerState.objectUrl) {
+    URL.revokeObjectURL(miguViewerState.objectUrl);
+    miguViewerState.objectUrl = null;
+  }
+  miguViewerState.accId = null;
+  miguViewerState.inFlight = false;
+  miguViewerState.dragging = false;
+  miguViewerState.gesture = null;
+  closeModal('migu-viewer-modal');
+}
+
+async function refreshMiguViewer() {
+  const accId = miguViewerState.accId;
+  if (!accId || miguViewerState.dragging || miguViewerState.inFlight) return;
+  const img = document.getElementById('migu-viewer-img');
+  const status = document.getElementById('migu-viewer-status');
+  if (!img || !status) return;
+  miguViewerState.inFlight = true;
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/migu/screen?t=${Date.now()}`, { cache: 'no-store' });
+    if (!res.ok) {
+      let message = `HTTP ${res.status}`;
+      try {
+        const data = await res.json();
+        if (data.error) message = data.error;
+      } catch (error) { /* 非 JSON 错误体 */ }
+      throw new Error(message);
+    }
+    const blob = await res.blob();
+    if (!miguViewerState.accId || miguViewerState.dragging) return;
+    const url = URL.createObjectURL(blob);
+    const previous = miguViewerState.objectUrl;
+    miguViewerState.objectUrl = url;
+    img.src = url;
+    if (previous) setTimeout(() => URL.revokeObjectURL(previous), 2000);
+    status.innerText = `画面已连接 · ${new Date().toLocaleTimeString()} · 点击/拖动可操作，先点画面里的输入框再输入文本`;
+  } catch (error) {
+    status.innerText = `正在等待画面/登录：${error.message}`;
+  } finally {
+    miguViewerState.inFlight = false;
+    if (miguViewerState.accId) {
+      miguViewerState.timer = setTimeout(refreshMiguViewer, 500);
+    }
+  }
+}
+
+function scheduleMiguViewerRefresh(delayMs) {
+  if (!miguViewerState.accId) return;
+  if (miguViewerState.timer) clearTimeout(miguViewerState.timer);
+  miguViewerState.timer = setTimeout(refreshMiguViewer, delayMs);
+}
+
+async function postMiguViewerInput(payload) {
+  const accId = miguViewerState.accId;
+  if (!accId) throw new Error('查看器已关闭');
+  const res = await authFetch(`/api/accounts/${accId}/migu/input`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const data = await res.json();
+      if (data.error) message = data.error;
+    } catch (error) { /* 非 JSON 错误体 */ }
+    throw new Error(message);
+  }
+  return res;
+}
+
+async function sendMiguViewerClick(x, y) {
+  const status = document.getElementById('migu-viewer-status');
+  try {
+    await postMiguViewerInput({ x, y });
+    if (status) status.innerText = `已发送点击 (${x}, ${y}) · 等待画面刷新…`;
+    scheduleMiguViewerRefresh(250);
+  } catch (error) {
+    if (status) status.innerText = `操作失败：${error.message}`;
+    scheduleMiguViewerRefresh(1000);
+  }
+}
+
+async function sendMiguViewerGesture(start, end, durationMs) {
+  const status = document.getElementById('migu-viewer-status');
+  try {
+    await postMiguViewerInput({ x1: start.x, y1: start.y, x2: end.x, y2: end.y, durationMs });
+    if (status) status.innerText = `已发送滑动 (${start.x},${start.y}) → (${end.x},${end.y})`;
+    scheduleMiguViewerRefresh(250);
+  } catch (error) {
+    if (status) status.innerText = `滑动失败：${error.message}`;
+    scheduleMiguViewerRefresh(1000);
+  }
+}
+
+async function sendMiguViewerText() {
+  const input = document.getElementById('migu-viewer-text');
+  const status = document.getElementById('migu-viewer-status');
+  const text = input ? input.value : '';
+  if (!text) {
+    if (status) status.innerText = '请先在下方输入要发送到画面的文本';
+    if (input) input.focus();
+    return;
+  }
+  try {
+    await postMiguViewerInput({ text });
+    if (input) input.value = '';
+    if (status) status.innerText = '已发送文本 · 等待画面刷新…';
+    scheduleMiguViewerRefresh(250);
+  } catch (error) {
+    if (status) status.innerText = `发送文本失败：${error.message}`;
+    scheduleMiguViewerRefresh(1000);
+  }
+}
+
+async function sendMiguViewerKey(key) {
+  const status = document.getElementById('migu-viewer-status');
+  try {
+    await postMiguViewerInput({ key });
+    if (status) status.innerText = `已发送按键 ${key} · 等待画面刷新…`;
+    scheduleMiguViewerRefresh(250);
+  } catch (error) {
+    if (status) status.innerText = `发送按键失败：${error.message}`;
+    scheduleMiguViewerRefresh(1000);
+  }
+}
+
+function handleMiguViewerTextKey(event) {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    sendMiguViewerText();
+  }
+}
+
+function handleMiguViewerPointerDown(event) {
+  if (event.button !== 0) return;
+  const point = viewerPointFromEvent(event, event.currentTarget);
+  if (!point) return;
+  event.preventDefault();
+  miguViewerState.dragging = true;
+  miguViewerState.gesture = {
+    pointerId: event.pointerId,
+    start: point,
+    last: point,
+    startTime: Date.now(),
+    moved: false
+  };
+  try { event.currentTarget.setPointerCapture(event.pointerId); } catch (error) { /* 忽略 */ }
+  if (miguViewerState.timer) {
+    clearTimeout(miguViewerState.timer);
+    miguViewerState.timer = null;
+  }
+}
+
+function handleMiguViewerPointerMove(event) {
+  const gesture = miguViewerState.gesture;
+  if (!gesture || gesture.pointerId !== event.pointerId) return;
+  const point = viewerPointFromEvent(event, event.currentTarget);
+  if (!point) return;
+  gesture.last = point;
+  if (Math.hypot(point.x - gesture.start.x, point.y - gesture.start.y) >= 8) {
+    gesture.moved = true;
+  }
+  event.preventDefault();
+}
+
+function handleMiguViewerPointerCancel(event) {
+  miguViewerState.dragging = false;
+  miguViewerState.gesture = null;
+  scheduleMiguViewerRefresh(300);
+}
+
+async function handleMiguViewerPointerUp(event) {
+  const gesture = miguViewerState.gesture;
+  if (!gesture || gesture.pointerId !== event.pointerId) return;
+  const point = viewerPointFromEvent(event, event.currentTarget) || gesture.last;
+  miguViewerState.gesture = null;
+  miguViewerState.dragging = false;
+  try { event.currentTarget.releasePointerCapture(event.pointerId); } catch (error) { /* 忽略 */ }
+  const durationMs = Math.max(60, Math.min(1200, Date.now() - gesture.startTime));
+  const distance = Math.hypot(point.x - gesture.start.x, point.y - gesture.start.y);
+  if (gesture.moved || distance >= 8) {
+    await sendMiguViewerGesture(gesture.start, point, durationMs);
+  } else {
+    await sendMiguViewerClick(point.x, point.y);
+  }
+}
+
+async function launchCloudphoneSession(accId) {
+  // 与咪咕云电脑一致：登录在控制台面板内完成，不再打开可见浏览器/noVNC 登录窗口。
+  return openCloudphoneReloginModal(accId);
+}
+
+async function triggerCloudphoneProbe(accId) {
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/cloudphone/probe`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({})
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      showToast(data.message || '已加入重进队列', 'success');
+      setTimeout(() => loadAccounts(true), 800);
+    } else {
+      showToast(data.error || '加入重进队列失败', 'error');
+    }
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+  }
+}
+
+async function startCloudphoneViewerLease(accId, phoneId = '', mode = 'viewer') {
+  const res = await authFetch(`/api/accounts/${accId}/cloudphone/viewer/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      phoneId: phoneId || '',
+      mode: mode === 'login' ? 'login' : 'viewer',
+      sessionId: cloudphoneViewerState.sessionId || ''
+    })
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || !data.success) throw new Error(data.error || `HTTP ${res.status}`);
+  cloudphoneViewerState.sessionId = data.sessionId || '';
+  cloudphoneViewerState.leaseReady = true;
+  return data;
+}
+
+function stopCloudphoneViewerLease(accId = cloudphoneViewerState.accId, sessionId = cloudphoneViewerState.sessionId) {
+  if (!accId || !sessionId) return;
+  authFetch(`/api/accounts/${accId}/cloudphone/viewer/stop`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId })
+  }).catch(() => {});
+}
+
+// 无头重连：不切换有头/无头环境，直接复用已加密保存的登录态。
+async function reconnectCloudphone(accId) {
+  const acc = accounts.find(a => a.id === accId);
+  if (!(await stopCloudphoneHeadfulIfActive(accId))) return;
+  // 协调器模式（hourly / native）：重连的真实语义是排队一次重进，不拉起常驻浏览器。
+  if (isCloudphoneCoordinatorMode(acc?.lifecycleMode)) {
+    try {
+      const res = await authFetch(`/api/accounts/${accId}/cloudphone/probe`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({})
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success && data.queued !== false) {
+        showToast(acc?.lifecycleMode === 'native'
+          ? '已排队原生 API 重进'
+          : '已排队定时重进', 'success');
+      } else {
+        showToast(data.error || '排队重进失败', 'error');
+      }
+    } catch (error) {
+      showToast('网络请求异常: ' + error.message, 'error');
+    }
+    return;
+  }
+  const sessionState = acc?.liveMetrics?.sessionState || acc?.sessionState;
+  if (sessionState === 'websocket_active' &&
+      !confirm('当前会话正常。重连会短暂关闭并重新打开无头浏览器，确定继续吗？')) {
+    return;
+  }
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/cloudphone/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ interactiveLogin: false, forceRestart: true })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      showToast('已请求无头重连（保留登录态）', 'success');
+      await loadAccounts(true);
+      if (data.sessionId) {
+        openCloudphoneViewer(accId, '', { mode: 'view', sessionId: data.sessionId });
+      }
+    } else {
+      showToast(data.error || '重连失败', 'error');
+    }
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+  }
+}
+
+function resolveCloudphoneViewPhoneId(accId) {
+  const remembered = cloudphoneLastPhoneByAccount.get(accId);
+  if (remembered) return String(remembered);
+  const acc = accounts.find(item => item.id === accId);
+  const fromViewer = cloudphoneViewerState.accId === accId ? cloudphoneViewerState.phoneId : '';
+  return String(fromViewer || acc?.activePhoneId || acc?.liveMetrics?.phoneId || acc?.browserPhoneId || '');
+}
+
+function clearCloudphoneHeadful(accId) {
+  const state = cloudphoneHeadfulState.get(accId);
+  if (!state) return;
+  if (state.timer) clearInterval(state.timer);
+  cloudphoneHeadfulState.delete(accId);
+}
+
+async function openCloudphoneHeadful(accId, phoneId = '') {
+  const acc = accounts.find(item => item.id === accId);
+  if (!acc) return;
+  const hasSession = acc.hasStorageState || acc.hasSavedSession;
+  if (!hasSession) {
+    showToast('该账号还没有保存的登录态，请先点「重新登录」完成短信验证', 'error');
+    return;
+  }
+  const targetPhone = String(phoneId || resolveCloudphoneViewPhoneId(accId) || '').trim();
+  if (!targetPhone) {
+    showToast('请先选择要查看的云手机', 'error');
+    return;
+  }
+  // 先同步打开标签页，避免 await 之后被浏览器当作弹窗拦截；不加 noopener 才能检测标签是否关闭。
+  const tab = window.open('about:blank', '_blank');
+  if (!tab) {
+    showToast('浏览器拦截了新标签页，请允许弹窗后重试', 'error');
+    return;
+  }
+  try {
+    tab.document.title = '正在打开云手机画面';
+    tab.document.body.innerHTML = '<p style="font-family:sans-serif;padding:24px;color:var(--text-secondary);">正在打开云手机画面，请稍候…</p>';
+  } catch (error) { /* about:blank 不可写时忽略 */ }
+
+  const startViewer = async (takeover) => authFetch(`/api/accounts/${accId}/cloudphone/headful/start`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ phoneId: targetPhone, takeover: takeover === true })
+  });
+
+  try {
+    let res = await startViewer(false);
+    let data = await res.json().catch(() => ({}));
+    if (res.status === 409 && data.code === 'VIEWER_ALREADY_ACTIVE') {
+      if (!confirm('该账号已有进行中的查看窗口，是否接管？')) {
+        try { tab.close(); } catch (error) { /* ignore */ }
+        return;
+      }
+      res = await startViewer(true);
+      data = await res.json().catch(() => ({}));
+    }
+    if (!res.ok || !data.success || !data.vncUrl) {
+      try { tab.close(); } catch (error) { /* ignore */ }
+      showToast(data.error || '查看窗口启动失败', 'error');
+      return;
+    }
+    cloudphoneLastPhoneByAccount.set(accId, targetPhone);
+    trackCloudphoneHeadful(accId, data.sessionId, tab);
+    try { tab.location.replace(data.vncUrl); } catch (error) { /* ignore */ }
+    showToast('正在打开云手机有头画面', 'success');
+    setTimeout(() => loadAccounts(true), 2000);
+  } catch (error) {
+    try { tab.close(); } catch (closeError) { /* ignore */ }
+    showToast('网络请求异常: ' + error.message, 'error');
+  }
+}
+
+function trackCloudphoneHeadful(accId, sessionId, tab) {
+  const previous = cloudphoneHeadfulState.get(accId);
+  if (previous?.tab && previous.tab !== tab && !previous.tab.closed) {
+    try { previous.tab.close(); } catch (error) { /* ignore */ }
+  }
+  clearCloudphoneHeadful(accId);
+  const state = { sessionId, tab, timer: null, expiresAt: 0 };
+  cloudphoneHeadfulState.set(accId, state);
+  state.timer = setInterval(async () => {
+    if (tab && tab.closed) {
+      clearCloudphoneHeadful(accId);
+      stopCloudphoneHeadful(accId, { sessionId, reason: 'tab-closed' });
+      return;
+    }
+    try {
+      const res = await authFetch(`/api/accounts/${accId}/cloudphone/headful/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId })
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        clearCloudphoneHeadful(accId);
+        try { if (tab && !tab.closed) tab.close(); } catch (error) { /* ignore */ }
+        showToast(data.error || '有头查看已结束', 'warning');
+        return;
+      }
+      const data = await res.json().catch(() => ({}));
+      state.expiresAt = data.expiresAt || 0;
+    } catch (error) { /* 网络抖动：下一次心跳继续续租 */ }
+  }, 30000);
+}
+
+async function stopCloudphoneHeadful(accId, { sessionId = '', force = false, reason = 'manual' } = {}) {
+  const state = cloudphoneHeadfulState.get(accId);
+  const targetSession = sessionId || state?.sessionId || '';
+  clearCloudphoneHeadful(accId);
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/cloudphone/headful/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: targetSession, force: force === true, reason })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) return true;
+    if (data.code !== 'SESSION_MISMATCH' && res.status !== 409) {
+      showToast(data.error || '关闭查看窗口失败', 'error');
+    }
+    return false;
+  } catch (error) {
+    return false;
+  }
+}
+
+async function stopCloudphoneHeadfulIfActive(accId) {
+  const acc = accounts.find(item => item.id === accId);
+  const active = !!(acc?.headfulViewer?.active || cloudphoneHeadfulState.has(accId));
+  if (!active) return true;
+  if (!confirm('将关闭有头查看窗口并恢复无头保活，确定继续吗？')) return false;
+  const state = cloudphoneHeadfulState.get(accId);
+  try { if (state?.tab && !state.tab.closed) state.tab.close(); } catch (error) { /* ignore */ }
+  await stopCloudphoneHeadful(accId, { force: true, reason: 'manual-restart' });
+  return true;
+}
+
+async function changeCloudphoneIndependentReentry(accId, value) {
+  const hasValue = value !== '';
+  const seconds = hasValue ? parseInt(value, 10) : null;
+  const label = seconds === 0 ? '关闭' : seconds ? `${Math.round(seconds / 60)} 分钟` : '继承默认（10 分钟）';
+  try {
+    const res = await authFetch(`/api/accounts/${accId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ independentReentrySec: seconds })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showToast(`独立重进周期已设置为 ${label}`, 'success');
+    } else {
+      showToast(data.error || '设置失败', 'error');
+    }
+    await loadAccounts(true);
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+    await loadAccounts(true);
+  }
+}
+
+async function changeCloudphoneNativeKeepalive(accId, enabled) {
+  try {
+    const res = await authFetch(`/api/accounts/${accId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ nativeKeepAlive: enabled === true })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showToast(enabled
+        ? '已启用原生 API 保活'
+        : '已关闭原生 API 保活', 'success');
+    } else {
+      showToast(data.error || '设置失败', 'error');
+    }
+    await loadAccounts(true);
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+    await loadAccounts(true);
+  }
+}
+
+async function changeCloudphoneReentryInterval(accId, value) {
+  const seconds = value ? parseInt(value, 10) : null;
+  const label = seconds ? `${Math.round(seconds / 60)} 分钟` : '继承默认';
+  try {
+    const res = await authFetch(`/api/accounts/${accId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reentryIntervalSec: seconds })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showToast(`重进间隔已设置为 ${label}`, 'success');
+    } else {
+      showToast(data.error || '设置失败', 'error');
+    }
+    await loadAccounts(true);
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+    await loadAccounts(true);
+  }
+}
+
+async function changeCloudphoneRotationDwell(accId, value) {
+  const seconds = value ? parseInt(value, 10) : null;
+  const label = seconds ? `${Math.round(seconds / 60)} 分钟` : '继承默认（2 分钟）';
+  try {
+    const res = await authFetch(`/api/accounts/${accId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ rotationDwellSec: seconds })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showToast(`轮换停留时间已设置为 ${label}`, 'success');
+    } else {
+      showToast(data.error || '设置失败', 'error');
+    }
+    await loadAccounts(true);
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+    await loadAccounts(true);
+  }
+}
+
+async function changeCloudphoneCheckInterval(accId, value) {
+  const seconds = value ? parseInt(value, 10) : null;
+  const label = seconds ? `${Math.round(seconds / 60)} 分钟` : '继承默认（60 分钟）';
+  try {
+    const res = await authFetch(`/api/accounts/${accId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionCheckIntervalSec: seconds })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      showToast(`会话巡检周期已设置为 ${label}`, 'success');
+    } else {
+      showToast(data.error || '设置失败', 'error');
+    }
+    await loadAccounts(true);
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+    await loadAccounts(true);
+  }
+}
+
+async function refreshCloudphonePhones(accId) {
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/cloudphone/phones`, { cache: 'no-store' });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      showToast(`已刷新名下云手机（${(data.phones || []).length} 台）`, 'success');
+    } else {
+      showToast(data.error || '刷新云手机列表失败', 'error');
+    }
+    await loadAccounts(true);
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+  }
+}
+
+async function selectCloudphone(accId, phoneId, platformType) {
+  if (!phoneId) return;
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/cloudphone/select`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phoneId, platformType })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      showToast('已切换到该云手机，正在进入…', 'success');
+    } else {
+      showToast(data.error || '切换云手机失败', 'error');
+    }
+    setTimeout(() => loadAccounts(true), 1500);
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+  }
+}
+
+async function pauseCloudphoneRotation(accId) {
+  try {
+    await authFetch(`/api/accounts/${accId}/cloudphone/rotation`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'pause' })
+    });
+  } catch (error) { /* 暂停失败不影响查看 */ }
+}
+
+async function resumeCloudphoneRotation(accId) {
+  try {
+    await authFetch(`/api/accounts/${accId}/cloudphone/rotation`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'resume' })
+    });
+  } catch (error) { /* 侧车会在暂停超时后自动恢复轮换 */ }
+}
+
+async function openCloudphonePhone(accId, phoneId, platformType) {
+  const acc = accounts.find(item => item.id === accId);
+  if (isCloudphoneCoordinatorMode(acc?.lifecycleMode)) {
+    openCloudphoneViewer(accId, phoneId);
+    return;
+  }
+  const rawMode = acc?.keepaliveMode || acc?.liveMetrics?.keepaliveMode || 'auto';
+  const phoneCount = Array.isArray(acc?.phones) ? acc.phones.length : 0;
+  const mode = rawMode === 'auto' ? (phoneCount > 1 ? 'rotate' : 'independent') : rawMode;
+  const current = String(acc?.activePhoneId || acc?.liveMetrics?.phoneId || '');
+  if (phoneId) cloudphoneLastPhoneByAccount.set(accId, String(phoneId));
+  if (mode === 'rotate' && phoneId && String(phoneId) !== current) {
+    // 轮换模式下先切到目标云手机，再打开画面。
+    await selectCloudphone(accId, phoneId, platformType);
+    await new Promise(resolve => setTimeout(resolve, 1200));
+  }
+  if (mode === 'rotate') await pauseCloudphoneRotation(accId);
+  openCloudphoneViewer(accId, phoneId);
+}
+
+async function cloudphonePower(accId, action, phoneId = '', platformType = '') {
+  const labels = { power_on: '开机', power_off: '关机', reboot: '重启' };
+  const label = labels[action] || '电源操作';
+  if ((action === 'power_off' || action === 'reboot') &&
+      !confirm(`确定要${label}云手机吗？${action === 'power_off' ? '关机后需要手动开机。' : '重启约需 1-3 分钟；若平台正在更新会更久。'}`)) {
+    return;
+  }
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/cloudphone/power`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, phoneId, platformType })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      showToast(`云手机${label}指令已受理`, 'success');
+    } else {
+      showToast(data.error || `云手机${label}失败（HTTP ${res.status}）`, 'error');
+    }
+    setTimeout(() => loadAccounts(true), 1500);
+  } catch (error) {
+    showToast('网络请求异常: ' + error.message, 'error');
+  }
+}
+
+function stopCloudphoneViewer() {
+  cloudphoneViewerState.accId = null;
+  cloudphoneViewerState.phoneId = '';
+  cloudphoneViewerState.mode = 'view';
+  cloudphoneViewerState.lifecycleMode = 'continuous';
+  cloudphoneViewerState.sessionId = '';
+  cloudphoneViewerState.leaseReady = false;
+  cloudphoneViewerState.lastHeartbeatAt = 0;
+  cloudphoneViewerState.dragging = false;
+  cloudphoneViewerState.gesture = null;
+  if (cloudphoneViewerState.timer) {
+    clearTimeout(cloudphoneViewerState.timer);
+    cloudphoneViewerState.timer = null;
+  }
+  if (cloudphoneViewerState.objectUrl) {
+    URL.revokeObjectURL(cloudphoneViewerState.objectUrl);
+    cloudphoneViewerState.objectUrl = null;
+  }
+}
+
+function applyCloudphoneViewerMode() {
+  const isLogin = cloudphoneViewerState.mode === 'login';
+  const keyboard = document.getElementById('cloudphone-viewer-keyboard');
+  const title = document.getElementById('cloudphone-viewer-title');
+  const hint = document.getElementById('cloudphone-viewer-hint');
+  // 登录模式才显示键盘栏：云手机画面是视频流，文本输入没有意义。
+  if (keyboard) keyboard.style.display = isLogin ? 'flex' : 'none';
+  if (title) title.innerText = isLogin ? '云手机登录（浏览器内）' : '云手机画面';
+  if (hint) {
+    hint.innerText = isLogin
+      ? '先点击画面里的手机号/验证码输入框，再在下方输入文本并点「发送文本」；出现「安全验证」滑块时会自动完成拼图，失败可点「🧩 自动滑块」重试；登录成功后自动保存登录态'
+      : '实时刷新（约 2 帧/秒）；点击可操作，按住拖动可左右翻页 / 上下滚动';
+  }
+  const input = document.getElementById('cloudphone-viewer-text');
+  if (input && !isLogin) input.value = '';
+}
+
+async function openCloudphoneViewer(accId, phoneId = '', options = {}) {
+  const modal = document.getElementById('cloudphone-viewer-modal');
+  const img = document.getElementById('cloudphone-viewer-img');
+  const status = document.getElementById('cloudphone-viewer-status');
+  if (!modal || !img || !status) return;
+  if (isCloudphoneCoordinatorMode(cloudphoneViewerState.lifecycleMode)
+      && cloudphoneViewerState.accId && cloudphoneViewerState.sessionId) {
+    stopCloudphoneViewerLease(cloudphoneViewerState.accId, cloudphoneViewerState.sessionId);
+  }
+  stopCloudphoneViewer();
+  const acc = accounts.find(item => item.id === accId);
+  cloudphoneViewerState.accId = accId;
+  cloudphoneViewerState.phoneId = phoneId || '';
+  if (phoneId) cloudphoneLastPhoneByAccount.set(accId, String(phoneId));
+  cloudphoneViewerState.mode = options.mode === 'login' ? 'login' : 'view';
+  cloudphoneViewerState.lifecycleMode = acc?.lifecycleMode || 'continuous';
+  cloudphoneViewerState.sessionId = options.sessionId || '';
+  cloudphoneViewerState.leaseReady = !!cloudphoneViewerState.sessionId;
+  const probeMode = isCloudphoneCoordinatorMode(cloudphoneViewerState.lifecycleMode);
+  if (!probeMode) pauseCloudphoneRotation(accId);
+  img.removeAttribute('src');
+  img.onclick = null;
+  img.onpointerdown = handleCloudphoneViewerPointerDown;
+  img.onpointermove = handleCloudphoneViewerPointerMove;
+  img.onpointerup = handleCloudphoneViewerPointerUp;
+  img.onpointercancel = handleCloudphoneViewerPointerCancel;
+  applyCloudphoneViewerMode();
+  status.innerText = cloudphoneViewerState.mode === 'login'
+    ? '正在打开登录浏览器…首次启动约需 5–15 秒，请稍候'
+    : '正在连接云手机画面…';
+  if (probeMode && !cloudphoneViewerState.sessionId) {
+    status.innerText = '正在唤醒临时查看会话…';
+    showToast('正在唤醒临时查看会话，请稍候…', 'info');
+    try {
+      await startCloudphoneViewerLease(accId, phoneId, cloudphoneViewerState.mode === 'login' ? 'login' : 'viewer');
+    } catch (error) {
+      status.innerText = `临时查看会话启动失败：${error.message}`;
+      showToast(`临时查看会话启动失败：${error.message}`, 'error');
+      return;
+    }
+  }
+  modal.classList.remove('hidden');
+  refreshCloudphoneViewer();
+}
+
+function closeCloudphoneViewer() {
+  const accId = cloudphoneViewerState.accId;
+  const sessionId = cloudphoneViewerState.sessionId;
+  const probeMode = isCloudphoneCoordinatorMode(cloudphoneViewerState.lifecycleMode);
+  stopCloudphoneViewer();
+  closeModal('cloudphone-viewer-modal');
+  if (probeMode && accId && sessionId) {
+    stopCloudphoneViewerLease(accId, sessionId);
+  } else if (accId) {
+    resumeCloudphoneRotation(accId);
+  }
+}
+
+async function refreshCloudphoneViewer() {
+  const accId = cloudphoneViewerState.accId;
+  if (!accId || cloudphoneViewerState.dragging) return;
+  const img = document.getElementById('cloudphone-viewer-img');
+  const status = document.getElementById('cloudphone-viewer-status');
+  if (!img || !status) return;
+  const probeMode = isCloudphoneCoordinatorMode(cloudphoneViewerState.lifecycleMode);
+  if (probeMode && !cloudphoneViewerState.leaseReady) {
+    status.innerText = '临时查看会话尚未就绪…';
+    cloudphoneViewerState.timer = setTimeout(refreshCloudphoneViewer, 600);
+    return;
+  }
+  try {
+    const params = new URLSearchParams({ t: String(Date.now()) });
+    if (cloudphoneViewerState.phoneId) params.set('phoneId', cloudphoneViewerState.phoneId);
+    if (cloudphoneViewerState.sessionId) params.set('sessionId', cloudphoneViewerState.sessionId);
+    const res = await authFetch(`/api/accounts/${accId}/cloudphone/screen?${params.toString()}`, { cache: 'no-store' });
+    if (!res.ok) {
+      let message = `HTTP ${res.status}`;
+      try { const data = await res.json(); if (data.error) message = data.error; } catch (error) { /* 非 JSON 错误体 */ }
+      throw new Error(message);
+    }
+    const blob = await res.blob();
+    if (!cloudphoneViewerState.accId || cloudphoneViewerState.dragging) return;
+    const url = URL.createObjectURL(blob);
+    const previous = cloudphoneViewerState.objectUrl;
+    cloudphoneViewerState.objectUrl = url;
+    img.src = url;
+    if (previous) setTimeout(() => URL.revokeObjectURL(previous), 2000);
+    status.innerText = cloudphoneViewerState.mode === 'login'
+      ? `登录画面已连接 · ${new Date().toLocaleTimeString()} · 先点画面里的输入框，再在下方输入手机号 / 验证码`
+      : `画面已连接${cloudphoneViewerState.phoneId ? ` · ${cloudphoneViewerState.phoneId}` : ''} · ${new Date().toLocaleTimeString()} · 实时刷新，点击/拖动可操作（左右翻页、上下滚动）`;
+    if (probeMode && cloudphoneViewerState.sessionId
+        && Date.now() - cloudphoneViewerState.lastHeartbeatAt > 5000) {
+      cloudphoneViewerState.lastHeartbeatAt = Date.now();
+      authFetch(`/api/accounts/${accId}/cloudphone/viewer/heartbeat`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sessionId: cloudphoneViewerState.sessionId,
+          phoneId: cloudphoneViewerState.phoneId || ''
+        })
+      }).catch(() => {});
+    }
+  } catch (error) {
+    // 交互式登录刚启动时侧车还在拉起浏览器，这里持续轮询即可，不打断用户。
+    status.innerText = cloudphoneViewerState.mode === 'login'
+      ? `正在等待登录浏览器就绪：${error.message}`
+      : `画面获取失败：${error.message}`;
+  }
+  if (cloudphoneViewerState.accId) {
+    // 登录场景下更快刷新（约 3 帧/秒），减少点击输入框与看到焦点反馈之间的延迟；
+    // 普通查看约 2 帧/秒，兼顾云手机视频画面的实时性与带宽/CPU。
+    cloudphoneViewerState.timer = setTimeout(
+      refreshCloudphoneViewer,
+      cloudphoneViewerState.mode === 'login' ? 300 : 400
+    );
+  }
+}
+
+function viewerPointFromEvent(event, img) {
+  const rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height || !img.naturalWidth || !img.naturalHeight) return null;
+  return {
+    x: Math.max(0, Math.min(img.naturalWidth - 1, Math.round((event.clientX - rect.left) / rect.width * img.naturalWidth))),
+    y: Math.max(0, Math.min(img.naturalHeight - 1, Math.round((event.clientY - rect.top) / rect.height * img.naturalHeight)))
+  };
+}
+
+function scheduleCloudphoneViewerRefresh(delayMs) {
+  if (!cloudphoneViewerState.accId) return;
+  if (cloudphoneViewerState.timer) clearTimeout(cloudphoneViewerState.timer);
+  cloudphoneViewerState.timer = setTimeout(refreshCloudphoneViewer, delayMs);
+}
+
+async function postCloudphoneViewerInput(payload) {
+  const accId = cloudphoneViewerState.accId;
+  if (!accId) throw new Error('查看器已关闭');
+  const res = await authFetch(`/api/accounts/${accId}/cloudphone/input`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...payload,
+      phoneId: cloudphoneViewerState.phoneId || '',
+      sessionId: cloudphoneViewerState.sessionId || ''
+    })
+  });
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try { const data = await res.json(); if (data.error) message = data.error; } catch (error) { /* 非 JSON 错误体 */ }
+    throw new Error(message);
+  }
+  return res;
+}
+
+async function sendCloudphoneViewerText() {
+  const input = document.getElementById('cloudphone-viewer-text');
+  const status = document.getElementById('cloudphone-viewer-status');
+  const text = input ? input.value : '';
+  if (!text) {
+    if (status) status.innerText = '请先在下方输入要发送到登录页面的文本';
+    if (input) input.focus();
+    return;
+  }
+  try {
+    await postCloudphoneViewerInput({ text });
+    if (input) input.value = '';
+    if (status) status.innerText = '已发送文本 · 等待登录页面刷新…';
+    scheduleCloudphoneViewerRefresh(250);
+  } catch (error) {
+    if (status) status.innerText = `发送文本失败：${error.message}`;
+    scheduleCloudphoneViewerRefresh(1000);
+  }
+}
+
+async function sendCloudphoneViewerKey(key) {
+  const status = document.getElementById('cloudphone-viewer-status');
+  try {
+    await postCloudphoneViewerInput({ key });
+    if (status) status.innerText = `已发送按键 ${key} · 等待登录页面刷新…`;
+    scheduleCloudphoneViewerRefresh(250);
+  } catch (error) {
+    if (status) status.innerText = `发送按键失败：${error.message}`;
+    scheduleCloudphoneViewerRefresh(1000);
+  }
+}
+
+function handleCloudphoneViewerTextKey(event) {
+  // 输入框内按回车 = 发送文本（不默认提交页面表单），需要远程回车时点「回车」按钮。
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    sendCloudphoneViewerText();
+  }
+}
+
+async function solveCloudphoneSlider() {
+  const accId = cloudphoneViewerState.accId;
+  const status = document.getElementById('cloudphone-viewer-status');
+  if (!accId) return;
+  if (status) status.innerText = '正在自动识别滑块缺口并完成「安全验证」…';
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/cloudphone/slider-solve`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      const offset = data.result && data.result.offset !== undefined ? `（偏移 ${data.result.offset}px）` : '';
+      if (status) status.innerText = `自动滑块验证已通过${offset}，等待登录页面刷新…`;
+    } else {
+      const reason = data.error || (data.result && data.result.reason) || '请稍后重试';
+      if (status) status.innerText = `自动滑块未通过：${reason}`;
+    }
+    scheduleCloudphoneViewerRefresh(400);
+  } catch (error) {
+    if (status) status.innerText = `自动滑块请求失败：${error.message}`;
+    scheduleCloudphoneViewerRefresh(1000);
+  }
+}
+
+async function sendCloudphoneClick(x, y) {
+  const status = document.getElementById('cloudphone-viewer-status');
+  try {
+    await postCloudphoneViewerInput({ x, y });
+    if (status) status.innerText = `已发送点击 (${x}, ${y}) · 等待画面刷新…`;
+    scheduleCloudphoneViewerRefresh(250);
+  } catch (error) {
+    if (status) status.innerText = `操作失败：${error.message}`;
+    scheduleCloudphoneViewerRefresh(1000);
+  }
+}
+
+async function sendCloudphoneGesture(start, end, durationMs) {
+  const status = document.getElementById('cloudphone-viewer-status');
+  try {
+    await postCloudphoneViewerInput({
+      x1: start.x,
+      y1: start.y,
+      x2: end.x,
+      y2: end.y,
+      durationMs
+    });
+    if (status) status.innerText = `已发送滑动 (${start.x},${start.y}) → (${end.x},${end.y})`;
+    scheduleCloudphoneViewerRefresh(250);
+  } catch (error) {
+    if (status) status.innerText = `滑动失败：${error.message}`;
+    scheduleCloudphoneViewerRefresh(1000);
+  }
+}
+
+function handleCloudphoneViewerPointerDown(event) {
+  if (event.button !== 0) return;
+  const img = event.currentTarget;
+  const point = viewerPointFromEvent(event, img);
+  if (!point) return;
+  event.preventDefault();
+  cloudphoneViewerState.dragging = true;
+  cloudphoneViewerState.gesture = {
+    pointerId: event.pointerId,
+    start: point,
+    last: point,
+    startTime: Date.now(),
+    moved: false
+  };
+  try { img.setPointerCapture(event.pointerId); } catch (error) { /* 浏览器可能不支持 */ }
+  if (cloudphoneViewerState.timer) {
+    clearTimeout(cloudphoneViewerState.timer);
+    cloudphoneViewerState.timer = null;
+  }
+}
+
+function handleCloudphoneViewerPointerMove(event) {
+  const gesture = cloudphoneViewerState.gesture;
+  if (!gesture || gesture.pointerId !== event.pointerId) return;
+  const point = viewerPointFromEvent(event, event.currentTarget);
+  if (!point) return;
+  gesture.last = point;
+  if (Math.hypot(point.x - gesture.start.x, point.y - gesture.start.y) >= 8) {
+    gesture.moved = true;
+  }
+  event.preventDefault();
+}
+
+async function handleCloudphoneViewerPointerUp(event) {
+  const img = event.currentTarget;
+  const gesture = cloudphoneViewerState.gesture;
+  if (!gesture || gesture.pointerId !== event.pointerId) return;
+  const point = viewerPointFromEvent(event, img) || gesture.last;
+  cloudphoneViewerState.gesture = null;
+  cloudphoneViewerState.dragging = false;
+  try { img.releasePointerCapture(event.pointerId); } catch (error) { /* 忽略 */ }
+  const durationMs = Math.max(60, Math.min(1200, Date.now() - gesture.startTime));
+  const distance = Math.hypot(point.x - gesture.start.x, point.y - gesture.start.y);
+  if (gesture.moved || distance >= 8) {
+    await sendCloudphoneGesture(gesture.start, point, durationMs);
+  } else {
+    await sendCloudphoneClick(point.x, point.y);
+  }
+}
+
+function handleCloudphoneViewerPointerCancel(event) {
+  cloudphoneViewerState.gesture = null;
+  cloudphoneViewerState.dragging = false;
+  try { event.currentTarget.releasePointerCapture(event.pointerId); } catch (error) { /* 忽略 */ }
+  scheduleCloudphoneViewerRefresh(500);
+}
+
 async function submitEcloudSmsCode() {
   if (!pendingEcloudLogin || !pendingEcloudLogin.pendingId) {
     showToast("没有待完成的短信验证，请重新添加账号", "error");
@@ -2877,6 +6597,51 @@ function editAccount(accId) {
 
   const platformTabs = document.getElementById("platform-tabs-container");
   if (platformTabs) platformTabs.style.display = "none"; // 编辑模式锁定平台
+
+  if (acc.platform === 'teleagent') {
+    document.getElementById("modal-account-title").innerText = `编辑 TeleAgent 账号 [${acc.name || acc.user || acc.id}]`;
+    const taName = document.getElementById("teleagent-name");
+    const taUser = document.getElementById("teleagent-user");
+    const taToken = document.getElementById("teleagent-token");
+    const taPassword = document.getElementById("teleagent-password");
+    const taAuth = document.getElementById("teleagent-auth-mode");
+    const taMode = document.getElementById("teleagent-mode");
+    const taInterval = document.getElementById("teleagent-interval");
+    const taKick = document.getElementById("teleagent-kickwait");
+    const taMove = document.getElementById("teleagent-move");
+    if (taName) taName.value = acc.name || "";
+    if (taUser) taUser.value = acc.user || "";
+    if (taToken) {
+      taToken.value = "";
+      taToken.placeholder = acc.hasToken ? "已保存 Token；留空表示不修改，粘贴新值则覆盖" : "粘贴 operationToken=eyJ... 或整段 Cookie";
+    }
+    if (taPassword) {
+      taPassword.value = "";
+      taPassword.placeholder = acc.hasPassword ? "已保存密码；留空表示不修改" : "填写密码以启用自动续期";
+    }
+    const authMode = acc.hasPassword ? "password" : "token";
+    if (taAuth) taAuth.value = authMode;
+    switchTeleAgentAuthMode(authMode);
+    if (taMode) taMode.value = acc.keepaliveMode || "session";
+    if (taInterval) {
+      const want = String(acc.keepaliveInterval || 300);
+      const exists = Array.prototype.some.call(taInterval.options, o => o.value === want);
+      taInterval.value = exists ? want : "300";
+    }
+    if (taKick) {
+      const wantKick = String(acc.kickWaitSec == null ? 1800 : acc.kickWaitSec);
+      const existsKick = Array.prototype.some.call(taKick.options, o => o.value === wantKick);
+      taKick.value = existsKick ? wantKick : "1800";
+    }
+    if (taMove) {
+      const wantMove = String(acc.moveSec || 30);
+      const existsMove = Array.prototype.some.call(taMove.options, o => o.value === wantMove);
+      taMove.value = existsMove ? wantMove : "30";
+    }
+    openModal("account-modal");
+    switchAddAccountPlatform('teleagent');
+    return;
+  }
 
   if (acc.platform === 'ecloud') {
     document.getElementById("modal-account-title").innerText = `编辑移动公众账号 [${acc.name || acc.user}]`;
@@ -3110,6 +6875,155 @@ async function generateNewDeviceCode() {
   }
 }
 
+// ====================================================
+// 🤖 TeleAgent：operationToken 模式（无滑块/短信）
+// 新增：POST /api/accounts/teleagent/add
+// 编辑：先按需更新 Token，再 PUT 保活策略
+// ====================================================
+function switchTeleAgentAuthMode(mode) {
+  const pwdGroup = document.getElementById('teleagent-pwd-group');
+  const tokenGroup = document.getElementById('teleagent-token-group');
+  const select = document.getElementById('teleagent-auth-mode');
+  const next = mode || (select ? select.value : 'password');
+  if (pwdGroup) pwdGroup.classList.toggle('hidden', next !== 'password');
+  if (tokenGroup) tokenGroup.classList.toggle('hidden', next !== 'token');
+  if (select && select.value !== next) select.value = next;
+}
+
+async function saveTeleAgentAccount() {
+  const accId = document.getElementById("acc-id") ? document.getElementById("acc-id").value : "";
+  const name = document.getElementById("teleagent-name") ? document.getElementById("teleagent-name").value.trim() : "";
+  const token = document.getElementById("teleagent-token") ? document.getElementById("teleagent-token").value.trim() : "";
+  const user = document.getElementById("teleagent-user") ? document.getElementById("teleagent-user").value.trim() : "";
+  const password = document.getElementById("teleagent-password") ? document.getElementById("teleagent-password").value : "";
+  const authMode = document.getElementById("teleagent-auth-mode") ? document.getElementById("teleagent-auth-mode").value : "password";
+  const mode = document.getElementById("teleagent-mode") ? document.getElementById("teleagent-mode").value : "session";
+  const keepaliveInterval = document.getElementById("teleagent-interval") ? (parseInt(document.getElementById("teleagent-interval").value) || 300) : 300;
+  const kickWaitSec = document.getElementById("teleagent-kickwait") ? (parseInt(document.getElementById("teleagent-kickwait").value) || 0) : 1800;
+  const moveSec = document.getElementById("teleagent-move") ? (parseInt(document.getElementById("teleagent-move").value) || 30) : 30;
+
+  const btn = document.getElementById("btn-save-account-teleagent");
+  if (btn) { btn.disabled = true; btn.innerText = "校验中..."; }
+
+  try {
+    if (accId) {
+      if (token) {
+        const tr = await authFetch(`/api/accounts/${accId}/teleagent/token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token })
+        });
+        const td = await tr.json().catch(() => ({}));
+        if (!tr.ok) { showToast(td.error || "Token 更新失败", "error"); return; }
+      }
+      const payload = { name: name || user, user, keepaliveMode: mode, keepaliveInterval, kickWaitSec, moveSec };
+      if (password) payload.password = password;
+      const res = await authFetch(`/api/accounts/${accId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        showToast("🎉 TeleAgent 账号设置已保存", "success");
+        closeModal("account-modal");
+        await loadAccounts(true);
+      } else {
+        showToast(data.error || "保存失败", "error");
+      }
+      return;
+    }
+
+    if (authMode === 'password' && (!user || !password)) {
+      showToast("请填写 TeleAgent 登录手机号/账号与密码", "error");
+      return;
+    }
+    if (authMode === 'token' && !token) {
+      showToast("请粘贴 operationToken 或整段 Cookie", "error");
+      return;
+    }
+
+    showToast(authMode === 'password' ? "正在登录 TeleAgent（自动过滑块）并读取实例..." : "正在校验 Token 并读取实例...", "info");
+    const res = await authFetch("/api/accounts/teleagent/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name,
+        user,
+        password: authMode === 'password' ? password : '',
+        token: authMode === 'token' ? token : '',
+        mode,
+        keepaliveInterval,
+        kickWaitSec,
+        moveSec
+      })
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      showToast(`🎉 TeleAgent 账号添加成功${data.instance ? `，实例 ${data.instance.id}` : "（名下暂无实例，保活时会自动领取）"}`, "success");
+      closeModal("account-modal");
+      await loadAccounts(true);
+    } else {
+      showToast(data.error || `添加失败（HTTP ${res.status}）`, "error");
+    }
+  } catch (e) {
+    showToast("网络请求异常: " + e.message, "error");
+  } finally {
+    if (btn) { btn.disabled = false; btn.innerText = "保存 TeleAgent 账号"; }
+  }
+}
+
+let teleAgentOpening = false;
+
+// 打开同源观看页（/teleagent-viewer），由观看页自己：
+//   1) 每 30 秒续 180 秒让位心跳；
+//   2) pagehide / 关闭按钮时立即恢复保活；
+//   3) 心跳停止后最多 3 分钟自动恢复。
+// 不再依赖 window.closed —— 跨域标签/子窗口在部分浏览器里无法可靠感知。
+async function openTeleAgentDesktop(accId) {
+  if (teleAgentOpening) return; // 连点保护
+  teleAgentOpening = true;
+  try {
+    const acc = (accounts || []).find(a => a.id === accId);
+    const name = acc ? (acc.name || acc.user || '') : '';
+    const win = window.open(`/teleagent-viewer?accId=${encodeURIComponent(accId)}&name=${encodeURIComponent(name)}`, '_blank');
+    if (!win) {
+      showToast('浏览器拦截了新窗口：请允许弹窗后重试', 'error');
+      return;
+    }
+    showToast('已打开云电脑；关闭该页面会自动恢复保活', 'success');
+  } finally {
+    teleAgentOpening = false;
+  }
+}
+
+async function reloginTeleAgent(accId) {
+  showToast('正在用账号密码登录 TeleAgent（自动过滑块）...', 'info');
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/teleagent/relogin`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.success) {
+      showToast(data.message || '✅ operationToken 已刷新', 'success');
+      setTimeout(() => loadAccounts(true), 1500);
+    } else {
+      showToast(data.error || '自动登录失败', 'error');
+    }
+  } catch (e) {
+    showToast('网络请求异常: ' + e.message, 'error');
+  }
+}
+
+async function reconnectTeleAgent(accId) {
+  try {
+    const res = await authFetch(`/api/accounts/${accId}/teleagent/reconnect`, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    showToast(data.message || data.error || (res.ok ? '已触发重连' : '重连失败'), res.ok ? 'success' : 'error');
+    if (res.ok) setTimeout(() => loadAccounts(true), 1500);
+  } catch (e) {
+    showToast('网络请求异常: ' + e.message, 'error');
+  }
+}
+
 async function saveAccount() {
   const accId = document.getElementById("acc-id").value;
   const name = document.getElementById("acc-name").value.trim();
@@ -3248,11 +7162,11 @@ async function refreshSmsCaptcha() {
       }
       if (loadingEl) loadingEl.style.display = "none";
     } else {
-      if (loadingEl) loadingEl.innerHTML = `<span style="color:#ef4444; font-size:11px;">加载失败<br>点击重试</span>`;
+      if (loadingEl) loadingEl.innerHTML = `<span style="color:var(--danger); font-size:11px;">加载失败<br>点击重试</span>`;
       loadingEl && (loadingEl.onclick = () => refreshSmsCaptcha());
     }
   } catch (e) {
-    if (loadingEl) loadingEl.innerHTML = `<span style="color:#ef4444; font-size:11px;">网络异常<br>点击重试</span>`;
+    if (loadingEl) loadingEl.innerHTML = `<span style="color:var(--danger); font-size:11px;">网络异常<br>点击重试</span>`;
     loadingEl && (loadingEl.onclick = () => refreshSmsCaptcha());
   }
 }
@@ -3350,6 +7264,21 @@ async function openRedeemModal(accId) {
   document.getElementById("redeem-monthly-days").value = (cfg.monthlyDays || [-1]).join(",");
   document.getElementById("redeem-interval-days").value = cfg.intervalDays || 1;
   document.getElementById("redeem-max-times").value = cfg.maxRedeemTimes || 0;
+  const lastResultEl = document.getElementById("redeem-last-result");
+  if (lastResultEl) {
+    const st = acc.stats || {};
+    if (st.lastRedeemError) {
+      lastResultEl.textContent = `⚠️ 最近执行失败（${st.lastRedeemAttemptAt || st.lastRedeemErrorAt || "时间未知"}）：${st.lastRedeemError}`;
+      lastResultEl.style.color = "var(--danger)";
+    } else if (st.lastRedeemDate) {
+      const extra = st.lastRedeemTimes ? `，${st.lastRedeemTimes} 次 / ${st.lastRedeemCost || 0} 积分` : "";
+      lastResultEl.textContent = `✅ 上次成功：${st.lastRedeemAt || st.lastRedeemDate}${extra}`;
+      lastResultEl.style.color = "var(--success)";
+    } else {
+      lastResultEl.textContent = "尚未执行自动兑换";
+      lastResultEl.style.color = "var(--text-muted)";
+    }
+  }
 
   onScheduleTypeChange();
   onTargetTypeChange();
@@ -3670,7 +7599,7 @@ async function openPowerModal(accId, desktopId = '', desktopName = '') {
 
   const select = document.getElementById("power-desktop-select");
   select.innerHTML = "<option value=''>正在获取名下云主机...</option>";
-  document.getElementById("power-desktop-status").innerHTML = `<span style="color: #64748b;">检测中...</span>`;
+  document.getElementById("power-desktop-status").innerHTML = `<span style="color: var(--text-muted);">检测中...</span>`;
   openModal("power-modal");
 
   if (acc.platform === 'ydpc') {
@@ -3750,9 +7679,9 @@ function onPowerDesktopChange() {
   if (selectedOpt && selectedOpt.dataset.status) {
     const st = selectedOpt.dataset.status;
     const isRunning = st.includes('运行');
-    statusEl.innerHTML = `<span style="color: ${isRunning ? '#16a34a' : '#d97706'}; font-weight:700;">${isRunning ? '🟢 ' : '⚪ '}${st}</span>`;
+    statusEl.innerHTML = `<span style="color: ${isRunning ? 'var(--success)' : 'var(--warning)'}; font-weight:700;">${isRunning ? '🟢 ' : '⚪ '}${st}</span>`;
   } else {
-    statusEl.innerHTML = `<span style="color: #64748b;">就绪</span>`;
+    statusEl.innerHTML = `<span style="color: var(--text-muted);">就绪</span>`;
   }
 }
 
@@ -3867,6 +7796,35 @@ async function launchWebDesktop(accId, targetDesktopId = '') {
   }
 }
 
+// 云手机「打开」：与天翼云电脑同款独立窗口交互；画面走侧车 JPEG 帧接口。
+function launchCloudphoneWebView(accId, phoneId = '') {
+  const acc = accounts.find(item => item.id === accId);
+  if (!acc) return;
+  const token = currentAuthToken
+    || localStorage.getItem('ctyun_auth_token')
+    || sessionStorage.getItem('ctyun_auth_token')
+    || '';
+  if (!token) {
+    showToast('请先登录仪表盘', 'error');
+    return;
+  }
+  const params = new URLSearchParams({ accId, token, phoneId: String(phoneId || '') });
+  const url = `/cloudphone-view?${params.toString()}`;
+  const winWidth = Math.min(window.screen.availWidth || 1280, 1280);
+  const winHeight = Math.min(window.screen.availHeight || 900, 900);
+  const left = Math.max(0, Math.round(((window.screen.availWidth || winWidth) - winWidth) / 2));
+  const top = Math.max(0, Math.round(((window.screen.availHeight || winHeight) - winHeight) / 2));
+  const features = `width=${winWidth},height=${winHeight},left=${left},top=${top},menubar=no,toolbar=no,location=no,status=no,resizable=yes,scrollbars=no`;
+  const popup = window.open(url, `cloudphone_view_${accId}_${phoneId || 'main'}`, features);
+  if (popup) {
+    popup.focus();
+    showToast(`正在打开云手机画面${phoneId ? ' · ' + phoneId : ''}`, 'success');
+  } else {
+    showToast('弹窗被浏览器拦截，请在地址栏右侧允许本站点弹出窗口', 'warning');
+    window.open(url, '_blank');
+  }
+}
+
 // 6. 手动触发任务与一键全量任务同步
 async function syncAccountTasks(accId) {
   const acc = accounts.find(a => a.id === accId);
@@ -3930,8 +7888,25 @@ async function restartKeeper() {
   }
 }
 
-// 8. 全局系统与平台调度设置 (仅管理员)
-async function openSettingsModal() {
+// 8. 全局系统与平台调度设置 (仅管理员，独立页面 /settings)
+// 兼容旧入口：统一跳转到独立页面。
+function openSettingsModal() {
+  navigateToPage("settings");
+}
+
+// 表单是否已完成一次成功回填：未完成前禁止保存，避免用页面默认值覆盖线上配置。
+let settingsFormLoaded = false;
+
+function setSettingsSaveEnabled(enabled) {
+  document.querySelectorAll('button[onclick="saveSettings()"]').forEach(btn => {
+    btn.disabled = !enabled;
+  });
+}
+
+// 拉取并回填系统设置表单（进入 /settings 页面时调用）
+async function loadSettingsForm() {
+  settingsFormLoaded = false;
+  setSettingsSaveEnabled(false);
   try {
     const res = await authFetch("/api/settings");
     if (!res.ok) {
@@ -3946,7 +7921,7 @@ async function openSettingsModal() {
 
     const c = settings.cron || {};
     if (document.getElementById("set-system-title")) {
-      document.getElementById("set-system-title").value = settings.systemTitle || "天翼云 / 移动爱家 保活签到中心";
+      document.getElementById("set-system-title").value = settings.systemTitle || "天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750";
     }
     if (document.getElementById("set-system-subtitle")) {
       document.getElementById("set-system-subtitle").value = settings.systemSubtitle || "多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机";
@@ -3967,11 +7942,9 @@ async function openSettingsModal() {
     if (document.getElementById("set-allow-reg")) {
       document.getElementById("set-allow-reg").checked = settings.allowRegistration === true;
     }
-    if (document.getElementById("set-default-quota")) {
-      document.getElementById("set-default-quota").value = settings.defaultQuota || 2;
-    }
-
-    openModal("settings-modal");
+    // 新用户注册的默认配额已固化为 0（见 auth_manager.register），不再读取旧设置项。
+    settingsFormLoaded = true;
+    setSettingsSaveEnabled(true);
   } catch (e) {
     showToast("获取设置失败: " + e.message, "error");
   }
@@ -3984,20 +7957,23 @@ function toggleSubCronInputs(enabled) {
   inputs.forEach(input => {
     input.disabled = !enabled;
     input.style.opacity = enabled ? "1" : "0.55";
-    input.style.background = enabled ? "#ffffff" : "#f1f5f9";
+    input.style.background = enabled ? "var(--bg-surface)" : "var(--bg-muted)";
   });
 }
 
 async function saveSettings() {
+  if (!settingsFormLoaded) {
+    showToast("系统设置尚未加载完成，请稍候再保存", "warning");
+    return;
+  }
   const customTitle = document.getElementById("set-system-title") ? document.getElementById("set-system-title").value.trim() : "";
   const customSubtitle = document.getElementById("set-system-subtitle") ? document.getElementById("set-system-subtitle").value.trim() : "";
   const payload = {
-    systemTitle: customTitle || "天翼云 / 移动爱家 保活签到中心",
+    systemTitle: customTitle || "天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750",
     systemSubtitle: customSubtitle || "多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机",
     keepAliveSeconds: 60,
     pulseIntervalSeconds: 30,
     allowRegistration: document.getElementById("set-allow-reg") ? document.getElementById("set-allow-reg").checked : false,
-    defaultQuota: document.getElementById("set-default-quota") ? parseInt(document.getElementById("set-default-quota").value) || 2 : 2,
     cron: {
       executeTime: document.getElementById("cron-task-time") ? document.getElementById("cron-task-time").value.trim() : "01:20",
       enableSubCron: document.getElementById("cron-enable-sub") ? document.getElementById("cron-enable-sub").checked : false,
@@ -4016,16 +7992,16 @@ async function saveSettings() {
     });
     if (res.ok) {
       showToast("全局系统设置已成功更新！调度已即时热重载", "success");
-      closeModal("settings-modal");
       if (payload.systemTitle) {
         const titleEl = document.getElementById("main-system-title");
         if (titleEl) titleEl.innerText = payload.systemTitle;
-        document.title = `${payload.systemTitle} - 多账号保活控制台`;
       }
       if (payload.systemSubtitle) {
         const subtitleEl = document.querySelector(".title-group p");
         if (subtitleEl) subtitleEl.innerText = payload.systemSubtitle;
       }
+      // 标题变化后同步浏览器标签页标题（保持当前页面不变）。
+      showPage("settings", { load: false });
     } else {
       const err = await res.json().catch(() => ({}));
       showToast(err.error || "更新失败", "error");
@@ -4036,7 +8012,7 @@ async function saveSettings() {
 }
 
 // 8.5 个人消息通知推送设置 (所有用户通用)
-async function openUserNotifyModal() {
+async function loadUserNotifySettings() {
   try {
     const res = await authFetch("/api/user/notify");
     if (!res.ok) {
@@ -4064,10 +8040,29 @@ async function openUserNotifyModal() {
       document.getElementById("user-notify-content-tpl").value = notify.customContentTemplate || "";
     }
     onUserNotifyChannelChange(false);
-    openModal("user-notify-modal");
   } catch (e) {
     showToast("获取个人通知设置失败: " + e.message, "error");
   }
+}
+
+function scrollToProfileSection(id) {
+  const el = document.getElementById(id);
+  if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+function openUserNotifyModal() {
+  navigateToPage("profile");
+  setTimeout(() => scrollToProfileSection("pc-notify-section"), 120);
+}
+
+function openChangePwdModal() {
+  navigateToPage("profile");
+  setTimeout(() => scrollToProfileSection("pc-security-section"), 120);
+}
+
+function loadProfileSettings() {
+  loadUserNotifySettings().catch(() => {});
+  loadSecuritySettings();
 }
 
 function onUserNotifyChannelChange(isUserSwitch = true) {
@@ -4192,7 +8187,6 @@ async function saveUserNotify() {
     const data = await res.json();
     if (res.ok && data.success) {
       showToast("个人通知设置已成功保存！", "success");
-      closeModal("user-notify-modal");
     } else {
       showToast(data.error || "保存失败", "error");
     }
@@ -4208,11 +8202,115 @@ function switchPlatformFilter(platform) {
   const pCt = document.getElementById('tab-platform-ctyun');
   const pYd = document.getElementById('tab-platform-ydpc');
   const pEc = document.getElementById('tab-platform-ecloud');
+  const pCp = document.getElementById('tab-platform-cloudphone');
+  const pMg = document.getElementById('tab-platform-migu');
+  const pTa = document.getElementById('tab-platform-teleagent');
   if (pAll) pAll.className = platform === 'all' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
   if (pCt) pCt.className = platform === 'ctyun' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
   if (pYd) pYd.className = platform === 'ydpc' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
   if (pEc) pEc.className = platform === 'ecloud' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (pCp) pCp.className = platform === 'cloudphone' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (pMg) pMg.className = platform === 'migu' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+  if (pTa) pTa.className = platform === 'teleagent' ? 'btn btn-sm btn-primary' : 'btn btn-sm';
   renderFilteredLogs();
+  // 低频平台（移动公众 / 云手机 / 咪咕）经常被高频日志挤出内存窗口：
+  // 切换平台后自动从磁盘补一页该平台最近的历史日志。
+  if (platform !== 'all') {
+    ensurePlatformLogHistory(platform);
+  }
+}
+
+/** 历史日志的去重键：磁盘日志的 id 在服务重启后会重复，不能单独作为身份键。 */
+function logHistoryKey(item) {
+  if (!item) return '';
+  return [item.timestamp || '', item.platform || '', item.source || '', item.accountName || '', item.message || ''].join('\u0001');
+}
+
+/** 当前过滤条件下最旧一条日志的时间戳，用作「加载更早」的游标。 */
+function oldestVisibleLogTimestamp() {
+  let oldest = '';
+  for (const item of allReceivedLogs) {
+    if (!shouldDisplayLogItem(item)) continue;
+    const ts = String(item.timestamp || '');
+    if (!ts) continue;
+    if (!oldest || ts < oldest) oldest = ts;
+  }
+  return oldest;
+}
+
+/** 合并磁盘历史日志：按内容去重、保持时间升序，并遵守内存上限。 */
+function mergeLogHistory(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return 0;
+  const seen = new Set(allReceivedLogs.map(logHistoryKey));
+  let added = 0;
+  for (const raw of entries) {
+    if (!raw || typeof raw.message !== 'string') continue;
+    const key = logHistoryKey(raw);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    allReceivedLogs.push({ ...raw, id: `hist_${++logHistoryEntrySeq}` });
+    added++;
+  }
+  if (added === 0) return 0;
+  allReceivedLogs.sort((a, b) => String(a.timestamp || '').localeCompare(String(b.timestamp || '')));
+  if (allReceivedLogs.length > 3000) {
+    allReceivedLogs.splice(0, allReceivedLogs.length - 3000);
+  }
+  renderFilteredLogs();
+  return added;
+}
+
+async function fetchLogHistory(platform, before = '') {
+  const params = new URLSearchParams({
+    platform: platform || 'all',
+    limit: String(LOG_HISTORY_PAGE_SIZE)
+  });
+  if (before) params.set('before', before);
+  const res = await authFetch(`/api/logs/history?${params.toString()}`);
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+/** 切换平台时自动补一页该平台最近历史；每个平台每次页面会话只自动补一次。 */
+async function ensurePlatformLogHistory(platform) {
+  if (!platform || platform === 'all' || logHistoryLoadedPlatforms.has(platform)) return;
+  logHistoryLoadedPlatforms.add(platform);
+  try {
+    const data = await fetchLogHistory(platform, '');
+    if (data && data.nextBefore) logHistoryCursors.set(platform, data.nextBefore);
+    mergeLogHistory(data.entries);
+  } catch (e) {
+    // 失败允许下次切换重试，但不打断日志流。
+    logHistoryLoadedPlatforms.delete(platform);
+  }
+}
+
+/** 「加载更早」：按当前平台与最旧时间戳继续向磁盘前翻一页。 */
+async function loadEarlierLogs() {
+  if (logHistoryLoading) return;
+  const btn = document.getElementById('btn-load-history');
+  const platform = activePlatformFilter;
+  const before = logHistoryCursors.get(platform) || oldestVisibleLogTimestamp();
+  logHistoryLoading = true;
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ 加载中...'; }
+  try {
+    const data = await fetchLogHistory(platform, before);
+    if (data && data.nextBefore) logHistoryCursors.set(platform, data.nextBefore);
+    const added = mergeLogHistory(data.entries);
+    if (added === 0) {
+      showToast('没有更早的日志了', 'info');
+    } else {
+      showToast(`已加载 ${added} 条更早日志`, 'success');
+    }
+  } catch (e) {
+    showToast(`加载历史日志失败: ${e.message}`, 'error');
+  } finally {
+    logHistoryLoading = false;
+    if (btn) { btn.disabled = false; btn.textContent = '⏪ 加载更早'; }
+  }
 }
 
 function switchLogFilter(filterType) {
@@ -4236,6 +8334,9 @@ function shouldDisplayLogItem(item) {
     if (activePlatformFilter === 'ctyun' && item.platform !== 'ctyun') return false;
     if (activePlatformFilter === 'ydpc' && item.platform !== 'ydpc') return false;
     if (activePlatformFilter === 'ecloud' && item.platform !== 'ecloud') return false;
+    if (activePlatformFilter === 'cloudphone' && item.platform !== 'cloudphone') return false;
+    if (activePlatformFilter === 'migu' && item.platform !== 'migu') return false;
+    if (activePlatformFilter === 'teleagent' && item.platform !== 'teleagent') return false;
   }
 
   // 2. 业务事件维度过滤 (心跳/长连保活 vs 业务任务)
@@ -4244,7 +8345,8 @@ function shouldDisplayLogItem(item) {
   //    【2026-09-24】ECLOUD（移动公众协议侧车）同属保活类；日志源独立于 SOHO/CAG，互不混流。
   const isHeartbeat = item.source === 'Heartbeat' || item.source === 'CAG' || item.source === 'CAGRAW'
     || item.source === 'KeepAlive' || item.source === 'SOHO' || item.source === 'MQTT'
-    || item.source === 'ECLOUD';
+    || item.source === 'ECLOUD' || item.source === 'CLOUDPHONE' || item.source === 'MIGU'
+    || item.source === 'TeleAgent';
   if (activeLogFilter === 'heartbeat' && !isHeartbeat) return false;
   if (activeLogFilter === 'tasks' && isHeartbeat) return false;
   return true;
@@ -4357,7 +8459,7 @@ function renderFilteredLogs() {
   const filtered = allReceivedLogs.filter(shouldDisplayLogItem);
 
   if (filtered.length === 0) {
-    logBox.innerHTML = `<div class="log-line" style="color: #64748b; padding: 12px 0; text-align: center;">[暂无此类日志]</div>`;
+    logBox.innerHTML = `<div class="log-line" style="color: var(--text-muted); padding: 12px 0; text-align: center;">[暂无此类日志]</div>`;
     return;
   }
 
@@ -4420,6 +8522,7 @@ async function initLogStream() {
       }
 
       upsertLogLine(logBox, item);
+      scheduleOverviewActivityRender();
       if (autoScroll && logBox) logBox.scrollTop = logBox.scrollHeight;
     } catch (err) {}
   };
@@ -4428,10 +8531,10 @@ async function initLogStream() {
     // 区分是未登录还是网络暂时断开
     if (!currentUser) {
       statusSpan.innerText = "未登录";
-      statusSpan.style.color = "#64748b";
+      statusSpan.style.color = "var(--text-muted)";
     } else {
       statusSpan.innerText = "心跳保持正常 (网络待命中)";
-      statusSpan.style.color = "#16a34a";
+      statusSpan.style.color = "var(--success)";
     }
   };
 }
@@ -4439,7 +8542,7 @@ async function initLogStream() {
 async function clearLogs() {
   allReceivedLogs = [];
   renderedLogLines.clear();
-  document.getElementById("log-content").innerHTML = `<div class="log-line" style="color: #64748b; padding: 12px 0; text-align: center;">[日志已彻底清空]</div>`;
+  document.getElementById("log-content").innerHTML = `<div class="log-line" style="color: var(--text-muted); padding: 12px 0; text-align: center;">[日志已彻底清空]</div>`;
   
   // 联动后端持久化清空
   try {
@@ -4473,6 +8576,19 @@ function escapeHtml(str) {
 }
 
 /**
+ * 账号备注、历史用户名等文本仍可能包含单引号/反斜杠。
+ * 把任意字符串安全嵌入内联 onclick 的单引号 JS 字符串时，必须先做 JS 转义，
+ * 再做 HTML 属性转义（escapeHtml），否则会截断属性或执行注入内容。
+ */
+function escapeJsString(str) {
+  return String(str == null ? "" : str)
+    .replace(/\\/g, "\\\\")
+    .replace(/'/g, "\\'")
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n");
+}
+
+/**
  * 【2026-09-25 用户要求】把渲染用的 HTML 片段转成能放进 title 属性的纯文本。
  *
  * 为什么不能直接塞 HTML：title 属性不解析标签，`<b>` 会原样显示成字面量。
@@ -4495,75 +8611,135 @@ function htmlToPlainTitle(html) {
 function openReleaseNotesModal() {
   if (!currentUser && !currentAuthToken) {
     showToast("请先登录账号后再查看版本更新介绍！", "warning");
-    openAuthModal();
+    location.href = "/login";
     return;
   }
   openModal("release-notes-modal");
 }
 
+// 个人中心独立页面：登录身份 + 通知 / 密码 / 退出。
+function renderPersonalCenterProfile() {
+  const user = currentUser || {};
+  const username = user.username || "当前用户";
+  const isAdmin = user.role === "admin";
+  const nameEl = document.getElementById("pc-username");
+  const roleEl = document.getElementById("pc-role");
+  const avatarEl = document.getElementById("pc-avatar");
+  if (nameEl) nameEl.innerText = username;
+  if (roleEl) roleEl.innerText = isAdmin ? "管理员" : "普通用户";
+  if (avatarEl) avatarEl.innerText = username[0].toUpperCase();
+
+  const badge = document.getElementById("pc-membership-badge");
+  if (badge) {
+    if (isAdmin) {
+      badge.innerText = "SVIP · 管理员（永久）";
+      badge.className = "membership-badge badge-active";
+    } else if (user.membership) {
+      const m = user.membership;
+      if (!m.active) {
+        badge.innerText = m.expired ? "会员已过期" : "未开通会员";
+        badge.className = "membership-badge badge-expired";
+      } else {
+        badge.innerText = `${m.label} · ${m.permanent ? "永久有效" : `${formatBeijingDateTime(m.expiresAt)} 到期`}`;
+        badge.className = "membership-badge badge-active";
+      }
+    } else {
+      badge.className = "membership-badge hidden";
+      badge.innerText = "";
+    }
+  }
+}
+
 function openBackupModal() {
   if (!currentAuthToken) {
     showToast("请先登录后再进行配置备份与还原", "error");
-    openAuthModal();
+    location.href = "/login";
     return;
   }
-  document.getElementById("import-file-name").innerText = "未选择文件";
-  document.getElementById("import-file-input").value = "";
+  const fullName = document.getElementById("full-backup-file-name");
+  const fullInput = document.getElementById("full-backup-file-input");
+  if (fullName) fullName.innerText = "未选择文件";
+  if (fullInput) fullInput.value = "";
+  const fullSection = document.getElementById("admin-full-backup-section");
+  if (fullSection) {
+    const isAdmin = !!(currentUser && currentUser.role === "admin");
+    fullSection.classList.toggle("hidden", !isAdmin);
+  }
   openModal("backup-modal");
 }
 
-async function exportConfigJson() {
+// 超级管理员完整数据备份（全部用户/账号/设置/设备文件；不含日志）
+async function exportFullBackup() {
+  if (!currentUser || currentUser.role !== "admin") {
+    showToast("权限不足：仅超级管理员可导出完整备份", "error");
+    return;
+  }
   try {
-    showToast("正在导出配置...", "info");
-    const res = await authFetch("/api/config/export");
-    if (!res.ok) throw new Error("导出失败");
+    showToast("正在导出完整数据备份...", "info");
+    const res = await authFetch("/api/admin/backup/export");
+    if (!res.ok) {
+      showToast(await describeApiFailure(res, "导出完整备份失败"), "error");
+      if (res.status === 401) location.href = "/login";
+      return;
+    }
     const blob = await res.blob();
     const url = window.URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `ctyun_config_backup_${new Date().toISOString().substring(0, 10)}.json`;
+    a.download = `ctyun_full_backup_${new Date().toISOString().substring(0, 10)}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
     window.URL.revokeObjectURL(url);
-    showToast("🎉 配置备份文件已成功下载！", "success");
+    showToast("🎉 完整数据备份已下载（不含日志）", "success");
   } catch (e) {
-    showToast("导出失败: " + e.message, "error");
+    showToast("导出完整备份失败: " + e.message, "error");
   }
 }
 
-function handleFileSelected(input) {
+function handleFullBackupSelected(input) {
   if (!input.files || input.files.length === 0) return;
   const file = input.files[0];
-  document.getElementById("import-file-name").innerText = file.name;
+  const nameEl = document.getElementById("full-backup-file-name");
+  if (nameEl) nameEl.innerText = file.name;
 
   const reader = new FileReader();
   reader.onload = async (e) => {
     try {
       const json = JSON.parse(e.target.result);
-      if (!json.accounts || !Array.isArray(json.accounts)) {
-        showToast("文件格式错误：未找到 accounts 账号列表", "error");
+      if (json.format !== "ctyun-dashboard-full-backup"
+          || !Array.isArray(json.users) || !Array.isArray(json.accounts)) {
+        showToast("文件格式错误：不是本站导出的完整数据备份", "error");
         return;
       }
-      const mode = document.getElementById("import-mode-select").value;
-      const count = json.accounts.length;
-      if (!confirm(`检测到文件中包含 ${count} 个云电脑账号，确认使用【${mode === 'merge' ? '增量合并' : '完全覆盖'}】模式导入吗？`)) {
+      const userCount = json.users.length;
+      const accountCount = json.accounts.length;
+      if (!confirm(`完整恢复将覆盖当前全部用户（${userCount}）、账号（${accountCount}）和系统设置，且不恢复日志。\n\n建议先导出当前完整备份。确定继续吗？`)) {
         return;
       }
 
-      showToast("正在解析并导入账号配置...", "info");
-      const res = await authFetch("/api/config/import", {
+      showToast("正在恢复完整数据...", "info");
+      const res = await authFetch("/api/admin/backup/restore", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...json, mode })
+        body: JSON.stringify(json)
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.success) {
-        showToast(data.message || "导入成功！已自动上线长连接保活", "success");
+        showToast(`恢复完成：${data.users || 0} 个用户、${data.accounts || 0} 个账号`, "success");
         closeModal("backup-modal");
+        await checkCurrentUser();
         await loadAccounts();
+        loadStatus();
+        if (data.requiresRelogin) location.href = "/login";
       } else {
-        showToast("导入失败: " + (data.error || "未知异常"), "error");
+        const detail = data && data.error ? String(data.error) : "";
+        if (res.status === 401) {
+          showToast("登录已失效，请重新登录后再操作", "error");
+          location.href = "/login";
+        } else {
+          showToast(detail ? `恢复完整备份失败：${detail}` : `恢复完整备份失败（HTTP ${res.status}）`, "error");
+        }
       }
     } catch (err) {
       showToast("JSON 解析失败: " + err.message, "error");
@@ -4575,105 +8751,13 @@ function handleFileSelected(input) {
 // ==========================================
 // 多用户系统与管理员配额控制
 // ==========================================
-function openAuthModal() {
-  document.getElementById("auth-username").value = "";
-  document.getElementById("auth-password").value = "";
-  switchAuthMode("login");
-  openModal("auth-modal");
-  setTimeout(() => {
-    const input = document.getElementById("auth-username");
-    if (input) input.focus();
-  }, 100);
+function openLogoutConfirm() {
+  openModal("logout-confirm-modal");
 }
 
-function switchAuthMode(mode) {
-  authMode = mode;
-  const isLogin = mode === "login";
-  document.getElementById("auth-modal-title").innerText = isLogin ? "用户登录" : "新用户注册";
-  document.getElementById("btn-auth-tab-login").className = isLogin ? "btn btn-sm btn-primary" : "btn btn-sm";
-  document.getElementById("btn-auth-tab-reg").className = !isLogin ? "btn btn-sm btn-primary" : "btn btn-sm";
-  document.getElementById("btn-auth-submit").innerText = isLogin ? "立即登录" : "立即注册并登录";
-  const tipEle = document.getElementById("auth-tip");
-  if (tipEle) {
-    tipEle.innerHTML = "";
-  }
-}
-
-async function submitAuth() {
-  const username = document.getElementById("auth-username").value.trim();
-  const password = document.getElementById("auth-password").value.trim();
-
-  if (!username || !password) {
-    showToast("请输入用户名和密码", "error");
-    return;
-  }
-
-  const endpoint = authMode === "login" ? "/api/auth/login" : "/api/auth/register";
-  // 【2026-09-28】30 天免登录：勾选 ⇒ 会话落盘（服务端）+ localStorage（浏览器侧）；
-  // 不勾选 ⇒ 仅 sessionStorage（关闭浏览器即失效）+ 服务端内存会话（容器重启即失效）。
-  const rememberEl = document.getElementById("auth-remember");
-  const remember = !!(rememberEl && rememberEl.checked);
-
-  try {
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password, remember })
-    });
-    const data = await res.json();
-
-    if (res.ok && data.success) {
-      currentAuthToken = data.token;
-      try {
-        if (remember) {
-          localStorage.setItem("ctyun_auth_token", data.token);
-          sessionStorage.removeItem("ctyun_auth_token");
-        } else {
-          sessionStorage.setItem("ctyun_auth_token", data.token);
-          localStorage.removeItem("ctyun_auth_token");
-        }
-      } catch (e) { /* 隐私模式等存储不可用时仅内存生效 */ }
-      showToast(authMode === "login" ? `欢迎回来，${data.user.username}！` : `注册成功，欢迎加入！`, "success");
-      closeModal("auth-modal");
-      // 立即前端就地置为已登录，彻底消除任何 DOM 刷新等待延迟！
-      currentUser = data.user;
-      const isAdmin = currentUser.role === "admin";
-      const initial = (currentUser.username || "A")[0].toUpperCase();
-      const headerAvatar = document.getElementById("header-avatar");
-      const dropdownUsername = document.getElementById("dropdown-username");
-      const menuAdminUsers = document.getElementById("menu-admin-users");
-      const authBtn = document.getElementById("btn-auth-action");
-      const loggedActionsGroup = document.getElementById("logged-actions-group");
-      const statsGrid = document.getElementById("main-stats-grid");
-      const sectionHeader = document.getElementById("main-section-header");
-      const logPanel = document.getElementById("main-log-panel");
-
-      if (headerAvatar) headerAvatar.innerText = initial;
-      if (dropdownUsername) dropdownUsername.innerText = `${currentUser.username} (${isAdmin ? '管理员' : '普通用户'})`;
-      if (menuAdminUsers) menuAdminUsers.classList.toggle("hidden", !isAdmin);
-      if (authBtn) authBtn.classList.add("hidden");
-      if (loggedActionsGroup) loggedActionsGroup.classList.remove("hidden");
-      if (statsGrid) statsGrid.classList.remove("hidden");
-      if (sectionHeader) sectionHeader.classList.remove("hidden");
-      if (logPanel) logPanel.classList.remove("hidden");
-
-      const versionBadge = document.getElementById("footer-version-badge");
-      if (versionBadge) {
-        versionBadge.style.color = "var(--accent)";
-        versionBadge.style.cursor = "pointer";
-        versionBadge.style.textDecoration = "underline";
-        versionBadge.title = "点击查看版本更新说明";
-        versionBadge.onclick = openReleaseNotesModal;
-      }
-
-      checkCurrentUser();
-      loadAccounts();
-    } else {
-      showToast(data.error || "操作失败", "error");
-    }
-  } catch (e) {
-    showToast("请求网络异常: " + e.message, "error");
-  }
+function confirmLogout() {
+  closeModal("logout-confirm-modal");
+  logoutUser();
 }
 
 function logoutUser() {
@@ -4695,55 +8779,164 @@ function logoutUser() {
   renderedLogLines.clear();
   const logBox = document.getElementById("log-content");
   if (logBox) logBox.innerHTML = '<div class="log-line"><span class="log-time">[系统]</span> 未登录状态，日志已隐藏</div>';
+  // 清空管理员页面残留数据，避免退出后仍可从 DOM 中读到用户/配置信息。
+  adminUsersCache = [];
+  const usersTbody = document.getElementById("admin-users-tbody");
+  if (usersTbody) usersTbody.innerHTML = "";
+  settingsFormLoaded = false;
   showToast("已安全退出登录", "info");
-  checkCurrentUser();
+  // 退出后停留在主页访客视图（点击「立即登录」时才进独立登录页）。
+  checkCurrentUser().then(syncPageAfterAuth);
   loadAccounts();
 }
 
-// 打开管理员用户配额管理模态框
-async function openAdminUsersModal() {
+// 管理员用户列表缓存：搜索框只做前端过滤，不重复请求后端。
+let adminUsersCache = [];
+
+// 兼容旧入口：统一跳转到独立页面 /users。
+function openAdminUsersModal() {
+  navigateToPage("users");
+}
+
+// 拉取管理员用户列表并渲染（进入 /users 页面时调用）
+async function loadAdminUsers() {
   const tbody = document.getElementById("admin-users-tbody");
-  tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; padding:12px; color:var(--text-muted);">正在加载用户列表...</td></tr>`;
-  openModal("admin-users-modal");
+  const searchInput = document.getElementById("admin-users-search");
+  if (searchInput) searchInput.value = "";
+  const levelSelect = document.getElementById("admin-users-level-filter");
+  if (levelSelect) levelSelect.value = "all";
+  adminUsersCache = [];
+  tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:12px; color:var(--text-muted);">正在加载用户列表...</td></tr>`;
+  const countEl = document.getElementById("admin-users-count");
+  if (countEl) countEl.innerText = "";
 
   try {
     const res = await authFetch("/api/admin/users");
     if (!res.ok) {
-      tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--danger); padding:12px;">权限不足或获取用户列表失败</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:var(--danger); padding:12px;">权限不足或获取用户列表失败</td></tr>`;
       return;
     }
     const users = await res.json();
-    tbody.innerHTML = "";
-
-    users.forEach(u => {
-      const tr = document.createElement("tr");
-      tr.style.borderBottom = "1px solid var(--border)";
-      const isAdmin = u.role === "admin";
-
-      tr.innerHTML = `
-        <td style="padding: 10px 8px; font-weight: 600; white-space: nowrap;">${escapeHtml(u.username)}</td>
-        <td style="padding: 10px 8px; white-space: nowrap;">
-          <span class="badge ${isAdmin ? 'badge-online' : 'badge-offline'}">${isAdmin ? '超级管理员' : '普通用户'}</span>
-        </td>
-        <td style="padding: 10px 8px; font-weight: 600; color: #38bdf8; white-space: nowrap;">${u.accountsCount || 0} 台</td>
-        <td style="padding: 10px 8px; white-space: nowrap;">
-          <div style="display: flex; align-items: center; gap: 6px;">
-            <input type="number" class="form-control" style="width: 70px; padding: 4px 6px; font-size: 12px;" id="quota-input-${u.id}" value="${u.maxQuota || 2}" min="0">
-            <button class="btn btn-sm btn-primary" onclick="saveUserQuota('${u.id}')" style="white-space: nowrap; padding: 4px 8px;">保存配额</button>
-          </div>
-        </td>
-        <td style="padding: 10px 8px; white-space: nowrap; text-align: right;">
-          <div style="display: flex; gap: 4px; justify-content: flex-end;">
-            <button class="btn btn-sm" onclick="openAdminSetPwdModal('${u.id}', '${u.username}')" style="white-space: nowrap; padding: 4px 8px;">修改密码</button>
-            ${!isAdmin ? `<button class="btn btn-sm btn-danger" onclick="deleteUserAccount('${u.id}', '${u.username}')" style="white-space: nowrap; padding: 4px 8px;">删除</button>` : ''}
-          </div>
-        </td>
-      `;
-      tbody.appendChild(tr);
-    });
+    adminUsersCache = Array.isArray(users) ? users : [];
+    renderAdminUsers();
   } catch (e) {
-    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color:var(--danger); padding:12px;">加载异常: ${e.message}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; color:var(--danger); padding:12px;">加载异常: ${e.message}</td></tr>`;
   }
+}
+
+// 用户名搜索：不区分大小写，按包含关系匹配。
+function adminUserMatchesKeyword(user, keyword) {
+  if (!keyword) return true;
+  return String(user && user.username || "").toLowerCase().includes(keyword);
+}
+
+// 会员等级筛选：只认「当前生效等级」，过期与未开通一律归入 none，
+// 与后端 getMembershipView 的判定口径一致（管理员恒为 SVIP）。
+function adminUserMatchesLevel(user, level) {
+  if (!level || level === "all") return true;
+  const m = (user && user.membership) || {};
+  const effective = m.effectiveLevel || (user && user.role === "admin" ? "svip" : m.level) || "none";
+  return effective === level;
+}
+
+function renderAdminUsers() {
+  const tbody = document.getElementById("admin-users-tbody");
+  if (!tbody) return;
+  const input = document.getElementById("admin-users-search");
+  const keyword = String(input && input.value || "").trim().toLowerCase();
+  const levelSelect = document.getElementById("admin-users-level-filter");
+  const levelFilter = String(levelSelect && levelSelect.value || "all");
+  const users = adminUsersCache.filter(u =>
+    adminUserMatchesKeyword(u, keyword) && adminUserMatchesLevel(u, levelFilter)
+  );
+
+  const countEl = document.getElementById("admin-users-count");
+  if (countEl) {
+    countEl.innerText = keyword || levelFilter !== "all"
+      ? `匹配 ${users.length} / ${adminUsersCache.length} 个用户`
+      : `共 ${adminUsersCache.length} 个用户`;
+  }
+
+  if (users.length === 0) {
+    tbody.innerHTML = `<tr><td colspan="8" style="text-align:center; padding:12px; color:var(--text-muted);">未找到匹配的用户</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = "";
+  users.forEach(u => {
+    const tr = document.createElement("tr");
+    const isAdmin = u.role === "admin";
+    const m = u.membership || { level: 'none', active: false, permanent: true, daysLeft: null, expiresAt: null };
+    const level = m.level || 'none';
+    const statusText = isAdmin ? '永久有效' : membershipStatusText(m);
+    const statusClass = (isAdmin || m.active) ? 'badge-online' : 'badge-offline';
+    const expiryValue = level === 'none' ? '' : isoToBeijingInput(m.expiresAt);
+
+    // 配额为 0 时直接留空，不显示任何占位文案。
+    const platformCell = (addedCount, inputId, saveFn, value) => {
+      const quotaValue = Number(value) > 0 ? value : '';
+      return `
+      <td class="admin-cell">
+        <div class="admin-cell-stack">
+          <span class="admin-added">已加 ${addedCount || 0} 台</span>
+          <div class="admin-cell-row">
+            <input type="number" class="form-control admin-quota-input" id="${inputId}" value="${quotaValue}" min="0">
+            <button class="btn btn-sm btn-primary admin-compact-btn" onclick="${saveFn}('${u.id}')">保存</button>
+          </div>
+        </div>
+      </td>`;
+    };
+
+    tr.innerHTML = `
+      <td class="admin-cell admin-username">${escapeHtml(u.username)}</td>
+      <td class="admin-cell admin-role">
+        <span class="badge ${isAdmin ? 'badge-online' : 'badge-offline'}">${isAdmin ? '超级管理员' : '普通用户'}</span>
+      </td>
+      <td class="admin-cell">
+        <select class="form-control admin-level-select" id="member-level-${u.id}" onchange="toggleMemberExpiryInput('${u.id}')" ${isAdmin ? 'disabled title="管理员永久 SVIP，不受会员限制"' : ''}>
+          <option value="none"${level === 'none' ? ' selected' : ''}>无会员</option>
+          <option value="vip"${level === 'vip' ? ' selected' : ''}>VIP</option>
+          <option value="svip"${level === 'svip' ? ' selected' : ''}>SVIP</option>
+        </select>
+      </td>
+      <td class="admin-cell">
+        <div class="admin-cell-stack">
+          <input type="datetime-local" class="form-control admin-expiry-input" id="member-expiry-${u.id}" value="${expiryValue}" ${level === 'none' || isAdmin ? 'disabled' : ''} title="按北京时间选择到期时间；留空表示永久">
+          <div class="admin-cell-row">
+            <button class="btn btn-sm btn-primary admin-compact-btn" onclick="saveUserMembership('${u.id}')" ${isAdmin ? 'disabled' : ''}>保存</button>
+            <button class="btn btn-sm admin-compact-btn" onclick="extendUserMembership('${u.id}', 30)" ${isAdmin ? 'disabled' : ''}>+30天</button>
+            <span class="badge ${statusClass}">${escapeHtml(statusText)}</span>
+          </div>
+        </div>
+      </td>
+      ${platformCell(u.accountsCount, `quota-input-${u.id}`, 'saveUserQuota', u.maxQuota)}
+      ${platformCell(u.cloudphoneCount, `cloudphone-quota-input-${u.id}`, 'saveUserCloudphoneQuota', u.maxCloudphoneQuota)}
+      ${platformCell(u.miguCount, `migu-quota-input-${u.id}`, 'saveUserMiguQuota', u.maxMiguQuota)}
+      <td class="admin-cell">
+        <div class="admin-actions">
+          <button class="btn btn-sm admin-compact-btn" onclick="openAdminSetPwdModal('${escapeHtml(escapeJsString(u.id))}', '${escapeHtml(escapeJsString(u.username))}')">修改密码</button>
+          ${!isAdmin ? `<button class="btn btn-sm btn-danger admin-compact-btn" onclick="deleteUserAccount('${escapeHtml(escapeJsString(u.id))}', '${escapeHtml(escapeJsString(u.username))}')">删除</button>` : ''}
+        </div>
+      </td>
+    `;
+    tbody.appendChild(tr);
+  });
+}
+
+function filterAdminUsers() {
+  renderAdminUsers();
+}
+
+function clearAdminUsersSearch() {
+  const input = document.getElementById("admin-users-search");
+  if (input) {
+    input.value = "";
+    input.focus();
+  }
+  // 「清空」同时复位会员筛选，避免用户名清空后列表仍被等级条件挡住。
+  const levelSelect = document.getElementById("admin-users-level-filter");
+  if (levelSelect) levelSelect.value = "all";
+  renderAdminUsers();
 }
 
 async function saveUserQuota(userId) {
@@ -4760,11 +8953,119 @@ async function saveUserQuota(userId) {
       showToast(`已成功将该用户的云电脑添加配额设置为 ${quota} 台！`, "success");
       checkCurrentUser();
     } else {
-      showToast("设置配额失败", "error");
+      showToast(await describeApiFailure(res, "设置云电脑配额失败"), "error");
+      if (res.status === 401) location.href = "/login";
     }
   } catch (e) {
     showToast("请求异常: " + e.message, "error");
   }
+}
+
+async function saveUserCloudphoneQuota(userId) {
+  const input = document.getElementById(`cloudphone-quota-input-${userId}`);
+  const quota = parseInt(input.value) || 0;
+
+  try {
+    const res = await authFetch(`/api/admin/users/${userId}/cloudphone-quota`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ maxCloudphoneQuota: quota })
+    });
+    if (res.ok) {
+      showToast(`已成功将该用户的移动云手机添加配额设置为 ${quota} 台！`, "success");
+      checkCurrentUser();
+    } else {
+      showToast(await describeApiFailure(res, "设置云手机配额失败"), "error");
+      if (res.status === 401) location.href = "/login";
+    }
+  } catch (e) {
+    showToast("请求异常: " + e.message, "error");
+  }
+}
+
+async function saveUserMiguQuota(userId) {
+  const input = document.getElementById(`migu-quota-input-${userId}`);
+  const quota = parseInt(input.value) || 0;
+
+  try {
+    const res = await authFetch(`/api/admin/users/${userId}/migu-quota`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ maxMiguQuota: quota })
+    });
+    if (res.ok) {
+      showToast(`已成功将该用户的咪咕云电脑添加配额设置为 ${quota} 台！`, "success");
+      checkCurrentUser();
+    } else {
+      showToast(await describeApiFailure(res, "设置咪咕云电脑配额失败"), "error");
+      if (res.status === 401) location.href = "/login";
+    }
+  } catch (e) {
+    showToast("请求异常: " + e.message, "error");
+  }
+}
+
+/** 等级切到「无会员」时禁用到期时间输入（无会员不需要到期日）。 */
+function toggleMemberExpiryInput(userId) {
+  const levelEl = document.getElementById(`member-level-${userId}`);
+  const expiryEl = document.getElementById(`member-expiry-${userId}`);
+  if (!levelEl || !expiryEl) return;
+  const disabled = levelEl.value === 'none';
+  expiryEl.disabled = disabled;
+  if (disabled) expiryEl.value = '';
+}
+
+async function submitUserMembership(userId, payload, successText) {
+  try {
+    const res = await authFetch(`/api/admin/users/${userId}/membership`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) {
+      showToast(await describeApiFailure(res, "设置会员失败"), "error");
+      if (res.status === 401) location.href = "/login";
+      return false;
+    }
+    const data = await res.json().catch(() => ({}));
+    showToast(successText, "success");
+    // 局部刷新该用户行，避免整表重载导致输入焦点丢失。
+    const cached = adminUsersCache.find(u => u.id === userId);
+    if (cached && data.membership) cached.membership = data.membership;
+    renderAdminUsers();
+    return true;
+  } catch (e) {
+    showToast("请求异常: " + e.message, "error");
+    return false;
+  }
+}
+
+async function saveUserMembership(userId) {
+  const levelEl = document.getElementById(`member-level-${userId}`);
+  const expiryEl = document.getElementById(`member-expiry-${userId}`);
+  if (!levelEl) return;
+  const level = levelEl.value;
+  let expiresAt = null;
+  if (level !== 'none' && expiryEl && expiryEl.value) {
+    expiresAt = beijingInputToIso(expiryEl.value);
+    if (!expiresAt) {
+      showToast("到期时间格式不正确，请重新选择", "error");
+      return;
+    }
+  }
+  const payload = level === 'none' ? { level } : { level, expiresAt };
+  const expireText = level === 'none' ? '无会员' : (expiresAt ? `到期 ${formatBeijingDateTime(expiresAt)}` : '永久有效');
+  await submitUserMembership(userId, payload, `已将用户会员设置为 ${level.toUpperCase()}（${expireText}）`);
+}
+
+async function extendUserMembership(userId, days = 30) {
+  const levelEl = document.getElementById(`member-level-${userId}`);
+  const level = levelEl ? levelEl.value : 'none';
+  if (level === 'none') {
+    showToast("请先选择 VIP 或 SVIP 等级，再点击续期", "error");
+    return;
+  }
+  await submitUserMembership(userId, { level, extendDays: days }, `已为用户续期 ${days} 天`);
 }
 
 async function deleteUserAccount(userId, username) {
@@ -4774,7 +9075,7 @@ async function deleteUserAccount(userId, username) {
     const res = await authFetch(`/api/admin/users/${userId}`, { method: "DELETE" });
     if (res.ok) {
       showToast("用户已删除", "success");
-      openAdminUsersModal();
+      loadAdminUsers();
     } else {
       showToast("删除失败", "error");
     }
@@ -4784,7 +9085,7 @@ async function deleteUserAccount(userId, username) {
 }
 
 // 修改个人密码/修改管理员用户名
-function openChangePwdModal() {
+function loadSecuritySettings() {
   document.getElementById("new-user-pwd").value = "";
   document.getElementById("confirm-user-pwd").value = "";
   
@@ -4802,7 +9103,6 @@ function openChangePwdModal() {
       document.getElementById("new-admin-username").value = currentUser.username || "admin";
     }
   }
-  openModal("change-pwd-modal");
 }
 
 function selectPresetAvatar(emoji) {
@@ -4892,7 +9192,10 @@ async function submitChangePassword() {
     const data = await res.json();
     if (res.ok && data.success) {
       showToast("密码修改成功，请牢记新密码！", "success");
-      closeModal("change-pwd-modal");
+      const pwd1 = document.getElementById("new-user-pwd");
+      const pwd2 = document.getElementById("confirm-user-pwd");
+      if (pwd1) pwd1.value = "";
+      if (pwd2) pwd2.value = "";
     } else {
       showToast(data.error || "修改失败", "error");
     }
@@ -4935,6 +9238,24 @@ async function submitAdminUserPassword() {
     showToast("请求异常: " + e.message, "error");
   }
 }
+
+// 页面卸载时尽量关闭有头查看会话，避免占着账号显示；服务端租约仍会兜底回收。
+window.addEventListener("pagehide", () => {
+  for (const [accId, state] of cloudphoneHeadfulState.entries()) {
+    if (!state.sessionId) continue;
+    try {
+      fetch(`/api/accounts/${accId}/cloudphone/headful/stop`, {
+        method: "POST",
+        keepalive: true,
+        headers: {
+          "Content-Type": "application/json",
+          ...(currentAuthToken ? { Authorization: `Bearer ${currentAuthToken}` } : {})
+        },
+        body: JSON.stringify({ sessionId: state.sessionId, force: true, reason: "dashboard-unload" })
+      }).catch(() => {});
+    } catch (error) { /* 页面正在卸载，失败交给租约回收 */ }
+  }
+});
 
 // 响应式窗口缩放防抖自动重新排版
 let resizeGridTimer = null;

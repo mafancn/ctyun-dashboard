@@ -11,6 +11,8 @@ data/*
 
 # 临时文件与日志
 *.log
+# 仓库根目录的 .tmp-* 实验脚本/产物（原生保活 PoC 等），绝不入库
+/.tmp-*
 # 仅忽略仓库根目录下的临时调试脚本；正式回归测试位于 tests/ 且必须纳入版本控制
 /test_*.js
 *.tmp
@@ -43,3 +45,7 @@ status_out.txt
 
 # 探针脚本的原始产物（平台返回原文 / 派生材料，绝不入库）
 tools/_*
+
+# 🔒 咪咕逆向抓包产物与浏览器 profile（含登录态 / userId / token，绝不入库）
+migu_reverse/captures/
+migu_reverse/.browser-profile/

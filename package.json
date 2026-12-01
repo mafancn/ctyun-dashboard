@@ -1,6 +1,6 @@
 {
   "name": "ctyun-dashboard",
-  "version": "2.3.1",
+  "version": "3.6.1",
   "description": "天翼云电脑/移动爱家/移动公众可视化多账号保活控制中心",
   "main": "server.js",
   "scripts": {
@@ -12,6 +12,7 @@
     "verify": "node tests/syntax_check.js && node tests/regression.test.js && node tests/mutation_check.js && node analysis/smoke_check.js"
   },
   "dependencies": {
+    "werift": "^0.25.2",
     "ws": "^8.21.3"
   }
 }

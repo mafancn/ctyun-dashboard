@@ -1260,6 +1260,17 @@ const MUTATIONS = [
     to: '    ak = None',
     replaceAll: false,
   },
+  {
+    // 【2026-11-08 修复的回归】兑换分项 Cron 桩退化：Cron 命中后只调 getRewards()（只读商城列表，
+    // 无任何副作用），从不执行 runAutoRedeem —— 主调度又因"分项由独立 Cron 管辖"跳过兑换，
+    // 自动兑换就永远不会真正下单。组 5d 的静态桩扫描与"命中必须真实下单"行为断言必须因此变红。
+    id: 'M122',
+    name: '兑换分项 Cron 桩退化：命中后只拉商城列表，从不真实下单',
+    file: 'app/tasks/scheduler.js',
+    from: 'await this.runAutoRedeem(acc, client);',
+    to: 'client.getRewards().catch(() => {});',
+    replaceAll: false,
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1277,7 +1288,11 @@ const MUTATIONS = [
 // ③ 只认"断言失败"，脚本崩溃会被判为 BROKEN 而不是 PASS。
 // ---------------------------------------------------------------------------
 const IGNORE_DIRS = new Set([
-  '.git', 'node_modules', 'analysis', '.workbuddy', '.workbuddy-ai', 'data', 'tests', '.github', '.vscode'
+  '.git', 'node_modules', 'analysis', '.workbuddy', '.workbuddy-ai', 'data', 'tests', '.github', '.vscode',
+  // 【2026-11-08 修复】migu_reverse 是浏览器逆向的运行时产物（.browser-profile 缓存 900MB+），
+  // 没有任何测试 read()/require() 它。此前每个沙箱都整树拷贝它 —— 122 项变异 ≈ 100GB+，
+  // 实锤把 C 盘塞到 100%（copyfile ENOSPC 崩溃），且崩溃残留的沙箱占 43GB。
+  'migu_reverse'
 ]);
 const IGNORE_FILES = new Set(['~srv.log', '~srv2.log', '~srv_run.log', 'repro_out.txt', 'status_out.txt']);
 
@@ -1303,6 +1318,14 @@ function copyTree(srcDir, dstDir) {
 //      被下一次变异继承（曾在 M8 的沙箱里发现 M7 新建的文件），随后整轮静默挂死。
 // 现在改为「**每个变异一个全新目录**」——从机制上不可能继承任何残留。
 const SANDBOX_ROOT = path.join(os.tmpdir(), 'ctyun-mutation-' + process.pid);
+
+// 【2026-11-08 修复】进程退出（含任何未捕获异常导致的崩溃退出）前，先把本轮沙箱根目录
+// 整个删掉。原实现只在正常跑完所有变异后才清理 —— 中途任何一步崩溃（本次事故：
+// copyfile ENOSPC 把进程打死）都会把之前每一轮的沙箱全部留在临时目录，
+// 实测残留 43GB。'exit' 处理器必须同步执行，rmSync 正好满足。
+process.on('exit', () => {
+  try { fs.rmSync(SANDBOX_ROOT, { recursive: true, force: true }); } catch (e) { /* 清理失败不再放大故障 */ }
+});
 
 function freshSandbox(tag) {
   const dir = path.join(SANDBOX_ROOT, String(tag));

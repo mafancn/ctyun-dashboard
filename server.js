@@ -15,12 +15,25 @@ const WebSocket = require('ws');
 const CtYunEncryption = require('./app/ctyun_encryption');
 const { executeNativeAiChat, executeNativeSign, executeNativeHang } = require('./app/tasks/native_tasks');
 const { AuthManager } = require('./app/auth_manager');
+const membership = require('./app/membership');
+const captchaManager = require('./app/captcha');
 const { TaskScheduler } = require('./app/tasks/scheduler');
+const { resolveCloudphonePowerState } = require('./app/tasks/cloudphone_probe');
 const { SohoClient } = require('./app/ydpc/soho_client');
 const { performCagAuthHold } = require('./app/ydpc/cag_client');
 const { YdpcClient } = require('./app/ydpc/ydpc_client');
 const { EcloudClient, LOG_SOURCE: ECLOUD_LOG_SOURCE, INTERACTIVE_BRANCHES } = require('./app/ecloud/ecloud_client');
+const { CloudPhoneClient } = require('./app/cloudphone/web_keepalive_client');
+const { MiguClient } = require('./app/migu/migu_client');
+const { TeleAgentClient, LOG_SOURCE: TELEAGENT_LOG_SOURCE } = require('./app/teleagent/teleagent_client');
+const { TeleAgentApi, isAuthError: isTeleAgentAuthError, normalizeOperationToken } = require('./app/teleagent/teleagent_api');
+const { TeleAgentLogin } = require('./app/teleagent/login');
+const { vncManager } = require('./app/vnc_manager');
 const { LogPersister } = require('./app/persist_log');
+
+// 容器重启后 /tmp 里的旧 noVNC token 映射仍会保留，而显示分配只存在于内存。
+// 启动时清掉旧映射，避免旧账号 token 连到新进程分配给其他账号的同一个显示。
+if (process.platform !== 'win32') vncManager.resetTokenFile();
 
 // 全局异常拦截看门狗 (确保守护服务长期稳定运行不宕机)
 // 【2026-09-27 退出取证】现场：面板曾静默死亡一次（exit=1、stdout/stderr 零输出、
@@ -42,6 +55,10 @@ process.on('exit', (code) => {
   try {
     appendLog('System', `⚠️ 主进程即将退出 (code=${code})${code === 0 ? '' : ' —— 非零退出码，请对照上一条异常/信号日志'}`, code === 0 ? 'warning' : 'error');
   } catch (e) { /* 退出路径尽力而为 */ }
+  // 【2026-11-17】退出前冲刷被合并（尚未落盘）的统计变更
+  try { flushPendingConfigSave(); } catch (e) { /* 同上 */ }
+  // 退出/重启前保存累计运行时长，避免每次更新少算最后一段。
+  try { flushServiceUptimeNow(); } catch (e) { /* 同上 */ }
 });
 process.on('SIGINT', () => {
   try { appendLog('System', '收到 SIGINT (Ctrl+C)，主进程即将退出', 'warning'); } catch (e) { /* 同上 */ }
@@ -55,9 +72,68 @@ process.on('SIGTERM', () => {
 const PORT = process.env.PORT || 8571;
 const DATA_DIR = process.env.CTYUN_DATA_DIR || path.join(__dirname, 'data');
 const STATIC_DIR = path.join(__dirname, 'app', 'static');
+// 浏览器默认会直接请求站点根目录下的图标，统一转发到 static/ 下的实际文件
+const SITE_ICON_PATHS = new Set(['/favicon.ico', '/apple-touch-icon.png']);
 const CONFIG_FILE = path.join(DATA_DIR, 'app_config.json');
 const ACCOUNTS_JSON = path.join(DATA_DIR, 'accounts.json');
 const DEVICES_DIR = path.join(DATA_DIR, 'devices');
+// Docker 部署时由 compose 注入 noVNC 端口；本机 Windows 不设置则为 0，卡片不显示远程登录入口。
+const CLOUDPHONE_VNC_PORT = Number(process.env.CLOUDPHONE_VNC_PORT) || 0;
+const CLOUDPHONE_VNC_URL = String(process.env.CLOUDPHONE_VNC_URL || '').trim();
+// 查看器截图的健康证据下限：加载页/全黑页 JPEG 通常只有几 KB，不能当作真实画面。
+const CLOUDPHONE_VIEWER_FRAME_MIN_BYTES = 12 * 1024;
+// 每账号 noVNC 的 HTTPS 入口（例如 https://vnc.40086.cn）；设置后卡片链接
+// 自动拼成 <base>/vnc.html?...&token=<账号ID>，不再使用 6080 的裸端口。
+const NOVNC_PUBLIC_BASE = String(process.env.NOVNC_PUBLIC_BASE || '').trim();
+
+function buildAccountVncUrl(acc) {
+  if (NOVNC_PUBLIC_BASE && acc && acc.id) {
+    return `${NOVNC_PUBLIC_BASE.replace(/\/+$/, '')}/vnc.html?autoconnect=1&resize=scale&token=${encodeURIComponent(acc.id)}`;
+  }
+  return CLOUDPHONE_VNC_URL;
+}
+
+// 有头查看复用同一个 noVNC 入口；保证返回的 URL 一定带账号 token。
+function buildHeadfulVncUrl(acc) {
+  const base = buildAccountVncUrl(acc);
+  if (!base) return '';
+  if (/[?&]token=/.test(base)) return base;
+  return `${base}${base.includes('?') ? '&' : '?'}token=${encodeURIComponent(acc.id)}`;
+}
+
+// 内置浏览器登录：允许透传到 Playwright 的按键白名单（与 Python 侧车保持一致）。
+// 只开放登录/表单需要的键，避免把任意字符串当作按键指令。
+const CLOUDPHONE_KEYS = new Set([
+  'Enter', 'Tab', 'Escape', 'Backspace', 'Delete', 'Space',
+  'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown',
+  'Home', 'End', 'PageUp', 'PageDown'
+]);
+const CLOUDPHONE_MAX_INPUT_TEXT = 500;
+// 【2026-10-29 用户要求】移动云手机 24h 未被拉起会被平台关机。新增显式 opt-in 的
+// hourly 生命周期：每台云手机按自己的上次重进时间独立计时（默认 1 小时），到点拉起
+// 无头 worker 进入实例确认后立即释放；查看画面时才临时唤醒 worker。
+// 旧部署残留的 CLOUDPHONE_LIFECYCLE_MODE=probe 仍按 continuous 处理，避免意外激活。
+const CLOUDPHONE_LIFECYCLE_MODE = String(process.env.CLOUDPHONE_LIFECYCLE_MODE || 'continuous')
+  .trim()
+  .toLowerCase();
+const CLOUDPHONE_HOURLY_MODE = CLOUDPHONE_LIFECYCLE_MODE === 'hourly';
+const CLOUDPHONE_PROBE_ACCOUNT_IDS = new Set(
+  String(process.env.CLOUDPHONE_PROBE_ACCOUNT_IDS || '')
+    .split(/[,\s]+/)
+    .map(item => item.trim())
+    .filter(Boolean)
+);
+function isCloudphoneProbeAccount(account) {
+  if (!account || account.platform !== 'cloudphone') return false;
+  // 账号级原生保活：与全局 hourly 解耦，始终由协调器按到期时间调度。
+  if (account.nativeKeepAlive === true) return true;
+  if (!CLOUDPHONE_HOURLY_MODE) return false;
+  if (!CLOUDPHONE_PROBE_ACCOUNT_IDS.size) return true;
+  // 白名单同时支持账号 ID、备注名和登录号码，灰度时可以直接写「139」。
+  return [account.id, account.name, account.user]
+    .map(value => String(value || '').trim())
+    .some(value => value && CLOUDPHONE_PROBE_ACCOUNT_IDS.has(value));
+}
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 if (!fs.existsSync(DEVICES_DIR)) fs.mkdirSync(DEVICES_DIR, { recursive: true });
@@ -65,6 +141,8 @@ if (!fs.existsSync(DEVICES_DIR)) fs.mkdirSync(DEVICES_DIR, { recursive: true });
 // 运行日志落盘（按北京日期滚动，默认保留 7 天）。
 // 为什么：日志原本只在内存 `logs` 数组里，服务重启即丢 —— 事后无法复盘
 // "机器为何被关机、当时保活在不在跑"。落盘失败会自动降级为仅内存，绝不影响主流程。
+// 每天北京时间 01:00 删除“前天及更早”的日志，data/logs 保留昨天与今天两个文件，
+// 便于第二天继续按平台浏览历史日志。
 const LOG_DIR = path.join(DATA_DIR, 'logs');
 const BOOT_LOG_LINES = Math.max(0, parseInt(process.env.CTYUN_LOG_BOOT_LINES, 10) || 400);
 const logPersister = new LogPersister({
@@ -73,6 +151,7 @@ const logPersister = new LogPersister({
   onError: (msg) => console.error(`[日志落盘] ${msg}`)
 });
 logPersister.init();
+logPersister.startDailyCleanup(1);
 
 console.log('[*] 纯原生超轻量内核已启动 (纯 HTTP/WebSocket 协议直连，纯净无负担)');
 
@@ -93,6 +172,92 @@ function getBeijingDateOnly() {
   const d = new Date();
   return d.toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 }
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 注册频率限制（2026-11-14 恶意批量注册防护，与图形验证码叠加使用）
+// ─────────────────────────────────────────────────────────────────────────────
+// ① 按 IP 每日上限 + 全局每日上限，只统计【注册成功】（失败尝试已由图形验证码
+//    一次性消费天然限流，不占名额）；
+// ② 计数按北京日期归零（第二天自动重置，当天跨天即清空）；持久化到
+//    data/register_rate_limit.json，重启不重置攻击窗口；
+// ③ 上限可用环境变量调整：REGISTER_IP_DAILY_LIMIT（默认 10）、
+//    REGISTER_GLOBAL_DAILY_LIMIT（默认 20）。
+const REGISTER_RATE_LIMIT_FILE = path.join(DATA_DIR, 'register_rate_limit.json');
+const REGISTER_IP_DAILY_LIMIT = Math.max(1, parseInt(process.env.REGISTER_IP_DAILY_LIMIT, 10) || 10);
+const REGISTER_GLOBAL_DAILY_LIMIT = Math.max(1, parseInt(process.env.REGISTER_GLOBAL_DAILY_LIMIT, 10) || 20);
+const registerRateState = { date: '', byIp: new Map(), total: 0 };
+
+function loadRegisterRateState() {
+  try {
+    if (fs.existsSync(REGISTER_RATE_LIMIT_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(REGISTER_RATE_LIMIT_FILE, 'utf8'));
+      if (raw && raw.date === getBeijingDateOnly() && raw.byIp) {
+        registerRateState.date = raw.date;
+        registerRateState.byIp = new Map(Object.entries(raw.byIp));
+        registerRateState.total = raw.total || 0;
+      }
+    }
+  } catch (e) {
+    console.warn('[RegisterRateLimit] 状态文件读取失败，按空窗口启动:', e.message);
+  }
+}
+
+function saveRegisterRateState() {
+  const tmp = REGISTER_RATE_LIMIT_FILE + '.tmp';
+  const payload = {
+    date: registerRateState.date,
+    total: registerRateState.total,
+    byIp: Object.fromEntries(registerRateState.byIp)
+  };
+  fs.writeFileSync(tmp, JSON.stringify(payload, null, 2));
+  fs.renameSync(tmp, REGISTER_RATE_LIMIT_FILE);
+}
+
+// 跨日归零：日期变化（或首次使用）时清空窗口。
+function rollRegisterRateWindow() {
+  const today = getBeijingDateOnly();
+  if (registerRateState.date !== today) {
+    registerRateState.date = today;
+    registerRateState.byIp = new Map();
+    registerRateState.total = 0;
+  }
+}
+
+function getClientIp(req) {
+  // 面板经 compose 端口直连（无反向代理），socket 地址即真实客户端 IP；
+  // IPv6-mapped IPv4（::ffff:a.b.c.d）剥掉前缀，保持计数稳定。
+  let ip = (req.socket && req.socket.remoteAddress) || 'unknown';
+  if (ip.startsWith('::ffff:')) ip = ip.slice(7);
+  return ip;
+}
+
+/**
+ * 校验注册频率。仅统计注册成功；超限时返回拒绝原因。
+ * @returns {{allowed: boolean, reason?: string}}
+ */
+function checkRegisterRateLimit(ip) {
+  rollRegisterRateWindow();
+  const ipCount = registerRateState.byIp.get(ip) || 0;
+  if (ipCount >= REGISTER_IP_DAILY_LIMIT) {
+    return { allowed: false, reason: `该 IP 今日注册已达上限（${REGISTER_IP_DAILY_LIMIT} 个）` };
+  }
+  if (registerRateState.total >= REGISTER_GLOBAL_DAILY_LIMIT) {
+    return { allowed: false, reason: `平台今日注册总数已达上限（${REGISTER_GLOBAL_DAILY_LIMIT} 个），请明日再试` };
+  }
+  return { allowed: true };
+}
+
+function recordRegisterSuccess(ip) {
+  rollRegisterRateWindow();
+  registerRateState.byIp.set(ip, (registerRateState.byIp.get(ip) || 0) + 1);
+  registerRateState.total++;
+  try {
+    saveRegisterRateState();
+  } catch (e) {
+    console.warn('[RegisterRateLimit] 状态落盘失败（计数仍在内存生效）:', e.message);
+  }
+}
+
 
 let logIdCounter = 0;
 
@@ -242,6 +407,7 @@ function inferLogPlatform(source, platform) {
   if (source === 'SOHO' || source === 'CAG' || source === 'CSAP' || source === 'YDPc') return 'ydpc';
   // 移动公众（ecloud）走独立侧车，日志源固定为 ECLOUD —— 与移动爱家/天翼云的日志流严格分开
   if (source === ECLOUD_LOG_SOURCE || source === 'ECLOUD') return 'ecloud';
+  if (source === 'TeleAgent' || source === 'TELEAGENT') return 'teleagent';
   if (source === 'Sign' || source === 'AIChat' || source === 'Hang' || source === 'Redeem') return 'ctyun';
   return platform || 'ctyun';
 }
@@ -386,14 +552,77 @@ function ingestLogEntry(entry) {
  *   内存里则折叠成一条 + xN 供界面展示。这样既能"事后取证"，界面又不会被刷屏。
  *   历史教训：日志只在内存里时，服务一重启就无法复盘"关机那一刻保活在不在跑"。
  */
+// ─────────────────────────────────────────────────────────────────────────────
+// 【2026-11-17 日志降噪】保活心跳的“成功流水”按账号+类型节流（默认 10 分钟一条）。
+// 背景：111 个账号 × 30~60s 脉冲，仅 10 类协议流水就产生约 27 万行/天（占总日志 1/3），
+//   每行都要 JSON 序列化 + 同步 appendFileSync + SSE 推送。
+// 边界（保持可取证性）：
+//   ① 只节流 info 级、且命中固定成功流水话术的日志；
+//   ② warning / error / success 与状态变更日志**一律不节流**，故障证据链完整；
+//   ③ 每个账号每类流水首条立即落盘，后续仅按窗口丢弃重复；
+//   ④ LOG_ROUTINE_THROTTLE_SEC=0 可整体关闭；窗口可调（默认 600 秒）。
+// ─────────────────────────────────────────────────────────────────────────────
+const ROUTINE_LOG_THROTTLE_MS = (() => {
+  const sec = parseInt(process.env.LOG_ROUTINE_THROTTLE_SEC, 10);
+  if (Number.isFinite(sec) && sec >= 0) return sec * 1000;
+  return 10 * 60 * 1000;
+})();
+const ROUTINE_PROTOCOL_LOG_PATTERNS = [
+  '已发送保活特征码报文',
+  '成功回传 RSA-OAEP 加密应答',
+  '触发脉冲保活握手',
+  '收到云电脑 103 认证',
+  '已回传 118 身份',
+  '脉冲旁观者模式已激活',
+  '保活长连接正常轮转关闭',
+  '脉冲握手完成',
+  '收到服务端保活校验 REDQ',
+  'SOHO 心跳保持成功',
+  'SCG auth 通过',
+  'CAGTLS conv =',
+  'CEM 开机就绪轮询',
+  '首帧 pkt='
+];
+const _routineLogThrottle = new Map();
+
+function shouldThrottleRoutineLog(source, message, level, accountName) {
+  if (ROUTINE_LOG_THROTTLE_MS <= 0) return false;
+  if (level !== 'info') return false;
+  let matched = null;
+  for (const pattern of ROUTINE_PROTOCOL_LOG_PATTERNS) {
+    if (message.includes(pattern)) { matched = pattern; break; }
+  }
+  if (!matched) return false;
+  const key = `${source}|${accountName || ''}|${matched}`;
+  const now = Date.now();
+  const last = _routineLogThrottle.get(key) || 0;
+  if (now - last < ROUTINE_LOG_THROTTLE_MS) return true;
+  _routineLogThrottle.set(key, now);
+  // 防御性清理：条目上限 5000，超出清掉最早的 1/4，避免极端场景下无限增长
+  if (_routineLogThrottle.size > 5000) {
+    const drop = Math.floor(_routineLogThrottle.size / 4);
+    let i = 0;
+    for (const k of _routineLogThrottle.keys()) {
+      _routineLogThrottle.delete(k);
+      if (++i >= drop) break;
+    }
+  }
+  return false;
+}
+
 function appendLog(source, message, level = 'info', accountName = '', platform = 'ctyun') {
   // 【2026-09-26】跨天则**先把例行日志的折叠计数归零**，再落这条新日志 ——
   // 保证"昨天那条"的 xN 不会在跨天后的第一条上被加成 x(N+1)（进程休眠/重启后靠这里补上）。
   rolloverRoutineFoldCountsIfNeeded(false);
+  // 【2026-11-17】心跳成功流水节流：重复流水直接丢弃（首条仍完整落盘）。
+  if (shouldThrottleRoutineLog(source, message, level, accountName)) return;
   const entry = buildLogEntry(source, message, level, accountName, platform);
   logPersister.append(entry);
   ingestLogEntry(entry);
 }
+
+// 每账号独立 noVNC 显示管理器的日志接入统一日志流
+vncManager.setLogger((message, level) => appendLog('VNC', message, level || 'info'));
 
 /**
  * 启动时从磁盘回灌最近的日志到内存，使服务重启后控制台不至于空白。
@@ -883,6 +1112,280 @@ function decryptPassword(cipherText) {
   }
 }
 
+// ==========================================================
+// 站点访问统计（今日活跃 / 今日更新 / 累计访问 / 今日访问 / 访客 IP）
+// 口径对齐 shuzidaohang：匿名 cookie 访客 ID 每日去重；只统计页面 GET(/ 与 /login)，
+// 不统计静态资源/API，不与任何账号或登录态关联。数据落在 data/site_stats.json。
+// ==========================================================
+const SITE_STATS_FILE = path.join(DATA_DIR, 'site_stats.json');
+const SITE_STATS_COOKIE = 'ctyun_stats_vid';
+const SITE_STATS_MAX_HASHES = 20000;
+const siteStats = { date: '', todayViews: 0, totalViews: 0, todayUpdates: 0, visitorHashes: new Set() };
+let siteStatsSaveTimer = null;
+
+function isPrivateOrLoopbackIp(ip) {
+  const v = String(ip || '').trim();
+  if (!v) return true;
+  if (v === '::1' || v === '::' || v === 'unknown') return true;
+  if (v.startsWith('fe80:') || v.startsWith('fc') || v.startsWith('fd')) return true;
+  if (/^127\./.test(v)) return true;
+  if (/^10\./.test(v)) return true;
+  if (/^192\.168\./.test(v)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(v)) return true;
+  if (/^169\.254\./.test(v)) return true;
+  if (v === '0.0.0.0') return true;
+  return false;
+}
+
+// 左下角“运行状态”的累计运行时长：跨容器重启、代码更新持续累加，永不清零。
+// 使用单调时钟计算进程内增量，每 30 秒落盘一次，退出时再冲刷，重启后从上次总量继续。
+const SERVICE_UPTIME_FILE = path.join(DATA_DIR, 'service_uptime.json');
+const serviceUptime = { totalMs: 0 };
+let serviceUptimeLastHr = process.hrtime.bigint();
+let serviceUptimeReady = false;
+let serviceUptimeTimer = null;
+
+function accrueServiceUptime() {
+  const now = process.hrtime.bigint();
+  const deltaMs = Number(now - serviceUptimeLastHr) / 1e6;
+  serviceUptimeLastHr = now;
+  if (Number.isFinite(deltaMs) && deltaMs > 0) serviceUptime.totalMs += deltaMs;
+}
+
+function flushServiceUptimeNow() {
+  if (!serviceUptimeReady) return;
+  accrueServiceUptime();
+  const payload = {
+    totalMs: Math.max(0, Math.floor(serviceUptime.totalMs)),
+    updatedAt: getBeijingTimeString()
+  };
+  try {
+    atomicWriteFileSync(SERVICE_UPTIME_FILE, JSON.stringify(payload), 'utf8', 0o600);
+  } catch (e) {
+    console.warn('[Uptime] 累计运行时长写入失败（内存中仍在累加）:', e.message);
+  }
+}
+
+function getServiceUptimeTotalSeconds() {
+  if (!serviceUptimeReady) return 0;
+  accrueServiceUptime();
+  return Math.max(0, Math.floor(serviceUptime.totalMs / 1000));
+}
+
+function loadServiceUptime() {
+  let restoredMs = 0;
+  try {
+    if (fs.existsSync(SERVICE_UPTIME_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(SERVICE_UPTIME_FILE, 'utf8'));
+      const ms = Number(raw.totalMs);
+      const seconds = Number(raw.totalSeconds);
+      if (Number.isFinite(ms) && ms > 0) restoredMs = ms;
+      else if (Number.isFinite(seconds) && seconds > 0) restoredMs = seconds * 1000;
+    }
+  } catch (e) {
+    console.warn('[Uptime] 累计运行时长读取失败，按首次启动处理:', e.message);
+  }
+  // 首次启用该统计时，把当前进程已运行的时间作为初始累计值；此后重启只会在原值上继续增加。
+  serviceUptime.totalMs = restoredMs > 0 ? restoredMs : Math.max(0, process.uptime() * 1000);
+  serviceUptimeLastHr = process.hrtime.bigint();
+  serviceUptimeReady = true;
+  flushServiceUptimeNow();
+  serviceUptimeTimer = setInterval(flushServiceUptimeNow, 30000);
+  if (serviceUptimeTimer.unref) serviceUptimeTimer.unref();
+}
+
+loadServiceUptime();
+
+function getRequestIp(req) {
+  // frp HTTP 隧道会在 X-Forwarded-For 里带回真实客户端 IP；nginx 的 X-Real-IP
+  // 在这条链路上是隧道回源地址（127/172 私网），不能直接展示给用户。
+  const xff = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  const candidates = [
+    ...xff,
+    req.headers['x-real-ip'],
+    (req.socket && req.socket.remoteAddress) || ''
+  ];
+  let fallback = '';
+  for (const raw of candidates) {
+    let ip = String(raw || '').trim().replace(/^::ffff:/, '');
+    if (!ip) continue;
+    if (ip.length > 64) ip = ip.slice(0, 64);
+    if (!fallback) fallback = ip;
+    if (!isPrivateOrLoopbackIp(ip)) return ip;
+  }
+  return fallback || 'unknown';
+}
+
+function readCookieValue(req, name) {
+  const raw = String(req.headers.cookie || '');
+  if (!raw) return '';
+  for (const part of raw.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx < 0) continue;
+    if (part.slice(0, idx).trim() === name) {
+      try { return decodeURIComponent(part.slice(idx + 1).trim()); } catch (e) { return ''; }
+    }
+  }
+  return '';
+}
+
+function rollSiteStats() {
+  const today = getBeijingDateOnly();
+  if (siteStats.date !== today) {
+    siteStats.date = today;
+    siteStats.todayViews = 0;
+    siteStats.todayUpdates = 0;
+    siteStats.visitorHashes = new Set();
+    scheduleSiteStatsSave();
+  }
+}
+
+function loadSiteStats() {
+  try {
+    if (fs.existsSync(SITE_STATS_FILE)) {
+      const raw = JSON.parse(fs.readFileSync(SITE_STATS_FILE, 'utf8'));
+      siteStats.totalViews = Math.max(0, Number(raw.totalViews) || 0);
+      siteStats.date = String(raw.date || '');
+      if (siteStats.date === getBeijingDateOnly()) {
+        siteStats.todayViews = Math.max(0, Number(raw.todayViews) || 0);
+        siteStats.todayUpdates = Math.max(0, Number(raw.todayUpdates) || 0);
+        siteStats.codeFingerprint = String(raw.codeFingerprint || '');
+        const hashes = Array.isArray(raw.visitorHashes) ? raw.visitorHashes.filter(h => typeof h === 'string') : [];
+        siteStats.visitorHashes = new Set(hashes.slice(-SITE_STATS_MAX_HASHES));
+      }
+    }
+  } catch (e) {
+    console.warn('[SiteStats] 统计文件读取失败，按空窗口启动:', e.message);
+  }
+  rollSiteStats();
+}
+
+function saveSiteStatsNow() {
+  siteStatsSaveTimer = null;
+  const payload = {
+    date: siteStats.date,
+    todayViews: siteStats.todayViews,
+    totalViews: siteStats.totalViews,
+    todayUpdates: siteStats.todayUpdates,
+    codeFingerprint: siteStats.codeFingerprint || '',
+    visitorHashes: [...siteStats.visitorHashes].slice(-SITE_STATS_MAX_HASHES),
+    updatedAt: getBeijingTimeString()
+  };
+  try {
+    atomicWriteFileSync(SITE_STATS_FILE, JSON.stringify(payload), 'utf8', 0o600);
+  } catch (e) {
+    console.warn('[SiteStats] 统计文件写入失败（计数仍在内存生效）:', e.message);
+  }
+}
+
+function scheduleSiteStatsSave() {
+  if (siteStatsSaveTimer) return;
+  siteStatsSaveTimer = setTimeout(saveSiteStatsNow, 3000);
+  if (siteStatsSaveTimer.unref) siteStatsSaveTimer.unref();
+}
+
+function ensureSiteVisitorCookie(req, res) {
+  const existing = readCookieValue(req, SITE_STATS_COOKIE);
+  if (/^[a-f0-9]{32}$/.test(existing)) return existing;
+  const vid = crypto.randomBytes(16).toString('hex');
+  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  const secure = proto === 'https' || !!(req.socket && req.socket.encrypted);
+  try {
+    res.setHeader('Set-Cookie', `${SITE_STATS_COOKIE}=${vid}; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax${secure ? '; Secure' : ''}`);
+  } catch (e) { /* 头部已发送时忽略 */ }
+  return vid;
+}
+
+function trackSitePageVisit(req, res, pathname) {
+  if (req.method !== 'GET') return;
+  if (pathname !== '/' && pathname !== '/login') return;
+  rollSiteStats();
+  const vid = ensureSiteVisitorCookie(req, res);
+  const ua = String(req.headers['user-agent'] || '').slice(0, 255);
+  const basis = vid
+    ? `${siteStats.date}|vid|${vid}`
+    : `${siteStats.date}|ip|${getRequestIp(req)}|ua|${ua}`;
+  const hash = crypto.createHmac('sha256', masterKey).update(basis).digest('hex');
+  siteStats.todayViews += 1;
+  siteStats.totalViews += 1;
+  siteStats.visitorHashes.add(hash);
+  scheduleSiteStatsSave();
+}
+
+// 代码指纹：server.js + app/** 下的 js/py/html/css/json。
+// 只有部署了不同代码（指纹变化）才计一次“今日更新”，普通重启/换容器不计数。
+function computeCodeFingerprint() {
+  const hash = crypto.createHash('sha256');
+  const files = [];
+  const walk = (target) => {
+    let st;
+    try { st = fs.statSync(target); } catch (e) { return; }
+    if (st.isDirectory()) {
+      let entries = [];
+      try { entries = fs.readdirSync(target).sort(); } catch (e) { return; }
+      for (const name of entries) walk(path.join(target, name));
+      return;
+    }
+    if (/\.(js|py|html|css|json)$/i.test(target)) files.push(target);
+  };
+  walk(path.join(__dirname, 'server.js'));
+  walk(path.join(__dirname, 'app'));
+  for (const file of files) {
+    try {
+      hash.update(path.relative(__dirname, file).replace(/\\/g, '/'));
+      hash.update('\0');
+      hash.update(fs.readFileSync(file));
+      hash.update('\0');
+    } catch (e) { /* 单个文件读取失败不影响指纹计算 */ }
+  }
+  return hash.digest('hex');
+}
+
+function recordCodeUpdate() {
+  rollSiteStats();
+  siteStats.todayUpdates += 1;
+  scheduleSiteStatsSave();
+}
+
+function detectCodeUpdate() {
+  try {
+    const fingerprint = computeCodeFingerprint();
+    if (!fingerprint) return;
+    if (!siteStats.codeFingerprint) {
+      // 首次启用代码统计：丢弃旧口径（账号增删改）的计数，当前部署记为 1 次；
+      // 此后只有代码指纹变化才递增，普通重启 / 重启容器不再计数。
+      siteStats.codeFingerprint = fingerprint;
+      siteStats.todayUpdates = 1;
+      scheduleSiteStatsSave();
+      return;
+    }
+    if (siteStats.codeFingerprint !== fingerprint) {
+      siteStats.codeFingerprint = fingerprint;
+      recordCodeUpdate();
+    }
+  } catch (e) {
+    console.warn('[SiteStats] 代码指纹检测失败:', e.message);
+  }
+}
+
+function getSiteStatsSnapshot(req) {
+  rollSiteStats();
+  return {
+    todayActive: siteStats.visitorHashes.size,
+    todayUpdates: siteStats.todayUpdates,
+    codeFingerprint: siteStats.codeFingerprint || '',
+    totalVisits: siteStats.totalViews,
+    todayVisits: siteStats.todayViews,
+    ip: getRequestIp(req)
+  };
+}
+
+loadSiteStats();
+detectCodeUpdate();
+
 function getDefaultConfig() {
   return {
     version: '1.0.0',
@@ -891,7 +1394,9 @@ function getDefaultConfig() {
       keepAliveSeconds: 60,
       pulseIntervalSeconds: 30,
       allowRegistration: false, // 默认不开放注册，必须由管理员后台手动开启
-      defaultQuota: 2,         // 普通用户默认配额 2 台
+      defaultQuota: 0,         // 普通用户默认云电脑配额 0 台
+      defaultCloudphoneQuota: 0, // 普通用户默认移动云手机配额 0 台（与云电脑配额独立）
+      defaultMiguQuota: 0,     // 普通用户默认咪咕云电脑配额 0 台（与上述两项独立）
       cron: {
         executeTime: '01:20',
         enableSubCron: false,
@@ -905,7 +1410,7 @@ function getDefaultConfig() {
         channel: 'webhook',
         webhookUrl: ''
       },
-      systemTitle: '天翼云/移动云电脑保活签到中心',
+      systemTitle: '天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750',
       systemSubtitle: '多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机'
     },
     users: [],
@@ -974,14 +1479,44 @@ function loadConfig() {
       }
     }
     // 默认已有账号归属 admin，默认平台为 ctyun，并解密密码还原至内存
+    let cloudphoneCredentialMigration = false;
     cfg.accounts.forEach(a => {
       if (!a.ownerId) a.ownerId = 'u_admin';
       if (!a.platform) a.platform = 'ctyun';
       if (a.password) a.password = decryptPassword(a.password);
+      if (a.browserStorageState) a.browserStorageState = decryptPassword(a.browserStorageState);
+      if (a.browserSessionUrl) a.browserSessionUrl = decryptPassword(a.browserSessionUrl);
+      if (a.cloudphonePhoneSessions) a.cloudphonePhoneSessions = decryptPassword(a.cloudphonePhoneSessions);
+      if (a.miguSession) {
+        const decrypted = decryptPassword(a.miguSession);
+        try {
+          a.miguSession = JSON.parse(decrypted);
+        } catch (e) {
+          // 历史/异常数据：无法解析就丢弃，让客户端重新走一次浏览器登录。
+          a.miguSession = null;
+        }
+      }
+      if (a.platform === 'cloudphone') {
+        // 未显式设置 nativeKeepAlive 的历史/新账号默认走浏览器 H5 巡检：
+        // 平台真正认可的是“进入云机内部”这步，原生 prepare 只拉起不建立会话。
+        // 需要省内存/无浏览器的账号可显式打开 nativeKeepAlive。
+        if (a.nativeKeepAlive === undefined) {
+          a.nativeKeepAlive = false;
+          cloudphoneCredentialMigration = true;
+        }
+        for (const key of ['accessKey', 'secretKey', 'apiHost', 'instances', 'keepaliveInterval', 'keepAliveDuration']) {
+          if (Object.prototype.hasOwnProperty.call(a, key)) {
+            delete a[key];
+            cloudphoneCredentialMigration = true;
+          }
+        }
+      }
     });
 
     // 如果是从备份恢复的，立即原子回写主配置文件修复现场
     if (loadedFromBak) {
+      saveConfig(cfg);
+    } else if (cloudphoneCredentialMigration) {
       saveConfig(cfg);
     } else {
       // 主配置正常，原子同步刷新备份文件
@@ -990,6 +1525,14 @@ function loadConfig() {
         if (Array.isArray(diskClone.accounts)) {
           for (const a of diskClone.accounts) {
             if (a.password) a.password = encryptPassword(a.password);
+            if (a.browserStorageState) a.browserStorageState = encryptPassword(a.browserStorageState);
+            if (a.browserSessionUrl) a.browserSessionUrl = encryptPassword(a.browserSessionUrl);
+            if (a.cloudphonePhoneSessions) a.cloudphonePhoneSessions = encryptPassword(a.cloudphonePhoneSessions);
+            if (a.miguSession) {
+              a.miguSession = encryptPassword(
+                typeof a.miguSession === 'string' ? a.miguSession : JSON.stringify(a.miguSession)
+              );
+            }
           }
         }
         atomicWriteFileSync(BAK_FILE, JSON.stringify(diskClone, null, 2), 'utf8');
@@ -1005,54 +1548,219 @@ function loadConfig() {
   return defaultCfg;
 }
 
-function saveConfig(cfg) {
-  try {
-    const configToSave = cfg || appConfig;
-    
-    // 安全深拷贝用于加密落盘，内存中的密码仍然由各功能使用
-    const diskClone = JSON.parse(JSON.stringify(configToSave));
-    if (Array.isArray(diskClone.accounts)) {
-      for (const a of diskClone.accounts) {
-        if (a.password) {
-          a.password = encryptPassword(a.password);
-        }
+// ─────────────────────────────────────────────────────────────────────────────
+// 【2026-11-17 性能修复】配置落盘合并（coalescing）
+// 事故现象：容器 582% CPU、3.4GB 内存、累计 196GB 磁盘写入，宿主 8 核 load 15+。
+// 根因：app_config.json 约 1.2MB（含咪咕/云手机的加密会话），而每条保活心跳成功
+//   都会走 saveConfig() —— 深拷贝 1.2MB + AES 加密 300KB+ 会话 + 序列化 + 三份原子写。
+//   实测 77 次/分钟 ⇒ 约 260GB/天写入，且全部是同步调用，持续阻塞事件循环。
+// 修复：
+//   ① 结构性变更（账号/用户标识、开关、设置变化）仍【立即】落盘，行为不变；
+//   ② 仅统计字段变化（心跳计数 / 在线状态 / 时间戳）合并为最多 1 次/分钟，
+//      单个尾随定时器保证最终落盘，进程退出时同步冲刷；
+//   ③ 落盘 JSON 改紧凑格式（体积约降 25%），.bak 备份降为结构性变更或每 5 分钟一次
+//      （主文件仍每次原子写，崩溃恢复能力不受影响）。
+// ─────────────────────────────────────────────────────────────────────────────
+const SAVE_COALESCE_MS = 60000;          // 统计类变更的最小落盘间隔
+const SAVE_BAK_MIN_INTERVAL_MS = 300000; // .bak 最小间隔（5 分钟）
+let _lastConfigWriteAt = 0;
+let _lastConfigShapeSig = null;
+let _lastBakWriteAt = 0;
+let _pendingSaveTimer = null;
+let _pendingSaveDirty = false;
+
+/**
+ * 配置“结构指纹”：只看账号/用户标识与关键开关 + settings。
+ * 统计字段（心跳计数、在线状态、时间戳）不参与，避免每条心跳都把它抖成“结构变更”。
+ */
+function configShapeSignature(cfg) {
+  const accs = Array.isArray(cfg.accounts) ? cfg.accounts : [];
+  const users = Array.isArray(cfg.users) ? cfg.users : [];
+  const parts = [String(accs.length), String(users.length)];
+  for (const a of accs) {
+    parts.push(`${a.id}:${a.enabled === false ? 0 : 1}:${a.features?.keepAlive === false ? 0 : 1}:${a.ownerId || ''}`);
+  }
+  for (const u of users) {
+    parts.push(`${u.id}:${u.role || ''}:${u.maxQuota ?? ''}:${u.maxCloudphoneQuota ?? ''}:${u.maxMiguQuota ?? ''}:${u.membership?.level || ''}:${u.membership?.expiresAt || ''}`);
+  }
+  try { parts.push(JSON.stringify(cfg.settings || {})); } catch (e) { /* 设置不可序列化时忽略 */ }
+  return parts.join('|');
+}
+
+/** 真正落盘（原 saveConfig 主体）。shapeSig 由调用方算好，避免重复计算。 */
+function writeConfigToDisk(configToSave, shapeSig) {
+  // 安全深拷贝用于加密落盘，内存中的密码仍然由各功能使用
+  const diskClone = JSON.parse(JSON.stringify(configToSave));
+  if (Array.isArray(diskClone.accounts)) {
+    for (const a of diskClone.accounts) {
+      if (a.password) {
+        a.password = encryptPassword(a.password);
+      }
+      if (a.browserStorageState) a.browserStorageState = encryptPassword(a.browserStorageState);
+      if (a.browserSessionUrl) a.browserSessionUrl = encryptPassword(a.browserSessionUrl);
+      if (a.cloudphonePhoneSessions) a.cloudphonePhoneSessions = encryptPassword(a.cloudphonePhoneSessions);
+      if (a.miguSession) {
+        a.miguSession = encryptPassword(
+          typeof a.miguSession === 'string' ? a.miguSession : JSON.stringify(a.miguSession)
+        );
       }
     }
+  }
 
-    const jsonStr = JSON.stringify(diskClone, null, 2);
-    // 1. 原子写入主配置文件 (防崩溃/防断电截断)
-    atomicWriteFileSync(CONFIG_FILE, jsonStr, 'utf8');
+  const jsonStr = JSON.stringify(diskClone);
+  // 1. 原子写入主配置文件 (防崩溃/防断电截断)
+  atomicWriteFileSync(CONFIG_FILE, jsonStr, 'utf8');
 
-    // 2. 自动同步持久化备份文件 (app_config.json.bak)
-    if (Array.isArray(diskClone.accounts) || Array.isArray(diskClone.users)) {
-      try {
-        const BAK_FILE = CONFIG_FILE + '.bak';
-        atomicWriteFileSync(BAK_FILE, jsonStr, 'utf8');
-      } catch (e) {}
+  // 2. 自动同步持久化备份文件 (app_config.json.bak)：结构性变更或每 5 分钟一次
+  const now = Date.now();
+  const structural = shapeSig !== _lastConfigShapeSig;
+  if ((Array.isArray(diskClone.accounts) || Array.isArray(diskClone.users))
+      && (structural || now - _lastBakWriteAt >= SAVE_BAK_MIN_INTERVAL_MS)) {
+    try {
+      const BAK_FILE = CONFIG_FILE + '.bak';
+      atomicWriteFileSync(BAK_FILE, jsonStr, 'utf8');
+      _lastBakWriteAt = now;
+    } catch (e) {}
+  }
+
+  // 3. accounts.json 同样加密保护并原子写入
+  const active = (configToSave.accounts || [])
+    .filter(a => a.enabled !== false && a.features?.keepAlive !== false)
+    .map(a => ({
+      name: a.name || a.user,
+      user: a.user,
+      password: encryptPassword(a.password),
+      deviceCode: a.deviceCode
+    }));
+  const ctyunJson = {
+    keepAliveSeconds: configToSave.settings?.keepAliveSeconds || 60,
+    accounts: active
+  };
+  atomicWriteFileSync(ACCOUNTS_JSON, JSON.stringify(ctyunJson), 'utf8');
+
+  _lastConfigWriteAt = Date.now();
+  _lastConfigShapeSig = shapeSig;
+  _pendingSaveDirty = false;
+  return true;
+}
+
+function saveConfig(cfg, opts = {}) {
+  try {
+    const configToSave = cfg || appConfig;
+    const now = Date.now();
+    let shapeSig;
+    try { shapeSig = configShapeSignature(configToSave); } catch (e) { shapeSig = null; }
+    const structural = shapeSig !== _lastConfigShapeSig;
+
+    // 统计类变更 → 合并落盘，只保留一个尾随定时器
+    if (!structural && !opts.immediate && now - _lastConfigWriteAt < SAVE_COALESCE_MS) {
+      _pendingSaveDirty = true;
+      if (!_pendingSaveTimer) {
+        const delay = Math.max(1000, SAVE_COALESCE_MS - (now - _lastConfigWriteAt));
+        _pendingSaveTimer = setTimeout(() => {
+          _pendingSaveTimer = null;
+          if (!_pendingSaveDirty) return;
+          try { saveConfig(appConfig, { immediate: true }); } catch (e) { /* 下一次变更会再触发 */ }
+        }, delay);
+        if (typeof _pendingSaveTimer.unref === 'function') _pendingSaveTimer.unref();
+      }
+      return true;
     }
 
-    // 3. accounts.json 同样加密保护并原子写入
-    const active = (configToSave.accounts || [])
-      .filter(a => a.enabled !== false && a.features?.keepAlive !== false)
-      .map(a => ({
-        name: a.name || a.user,
-        user: a.user,
-        password: encryptPassword(a.password),
-        deviceCode: a.deviceCode
-      }));
-    const ctyunJson = {
-      keepAliveSeconds: configToSave.settings?.keepAliveSeconds || 60,
-      accounts: active
-    };
-    atomicWriteFileSync(ACCOUNTS_JSON, JSON.stringify(ctyunJson, null, 2), 'utf8');
-    return true;
+    if (_pendingSaveTimer) { clearTimeout(_pendingSaveTimer); _pendingSaveTimer = null; }
+    return writeConfigToDisk(configToSave, shapeSig);
   } catch (e) {
     console.error('保存配置失败:', e);
     return false;
   }
 }
 
+/** 进程退出前同步冲刷尚未落盘的统计变更（尽力而为）。 */
+function flushPendingConfigSave() {
+  if (!_pendingSaveDirty) return;
+  try {
+    if (_pendingSaveTimer) { clearTimeout(_pendingSaveTimer); _pendingSaveTimer = null; }
+    writeConfigToDisk(appConfig, configShapeSignature(appConfig));
+  } catch (e) { /* 退出路径尽力而为 */ }
+}
+
+// ==========================================================
+// 超级管理员完整数据备份/还原（2026-10-22 用户要求）
+// - 备份 users/settings/accounts/devices；日志 logs 明确排除。
+// - 账号保留 ownerId、displayConfig、redeemConfig、features 等完整字段，
+//   还原时不会像标准导入那样把所有权统一改到管理员名下。
+// - 登录会话不参与备份（避免旧 token 跨实例复活），恢复后需重新登录。
+// ==========================================================
+const FULL_BACKUP_FORMAT = 'ctyun-dashboard-full-backup';
+const FULL_BACKUP_VERSION = 1;
+
+function collectDeviceFilesForBackup() {
+  const files = {};
+  try {
+    for (const entry of fs.readdirSync(DEVICES_DIR, { withFileTypes: true })) {
+      if (!entry.isFile() || entry.name.startsWith('.')) continue;
+      const filePath = path.join(DEVICES_DIR, entry.name);
+      const stat = fs.statSync(filePath);
+      if (!stat.isFile() || stat.size > 5 * 1024 * 1024) continue;
+      files[entry.name] = fs.readFileSync(filePath).toString('base64');
+    }
+  } catch (e) {
+    // 设备目录不存在或不可读时按空集合处理，不阻塞账号/设置备份。
+  }
+  return files;
+}
+
+function restoreDeviceFilesFromBackup(files) {
+  if (!files || typeof files !== 'object' || Array.isArray(files)) return 0;
+  let restored = 0;
+  try { fs.mkdirSync(DEVICES_DIR, { recursive: true }); } catch (e) {}
+  for (const [rawName, base64] of Object.entries(files)) {
+    const name = path.basename(String(rawName || ''));
+    if (!name || name.startsWith('.') || typeof base64 !== 'string' || !base64) continue;
+    try {
+      fs.writeFileSync(path.join(DEVICES_DIR, name), Buffer.from(base64, 'base64'), { mode: 0o600 });
+      restored++;
+    } catch (e) {}
+  }
+  return restored;
+}
+
+function dedupeBackupItems(items) {
+  const map = new Map();
+  for (const item of items) {
+    if (!item || !item.id) continue;
+    map.set(String(item.id), item);
+  }
+  return Array.from(map.values());
+}
+
 let appConfig = loadConfig();
+
+// 历史自动兑换成功时只写了 redeemConfig.lastRedeemDate，未同步 stats。
+// 启动时做一次幂等回填，保证首页“今日自动兑换”进度立即正确，无需等到下一次兑换。
+function syncRedeemStatsFromConfig(accounts) {
+  let changed = false;
+  for (const acc of Array.isArray(accounts) ? accounts : []) {
+    const r = acc.redeemConfig || {};
+    const cfgDate = String(r.lastRedeemDate || '').slice(0, 10);
+    if (!cfgDate) continue;
+    acc.stats = acc.stats || {};
+    const statDate = String(acc.stats.lastRedeemDate || '').slice(0, 10);
+    if (statDate && statDate >= cfgDate) continue;
+    acc.stats.lastRedeemDate = cfgDate;
+    if (r.lastRedeemAt) acc.stats.lastRedeemAt = r.lastRedeemAt;
+    if (r.lastRedeemTimes) acc.stats.lastRedeemTimes = r.lastRedeemTimes;
+    if (r.lastRedeemCost) acc.stats.lastRedeemCost = r.lastRedeemCost;
+    acc.stats.lastRedeemResult = 'success';
+    acc.stats.lastRedeemError = '';
+    acc.stats.lastRedeemErrorAt = '';
+    changed = true;
+  }
+  return changed;
+}
+if (syncRedeemStatsFromConfig(appConfig.accounts)) {
+  try { saveConfig(appConfig); } catch (e) { /* 回填失败不影响服务启动 */ }
+}
 
 // 初始化多用户管理器
 // 【2026-09-28】"30 天内免登录"的落盘存储：只有勾选免登录的会话会写这里（原子写 + 0600），
@@ -1078,6 +1786,8 @@ const authManager = new AuthManager({
   saveConfig: () => saveConfig(appConfig),
   sessionStore: authSessionStore
 });
+// 启动时恢复今日注册计数（跨重启不重置攻击窗口）
+loadRegisterRateState();
 
 // ==========================================================
 // 开关语义的单一权威入口 (暗线 A 的结构性修复)
@@ -1093,7 +1803,7 @@ const authManager = new AuthManager({
 // 任何判定点都必须调用本函数，不得再就地读取原始字段。
 // ==========================================================
 const TASK_CN_NAME = {
-  keepAlive: '常态保活', sign: '登录打卡', aiChat: 'AI 对话', cloudHang: '1 小时挂机',
+  keepAlive: '常态保活', sign: '登录打卡', aiChat: 'AI 对话', cloudHang: '1 小时挂机', redeem: '自动兑换',
   // 移动公众（ecloud）：分层保活，各自独立开关
   // 【2026-09-26 用户拍板】L3（SPICE 心跳）从未实现，整层删除（UI 到底层）—— 只保留 L1/L2。
   ecloudL1AccountKeep: 'L1 账号态保活', ecloudL2DesktopReg: 'L2 桌面登记保活'
@@ -1106,7 +1816,7 @@ const TASK_CN_NAME = {
 // 用户关掉打卡开关后任务仍会执行，正是"开关不起作用"类投诉的又一根源。
 // 因此此处显式建立 任务类型 -> 功能字段 的映射，杜绝名称漂移。
 const TASK_FEATURE_KEY = {
-  keepAlive: 'keepAlive', sign: 'autoSign', aiChat: 'aiChat', cloudHang: 'cloudHang',
+  keepAlive: 'keepAlive', sign: 'autoSign', aiChat: 'aiChat', cloudHang: 'cloudHang', redeem: 'autoRedeem',
   // 移动公众（ecloud）分层保活：任务类型名与账号级字段名一一对应，杜绝名称漂移。
   ecloudL1AccountKeep: 'ecloudL1AccountKeep',
   ecloudL2DesktopReg: 'ecloudL2DesktopReg'
@@ -1121,8 +1831,19 @@ function resolveTaskEnabled(account, desktop, taskType) {
   if (!account) return { enabled: false, reason: '账号不存在' };
   if (account.enabled === false) return { enabled: false, reason: '账号已停用' };
 
+  // 【2026-10-30】会员总闸：到期 / 降级后，全部自动化（保活 + 挂机 + 签到 + AI + 兑换 + 自动开机）
+  // 一律停止。放在这里而不是各平台客户端里，保证只有一份真相。
+  // 回归测试抽取本函数时会注入同名桩函数，生产环境使用下方真正的 memberGate。
+  const memberAccess = memberGate(account);
+  if (!memberAccess.allowed) return { enabled: false, reason: memberAccess.reason };
+
   const f = account.features || {};
   const featureKey = TASK_FEATURE_KEY[taskType] || taskType;
+
+  // 自动兑换是 opt-in 能力：未显式开启时必须视为关闭（其它每日任务默认开启，语义不同）。
+  if (taskType === 'redeem' && f[featureKey] !== true) {
+    return { enabled: false, reason: '账号级【自动兑换】开关未开启' };
+  }
 
   if (taskType === 'keepAlive') {
     if (f.keepAlive === false) return { enabled: false, reason: '账号级【常态保活】开关已关闭' };
@@ -1143,6 +1864,32 @@ function resolveTaskEnabled(account, desktop, taskType) {
   if (f[featureKey] === false) return { enabled: false, reason: `账号级【${label}】开关已关闭` };
   if (desktop && desktop.taskEnabled === false) return { enabled: false, reason: `该云电脑的【🎯 任务】开关已关闭，已尊重用户意图跳过${label}` };
   return { enabled: true, reason: '' };
+}
+
+/**
+ * 账号维度的会员闸门：解析 ownerId -> 用户 -> 平台准入。
+ * 供 resolveTaskEnabled、调度器、账号列表、手动操作接口共用，绝不在各处就地判断。
+ */
+function memberGate(account) {
+  if (!account) return { allowed: false, reason: '账号不存在' };
+  return membership.getAccountGate(account, appConfig.users || []);
+}
+
+/**
+ * 添加账号接口的统一拒绝入口：当前会员等级是否覆盖目标平台。
+ * @returns {boolean} true 表示已拒绝并写好响应
+ */
+function rejectIfPlatformUnavailable(res, user, platform) {
+  const gate = membership.canUsePlatform(user, platform);
+  if (gate.allowed) return false;
+  const code = gate.level === 'none' ? 'MEMBERSHIP_EXPIRED' : 'MEMBERSHIP_LEVEL';
+  jsonResponse(res, {
+    error: gate.reason,
+    code,
+    required: gate.required || null,
+    current: gate.level || 'none'
+  }, 403);
+  return true;
 }
 
 // ==========================================================
@@ -1187,8 +1934,11 @@ class CtYunClient {
     this.externalYieldUntil = 0; // 官方客户端抢占避让截止时间戳
     this.lastTokenRenewAt = Date.now();
     this.isTaskHanging = false; // 是否正在执行 Scheduler 精准调度的 1 小时挂机任务
+    this.hangTaskPromise = null; // 【2026-10-27】账号级挂机互斥：并发触发时复用同一执行体，避免同账号互踢
     this.hangRetryTimer = null; // 挂机任务自动重试定时器 (未达标自愈续跑)
-    this.hangRetryCount = 0;    // 当日挂机重试次数 (上限 24 次)
+    this.hangRetryCount = 0;    // 当日挂机动作重试次数 (上限 24 次)
+    this.hangRetryDate = '';    // hangRetryCount 所属北京日期：跨日必须自动归零
+    this.hangIdleRetryCount = 0; // 未实际执行（官方不可读/避让）的续跑次数，单独计数，不占用动作预算
     this.hangReconnectCount = 0;      // 单次 runHangTask 内的"经证据鉴别后允许重连"次数 (上限 3)
     this.hangUnverifiedStreak = 0;    // 连续"取不到证据"的次数：达到阈值后退避更久，避免任何形式的顶人风暴
     this.signVerifyTimer = null;      // 打卡"待官方确认"复检定时器
@@ -1232,14 +1982,43 @@ class CtYunClient {
     }
   }
 
+  /**
+   * 账号级挂机互斥状态：调度 Cron / 新账号补跑 / 手动触发 / 重试定时器共用。
+   * 同账号并发挂机会互相顶掉会话，并把对方会话累加的官方计时误判成
+   * "真实客户端正在使用"，导致双方互相让位、整天空转。
+   */
+  isHangTaskRunning() {
+    return !!(this.hangTaskPromise || this.isTaskHanging);
+  }
+
+  /** 挂机重试预算按北京日期归零：昨天的 24 次不能把今天锁死。 */
+  _resetHangRetryBudgetIfNewDay() {
+    const today = getBeijingDateOnly();
+    if (this.hangRetryDate !== today) {
+      this.hangRetryDate = today;
+      this.hangRetryCount = 0;
+      this.hangIdleRetryCount = 0;
+    }
+  }
+
   // 挂机任务自愈重试调度：今日任务未达成时自动续跑 (尊重避让冷却与用户操作，绝不反抢)
-  scheduleHangRetry(onLog = console.log) {
+  // options.countAction=false：本次因"官方不可读/客户端避让/用户操作"根本没有执行挂机，
+  // 不能占用每天 24 次的动作预算，否则一上午就把整天额度烧光。
+  scheduleHangRetry(onLog = console.log, options = {}) {
     const accName = this.account.name || this.account.user;
+    const countAction = options.countAction !== false;
+    const customDelayMs = Number.isFinite(options.delayMs) ? Math.max(0, options.delayMs) : 0;
+    this._resetHangRetryBudgetIfNewDay();
     if (this.hangRetryTimer) clearTimeout(this.hangRetryTimer);
     if (this.account.features?.cloudHang === false) return;
     if (this.account.enabled === false) return;
-    if (this.hangRetryCount >= 24) {
-      onLog('Hang', `[${accName}] 今日挂机自动重试已达上限 (24 次)，为避免夜间无谓重试已停止续跑，明日调度将自动执行。`, 'info');
+    if (countAction) {
+      if (this.hangRetryCount >= 24) {
+        onLog('Hang', `[${accName}] 今日挂机自动重试已达上限 (24 次)，为避免夜间无谓重试已停止续跑，明日调度将自动执行。`, 'info');
+        return;
+      }
+    } else if (this.hangIdleRetryCount >= 72) {
+      onLog('Hang', `[${accName}] 今日挂机因不可读/避让未实际执行已达上限 (72 次)，停止续跑，明日调度将自动执行。`, 'info');
       return;
     }
 
@@ -1247,11 +2026,15 @@ class CtYunClient {
     const yieldRemain = Math.max(this.externalYieldUntil - nowTs, 0);
     const webRemain = (this.isWebUserActive && this.webUserActiveUntil > nowTs) ? (this.webUserActiveUntil - nowTs) : 0;
     const maxRemain = Math.max(yieldRemain, webRemain);
-    // 有避让冷却时按冷却结束 + 30 秒精准续跑；无冷却时默认 5 分钟后重试
-    const delayMs = maxRemain > 0 ? (maxRemain + 30000) : (5 * 60 * 1000);
-    this.hangRetryCount++;
+    // 有避让冷却时按冷却结束 + 30 秒精准续跑；无冷却时动作重试 5 分钟、未执行续跑 10 分钟
+    const baseDelayMs = countAction ? (5 * 60 * 1000) : (10 * 60 * 1000);
+    const delayMs = customDelayMs > 0 ? customDelayMs : (maxRemain > 0 ? (maxRemain + 30000) : baseDelayMs);
+    if (countAction) this.hangRetryCount++; else this.hangIdleRetryCount++;
     const waitMin = Math.max(1, Math.round(delayMs / 60000));
-    onLog('Hang', `[${accName}] 🕓 今日挂机任务尚未达成，已安排自动重试 (第 ${this.hangRetryCount}/24 次，约 ${waitMin} 分钟后自动续跑)...`, 'info');
+    const counterText = countAction
+      ? `第 ${this.hangRetryCount}/24 次`
+      : `未执行续跑 ${this.hangIdleRetryCount}/72 次`;
+    onLog('Hang', `[${accName}] 🕓 今日挂机任务尚未达成，已安排自动重试 (${counterText}，约 ${waitMin} 分钟后自动续跑)...`, 'info');
 
     this.hangRetryTimer = setTimeout(async () => {
       this.hangRetryTimer = null;
@@ -1271,6 +2054,8 @@ class CtYunClient {
       this.hangRetryTimer = null;
     }
     this.hangRetryCount = 0;
+    this.hangIdleRetryCount = 0;
+    this.hangRetryDate = getBeijingDateOnly();
   }
 
   // ==========================================================
@@ -1385,6 +2170,9 @@ class CtYunClient {
     onLog('Hang', `[${targetName}] 🔎 正在鉴别中断来源 (观察约 ${totalMin} 分钟，检查官方计时是否继续增长；当前 ${before}s)...`, 'info');
 
     let maxSeen = before;
+    let prevSeen = before;
+    let riseStreak = 0;
+    let maxRiseStreak = 0;
     for (let i = 0; i < DIAG_SAMPLES; i++) {
       await new Promise(r => setTimeout(r, DIAG_GAP_MS));
       const r = await this.refreshOfficialTasks();
@@ -1395,17 +2183,23 @@ class CtYunClient {
       if (this.isTodayHangTaskCompleted()) return 'completed';
       const seen = getUsage();
       maxSeen = Math.max(maxSeen, seen);
-      appendLog('Hang', `[${accName}][${targetName}] 🔎 鉴别采样 ${i + 1}/${DIAG_SAMPLES} (第 ${(i + 1)} 分钟)：官方计时 ${seen}s (初始 ${before}s，最大 ${maxSeen}s)。`, 'info');
+      // 【2026-10-27】单次跳变可能只是"我们刚断开的会话"最后一分钟的延迟落账，
+      // 不能据此认定有真人；必须连续两次采样都在增长，才判定为真实客户端。
+      if (seen > prevSeen) {
+        riseStreak++;
+        maxRiseStreak = Math.max(maxRiseStreak, riseStreak);
+      } else {
+        riseStreak = 0;
+      }
+      prevSeen = seen;
+      appendLog('Hang', `[${accName}][${targetName}] 🔎 鉴别采样 ${i + 1}/${DIAG_SAMPLES} (第 ${(i + 1)} 分钟)：官方计时 ${seen}s (初始 ${before}s，最大 ${maxSeen}s，连续增长 ${riseStreak} 次)。`, 'info');
     }
 
     const delta = maxSeen - before;
-    // 阈值取 30 秒：本会话此时已断开，官方计时若仍在增长即说明另有他人在使用。
-    // 【已知局限】"计时未增长"是否等价于"无人在用"，尚待本次 5 分钟实测验证 ——
-    // 用户曾实测 90 秒内计时不涨却确实在用，若 5 分钟仍不涨，则本条注释的前提不成立，
-    // 需按上方函数注释所述翻转判定方向。
-
-    const verdict = delta >= 30 ? 'real_client' : 'false_alarm';
-    appendLog('Hang', `[${accName}][${targetName}] 中断鉴别结果: ${totalMin} 分钟内官方计时 ${before}s → ${maxSeen}s (增量 ${delta}s)，判定 = ${verdict === 'real_client' ? '真实客户端正在使用 (计时持续增长)，必须让位' : '无人在用 (计时冻结)，可安全续连'}`, 'info');
+    // 判定方向保持不对称（宁可让位，绝不顶人），但把"单次延迟落账"排除在证据之外：
+    // 只有连续两次采样都在增长（>=2 分钟持续增长）才算真实客户端在场。
+    const verdict = maxRiseStreak >= 2 ? 'real_client' : 'false_alarm';
+    appendLog('Hang', `[${accName}][${targetName}] 中断鉴别结果: ${totalMin} 分钟内官方计时 ${before}s → ${maxSeen}s (增量 ${delta}s，最长连续增长 ${maxRiseStreak} 次)，判定 = ${verdict === 'real_client' ? '真实客户端正在使用 (计时连续增长)，必须让位' : '无人在用 (计时未持续增长)，可安全续连'}`, 'info');
     return verdict;
   }
 
@@ -1435,7 +2229,7 @@ class CtYunClient {
     appendLog('KeepAlive', `[${accName}] 浏览器访问已关闭，恢复后台长连接保活守护与启动监测。`, 'info');
 
     // 只要账号开启了保活，无论当前是运行中还是关机，一律启动持久巡检守护 (关机时自动转入 20s/10m 持久监测开机)
-    if (this.account.enabled && this.account.features?.keepAlive === true) {
+    if (this.account.enabled && this.account.features?.keepAlive === true && memberGate(this.account).allowed) {
       if (!this.workerRunning) {
         this.startKeepAliveWorker();
       }
@@ -2204,7 +2998,8 @@ class CtYunClient {
   checkExternalPowerOn(desktop) {
     if (!desktop) return;
     const isRunning = desktop.useStatusText === '运行中' || desktop.useStatus == 25;
-    if (isRunning && !this.resolveTask('keepAlive').enabled) {
+    // 会员闸门优先：冻结账号不得被“检测到已开机”这条自愈逻辑重新打开保活。
+    if (isRunning && memberGate(this.account).allowed && !this.resolveTask('keepAlive').enabled) {
       this.account.features.keepAlive = true;
       this.account.manualShutdown = false;
       this.account.stats = this.account.stats || {};
@@ -2224,13 +3019,14 @@ class CtYunClient {
    * 现在返回 { ok, reason }：ok=false 表示本次数据不可信，任何"判定"都必须放弃而不是猜。
    */
   async refreshOfficialTasks() {
-    if (!this.loginInfo) return { ok: false, reason: '账号尚未登录，无法读取官方任务中心' };
+    if (!this.loginInfo) return { ok: false, reason: '账号尚未登录，无法读取官方任务中心', pointsOk: false };
 
     const statKeys = ['lastSignTime', 'lastAiChatTime', 'lastHangTime', 'hangMinutesToday', 'points'];
     const snapStats = () => JSON.stringify(statKeys.map(k => this.account?.stats?.[k] ?? null));
     const beforeStats = snapStats();
 
     let ok = false;
+    let pointsOk = false;
     let reason = '';
 
     try {
@@ -2297,6 +3093,7 @@ class CtYunClient {
                           pointRes.data.reduce((max, cur) => ((cur.points || 0) > (max.points || 0) ? cur : max), pointRes.data[0]);
         this.metrics.userPoints = validItem ? (validItem.points || 0) : 0;
         this.account.stats.points = this.metrics.userPoints;
+        pointsOk = true;
         ok = true;
       } else if (!reason) {
         reason = `积分接口返回异常 code=${pointRes.code}`;
@@ -2313,7 +3110,7 @@ class CtYunClient {
     if (!ok) {
       appendLog('System', `[${this.account?.name || this.account?.user || ''}] ⚠️ 官方任务中心刷新未取得有效数据 (${reason})。本次结果不可信，系统不会据此判定任何任务成败。`, 'warning');
     }
-    return { ok, reason };
+    return { ok, reason, pointsOk };
   }
 
   async getRewards() {
@@ -2778,6 +3575,25 @@ class CtYunClient {
    */
   async runHangTask(onLog = console.log) {
     const accName = this.account.name || this.account.user;
+    this._resetHangRetryBudgetIfNewDay();
+
+    // 【2026-10-27】账号级互斥：Scheduler 主流程/分项 Cron/新账号补跑/手动触发/重试定时器
+    // 都可能同时调用本方法。同账号并发挂机会互相顶掉会话，且对方会话的计时增长会被
+    // 中断鉴别误判为"真实客户端在用"，导致双方反复让位、一小时任务长期完不成。
+    if (this.hangTaskPromise) {
+      onLog('Hang', `[${accName}] 已有挂机任务正在执行，本次触发跳过（避免同账号并发挂机互踢）。`, 'info');
+      return { success: true, isCompleted: false, skipped: true, message: '已有挂机任务在执行' };
+    }
+    this.hangTaskPromise = this._runHangTaskInternal(onLog);
+    try {
+      return await this.hangTaskPromise;
+    } finally {
+      this.hangTaskPromise = null;
+    }
+  }
+
+  async _runHangTaskInternal(onLog = console.log) {
+    const accName = this.account.name || this.account.user;
 
     // 本次任务已实际执行，先清除待触发的重试定时器 (避免重影)
     if (this.hangRetryTimer) {
@@ -2797,7 +3613,7 @@ class CtYunClient {
     //     造成互相顶掉且官方计时不累加。打卡认领进行中时挂机一律让位并稍后重试。
     if (this._signSessionActive) {
       onLog('Hang', `[${accName}] 登录打卡认领会话正在进行中，挂机任务主动让位等待，避免双认领冲突。`, 'info');
-      this.scheduleHangRetry(onLog);
+      this.scheduleHangRetry(onLog, { countAction: false });
       return { success: true, isCompleted: false, message: '打卡认领进行中，挂机让位' };
     }
 
@@ -2811,20 +3627,20 @@ class CtYunClient {
     // 官方状态不可读时不得盲目开抢：认领会顶掉真实用户，而"不知道是否已完成"不构成执行理由
     if (initRefresh && initRefresh.ok === false) {
       onLog('Hang', `[${accName}] 官方任务中心暂不可读 (${initRefresh.reason})，无法确认今日达成状态。为避免盲目认领抢占，本次挂机暂缓。`, 'warning');
-      this.scheduleHangRetry(onLog);
+      this.scheduleHangRetry(onLog, { countAction: false });
       return { success: true, isCompleted: false, message: '官方状态不可读，本次挂机暂缓' };
     }
 
     // 2. 检查用户与客户端避让状态 (避让后自动安排续跑，绝不静默丢弃今日任务)
     if (this.isWebUserActive && Date.now() < this.webUserActiveUntil) {
       onLog('Hang', `[${accName}] 浏览器用户正在操作云电脑，本次挂机任务主动避让。`, 'info');
-      this.scheduleHangRetry(onLog);
+      this.scheduleHangRetry(onLog, { countAction: false });
       return { success: true, isCompleted: false, message: '用户网页操作中，主动避让' };
     }
     if (Date.now() < this.externalYieldUntil) {
       const waitMin = Math.ceil((this.externalYieldUntil - Date.now()) / 60000);
       onLog('Hang', `[${accName}] 官方客户端 (App/PC) 近期正在使用，挂机任务处于避让冷却期 (剩余 ${waitMin} 分钟)，跳过本次抢占。`, 'info');
-      this.scheduleHangRetry(onLog);
+      this.scheduleHangRetry(onLog, { countAction: false });
       return { success: true, isCompleted: false, message: '处于客户端避让冷却期' };
     }
 
@@ -3205,6 +4021,9 @@ class CtYunClient {
 }
 
 const clientInstances = new Map();
+// 咪咕 viewer 最近一次被“观看”的时间：noVNC 连接或 JPEG 截图/输入都会刷新。
+// 超过阈值仍无活动就自动关闭 viewer，让原生链接管，释放 Chromium/Xvfb/x11vnc。
+const viewerLastAccess = new Map();
 
 // ----------------------------------------------------------
 // 移动公众（ecloud）账号默认开关
@@ -3250,14 +4069,38 @@ function finalizeEcloudAccount(acc, client) {
   client.sessionId = acc.id;
   clientInstances.set(acc.id, client);
   saveConfig(appConfig);
-  client.startKeepAliveWorker();
+  // 添加/短信验证环节已校验会员，这里再兜一次，避免等级在流程中被改动。
+  if (memberGate(acc).allowed) client.startKeepAliveWorker();
   return acc;
+}
+
+/**
+ * 浏览器重新登录后刷新原生保活：清除会话失效阻断并立刻排一次探针。
+ * 登录本身已经成功，这里的失败不能影响登录结果，下一轮 30s tick 会兜底。
+ */
+function handleCloudphoneAuthRefreshed(accountId) {
+  try {
+    const coordinator = taskScheduler && taskScheduler.probeCoordinator;
+    if (coordinator && typeof coordinator.clearSessionBlock === 'function') {
+      coordinator.clearSessionBlock(accountId);
+    }
+    if (taskScheduler && typeof taskScheduler.triggerCloudphoneProbe === 'function') {
+      taskScheduler.triggerCloudphoneProbe(accountId);
+    }
+  } catch (error) { /* 调度器可能尚未初始化 */ }
 }
 
 function getClient(acc) {
   if (!clientInstances.has(acc.id)) {
     let client;
-    if (acc.platform === 'ecloud') {
+    if (acc.platform === 'cloudphone') {
+      client = new CloudPhoneClient(acc, {
+        appendLog,
+        saveConfig: () => saveConfig(appConfig),
+        probeLifecycle: isCloudphoneProbeAccount(acc),
+        onAuthRefreshed: handleCloudphoneAuthRefreshed
+      });
+    } else if (acc.platform === 'ecloud') {
       // 移动公众：独立侧车（Python 协议内核）托管，与另两平台的保活实现零共享
       client = new EcloudClient(acc, {
         appendLog,
@@ -3275,6 +4118,25 @@ function getClient(acc) {
         saveConfig: () => saveConfig(appConfig)
       });
       client.refreshVms().catch(() => {});
+    } else if (acc.platform === 'migu') {
+      // 咪咕：浏览器只用于启动/重新登录；平时的 5 秒心跳由 Node 直连 union-access。
+      client = new MiguClient(acc, {
+        appendLog,
+        sendNotification: sendAccountNotification,
+        saveConfig: () => saveConfig(appConfig)
+      });
+    } else if (acc.platform === 'teleagent') {
+      // TeleAgent：独立协议驱动（manager API + 天翼云 CLINK），不与 ctyun 客户端共享状态。
+      client = new TeleAgentClient(acc, {
+        appendLog,
+        sendNotification: sendAccountNotification,
+        saveConfig: () => saveConfig(appConfig),
+        resolveTaskEnabled: (account, desktop, taskType) => resolveTaskEnabled(account, desktop, taskType),
+        decryptPassword,
+        encryptPassword,
+        WebSocketImpl: WebSocket
+      });
+      client.refreshInstances().catch(() => {});
     } else {
       client = new CtYunClient(acc);
       // 立即执行一次官方任务与积分及云电脑硬件规格列表的精准拉取
@@ -3283,28 +4145,248 @@ function getClient(acc) {
     }
     clientInstances.set(acc.id, client);
   } else {
-    clientInstances.get(acc.id).account = acc;
+    const existing = clientInstances.get(acc.id);
+    if (typeof existing.updateAccount === 'function') existing.updateAccount(acc);
+    else existing.account = acc;
+    if (acc.platform === 'cloudphone' && typeof existing.setManagedByCoordinator === 'function') {
+      // 账号设置/导入可能改变 nativeKeepAlive：热更新协调器管理模式。
+      existing.setManagedByCoordinator(isCloudphoneProbeAccount(acc));
+    }
   }
   return clientInstances.get(acc.id);
 }
 
-function initAllKeepAlive() {
-  for (const acc of appConfig.accounts) {
-    if (acc.enabled && acc.features?.keepAlive !== false) {
-      const client = getClient(acc);
-      if (acc.platform === 'ydpc') {
-        client.refreshVms().then(() => client.startKeepAliveWorker()).catch(() => {});
-      } else if (acc.platform === 'ecloud') {
-        client.refreshDesktops().then(() => client.startKeepAliveWorker()).catch(() => {});
-      } else {
-        client.startKeepAliveWorker();
-      }
+/**
+ * 有头显示是否仍被该账号的浏览器占用。
+ *
+ * 拿不准一律按“忙”处理：宁可漏回收一次，也不能把用户正在看的画面抽掉。
+ * 只有明确没有任何有头浏览器在跑时才允许释放显示。
+ */
+function isVncDisplayBusy(accountId) {
+  const client = clientInstances.get(accountId);
+  if (!client) return true;
+  try {
+    // 云手机：只有交互式登录和有头查看会真正用到账号显示
+    if (typeof client.isHeadfulViewerActive === 'function' && client.isHeadfulViewerActive()) return true;
+    if (client.interactiveLogin === true || client.workerHeadful === true) return true;
+    // 咪咕：登录窗口 / 常驻画面各自持有一条有头浏览器
+    if (client.viewer || client.viewerStarting || client.loginStarting) return true;
+    if (client.loginSession && typeof client.loginSession.isRunning === 'function' && client.loginSession.isRunning()) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * 空闲显示兜底回收。
+ *
+ * 显式的 release 覆盖了正常关闭路径；这里只处理漏网情况（侧车自行退出、
+ * 浏览器崩溃、接口没走到收尾），避免 Xvfb/x11vnc 一直挂到容器重启。
+ */
+function startVncDisplayReaper() {
+  const idleSec = parseInt(process.env.VNC_DISPLAY_IDLE_SEC, 10);
+  const idleMs = Math.max(120000, (Number.isFinite(idleSec) ? idleSec : 600) * 1000);
+  vncManager.startReaper({
+    intervalMs: Math.max(60000, Math.round(idleMs / 5)),
+    idleMs,
+    isBusy: (accountId) => isVncDisplayBusy(accountId)
+  });
+  appendLog('System', `有头显示空闲回收已启用：空闲 ${Math.round(idleMs / 1000)} 秒且无浏览器占用时释放 Xvfb/x11vnc`, 'info');
+}
+
+/**
+ * 统计本机某端口上的 ESTABLISHED 连接数。
+ * websockify 只有在 noVNC 客户端连接时才会连到账号的 x11vnc 端口，
+ * 因此该计数等于“当前有多少人正在看这个账号的 noVNC”。
+ */
+function countEstablishedConnections(port) {
+  if (process.platform !== 'linux') return 0;
+  let count = 0;
+  for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    let text;
+    try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+    for (const line of text.split('\n').slice(1)) {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length < 4 || parts[3] !== '01') continue; // 01 = ESTABLISHED
+      const local = parts[1] || '';
+      const idx = local.lastIndexOf(':');
+      if (idx < 0) continue;
+      if (parseInt(local.slice(idx + 1), 16) === port) count += 1;
     }
   }
+  return count;
+}
+
+/**
+ * 咪咕 viewer 空闲监测：
+ * - noVNC 连接存在，或 JPEG 截图/输入接口在阈值内有活动 → 视为正在观看；
+ * - 两者都没有超过阈值 → 自动 stopViewer()，原生链接管并释放显示资源。
+ * 只关闭 viewer，绝不调用 session/stop，因此不会结束会话。
+ */
+function startViewerIdleMonitor() {
+  const idleSec = parseInt(process.env.MIGU_VIEWER_IDLE_SEC, 10);
+  // 默认关闭：咪咕关闭 viewer 后再次打开会重新进入云电脑并重启桌面，
+  // 自动关闭会让“下一次查看”变成一次重启。只有显式设置正数才启用。
+  if (!Number.isFinite(idleSec) || idleSec <= 0) {
+    appendLog(
+      'System',
+      '咪咕画面空闲切换未启用（MIGU_VIEWER_IDLE_SEC=0）；viewer 保持常开，避免重新进入导致桌面重启',
+      'info'
+    );
+    return;
+  }
+  const idleMs = Math.max(60000, idleSec * 1000);
+  const intervalMs = Math.max(15000, Math.min(30000, Math.round(idleMs / 3)));
+  setInterval(() => {
+    const now = Date.now();
+    for (const [id, client] of clientInstances.entries()) {
+      const account = appConfig.accounts.find((a) => a.id === id);
+      if (!account || account.platform !== 'migu') continue;
+      if (!client.viewerActive) { viewerLastAccess.delete(id); continue; }
+      if (client.viewerStopping) continue;
+      const assignment = vncManager.get(id);
+      if (!assignment) continue;
+      if (!viewerLastAccess.has(id)) viewerLastAccess.set(id, now);
+      const connections = countEstablishedConnections(assignment.rfbPort);
+      const last = viewerLastAccess.get(id) || 0;
+      if (connections > 0) {
+        viewerLastAccess.set(id, now);
+        continue;
+      }
+      // 没有连接且未到空闲阈值：只等待，绝不能在这里刷新 last，
+      // 否则每轮都会把计时器重置为 now，永远不会触发自动关闭。
+      if ((now - last) < idleMs) continue;
+      appendLog(
+        'MIGU',
+        `[${account.name}] noVNC/查看器已断开 ${Math.round(idleMs / 1000)} 秒，自动关闭画面并切回原生链`,
+        'info',
+        account.name,
+        'migu'
+      );
+      viewerLastAccess.delete(id);
+      Promise.resolve(client.stopViewer()).catch(() => {});
+    }
+  }, intervalMs).unref();
+  appendLog(
+    'System',
+    `咪咕画面空闲切换已启用：无 noVNC/截图活动 ${Math.round(idleMs / 1000)} 秒后关闭 viewer，原生链接管`,
+    'info'
+  );
+}
+
+/**
+ * 按平台差异启动单个账号的自动化。
+ * 启动阶段与「会员续费/升级恢复」共用，避免两套恢复口径。
+ * @returns {boolean} 是否实际进入启动流程
+ */
+function startAccountAutomation(acc) {
+  if (!acc || acc.enabled === false) return false;
+  if (acc.features?.keepAlive === false) return false;
+  // 会员闸门：到期/降级账号绝不启动任何保活链路。
+  if (!memberGate(acc).allowed) return false;
+
+  const client = getClient(acc);
+  if (acc.platform === 'ydpc') {
+    client.refreshVms().then(() => client.startKeepAliveWorker()).catch(() => {});
+  } else if (acc.platform === 'ecloud') {
+    client.refreshDesktops().then(() => client.startKeepAliveWorker()).catch(() => {});
+  } else if (acc.platform === 'teleagent') {
+    // 即使账号列表刷新失败也要启动 worker：让它自己进入 auth_required 并发告警，
+    // 而不是在启动阶段被 catch 吞掉、面板永远显示“等待启动”。
+    client.refreshInstances().catch(() => {}).then(() => client.startKeepAliveWorker()).catch(() => {});
+  } else if (acc.platform === 'cloudphone') {
+    // hourly 重进账号由 CloudphoneProbeCoordinator 按每台到期时间拉起临时 worker，
+    // 启动阶段不能在这里先拉起常驻浏览器。
+    // 没有加密登录态时无法做无头恢复；后台重启阶段拉起 Python 只会弹出
+    // 可见浏览器（无桌面服务器则直接启动失败），应留给用户主动「重新登录」。
+    if (acc.browserStorageState && !isCloudphoneProbeAccount(acc)) client.startKeepAliveWorker();
+  } else if (acc.platform === 'migu') {
+    // 有已保存的 union-access 会话或登录态才静默恢复；否则等用户主动重新登录，
+    // 避免服务器启动时凭空弹出浏览器。
+    if (acc.miguSession || acc.browserStorageState) {
+      client.startKeepAliveWorker({ interactive: false });
+    }
+  } else {
+    client.startKeepAliveWorker();
+  }
+  return true;
+}
+
+/**
+ * 停止单个账号的全部自动化（会员到期/降级时调用）。
+ * 关闭长连接/轮询，并取消挂机自愈重试定时器；账号数据与凭据保持原样。
+ */
+function stopAccountAutomation(acc) {
+  if (!acc) return;
+  let client = clientInstances.get(acc.id);
+  if (!client) return; // 从未实例化的账号无需停止
+
+  // 人工登录/扫码进行中不打断：否则用户填验证码时后台被清退，登录永远完不成。
+  // 登录结束后 worker 会转入保活模式，下一轮 30 秒巡检会把它停掉。
+  try {
+    if (client.panelLogin === true || client.interactiveLogin === true) return;
+    if (client.loginStarting === true) return;
+    if (client.loginSession && typeof client.loginSession.isRunning === 'function' && client.loginSession.isRunning()) return;
+  } catch (e) { /* 无法判定登录态时按“可停机”处理 */ }
+
+  try {
+    // 云手机查看器 / 咪咕常驻画面可能在 worker 已停的情况下仍占用浏览器，一并回收。
+    const cloudphoneViewerActive = typeof client.getHeadfulViewerStatus === 'function'
+      ? !!((client.getHeadfulViewerStatus() || {}).active)
+      : false;
+    if (client.workerRunning || cloudphoneViewerActive || client.viewer) {
+      client.stopKeepAliveWorker();
+    }
+  } catch (e) { /* 已停止/客户端差异不影响停机结果 */ }
+  try {
+    if (typeof client.clearHangRetry === 'function') client.clearHangRetry();
+  } catch (e) { /* 同上 */ }
+}
+
+function initAllKeepAlive() {
+  for (const acc of appConfig.accounts) startAccountAutomation(acc);
+}
+
+/**
+ * 【2026-10-27】重启恢复：挂机重试定时器只在内存里，容器/进程重启后全部丢失。
+ * 旧逻辑下未完成的账号要等到下一个 04:00/06:00 Cron，等于整天停摆（线上已复现）。
+ * 这里在启动后为"开启挂机且当天可能未达成"的天翼云账号错峰续跑一次；
+ * 已完成的账号会在 runHangTask 入口读取官方任务后自动跳过。
+ * 账号级互斥保证不会与其他触发路径并发。
+ */
+function scheduleStartupHangRecovery() {
+  const candidates = (appConfig.accounts || []).filter((acc) => (
+    acc
+    && acc.enabled !== false
+    && acc.platform === 'ctyun'
+    && resolveTaskEnabled(acc, null, 'cloudHang').enabled
+  ));
+  if (candidates.length === 0) return;
+  appendLog('Scheduler', `🛟 重启恢复：为 ${candidates.length} 个天翼云账号错峰检查今日 1 小时挂机任务（已达成会自动跳过）...`, 'info');
+  candidates.forEach((acc, index) => {
+    const delay = 5000 + index * 4000 + Math.floor(Math.random() * 2000);
+    setTimeout(() => {
+      try {
+        if (acc.enabled === false) return;
+        // resolveTaskEnabled 返回 { enabled, reason }，必须看 enabled（对象恒为真）
+        if (!resolveTaskEnabled(acc, null, 'cloudHang').enabled) return;
+        const client = getClient(acc);
+        if (typeof client.isHangTaskRunning === 'function' && client.isHangTaskRunning()) return;
+        client.runHangTask((src, msg, lvl) => appendLog(src, `[${acc.name}] ${msg}`, lvl)).catch(() => {});
+      } catch (e) {
+        // 启动恢复失败不得影响主流程；下一次 Cron/重试仍会覆盖。
+      }
+    }, delay);
+  });
 }
 
 if (require.main === module) {
   setTimeout(initAllKeepAlive, 2000);
+  // 等调度器启动（3s）与保活恢复完成后再错峰补挂机任务
+  setTimeout(scheduleStartupHangRecovery, 20000);
 }
 
 // 初始化定时任务调度中心
@@ -3312,34 +4394,31 @@ const taskScheduler = new TaskScheduler({
   getAccounts: () => appConfig.accounts,
   getSettings: () => appConfig.settings,
   getClient: (acc) => getClient(acc),
-  appendLog: (src, msg, lvl) => appendLog(src, msg, lvl),
+  // 会员闸门与启停回调：调度器只负责“何时判、何时停/启”，平台差异留在 server.js。
+  getMemberGate: (acc) => memberGate(acc),
+  startAccountAutomation: (acc) => startAccountAutomation(acc),
+  stopAccountAutomation: (acc) => stopAccountAutomation(acc),
+  appendLog: (src, msg, lvl, accountName, platform) => appendLog(src, msg, lvl, accountName, platform),
   sendNotification: (target, title, content, extraVars = {}) => {
     // 账号级通知：定向推送到账号所有者
     if (target && target.ownerId) {
       return sendAccountNotification(target, title, content, extraVars);
     }
-    // 全局汇总通知：按机主分别派发各自账号的汇总
-    const userMap = new Map();
-    for (const acc of appConfig.accounts || []) {
-      const ownerId = acc.ownerId || 'u_admin';
-      if (!userMap.has(ownerId)) userMap.set(ownerId, []);
-      userMap.get(ownerId).push(acc);
+    // 系统级（无账号归属）通知：只走管理员/全局通道。
+    // 绝不能再遍历 appConfig.accounts 给每个用户群发：个人推送必须由调用方按 ownerId
+    // 定向发送，否则会把所有用户的账号明细推给每一个用户（多用户串推缺陷）。
+    const adminNotify = appConfig.settings?.notify;
+    if (adminNotify && adminNotify.enabled) {
+      sendNotification({ notify: adminNotify }, title, content, extraVars).catch(() => {});
     }
-    for (const [ownerId, accList] of userMap.entries()) {
-      const owner = (appConfig.users || []).find(u => u.id === ownerId);
-      let targetNotify = owner?.notify;
-      if ((!targetNotify || !targetNotify.enabled) && owner?.role === 'admin') {
-        targetNotify = appConfig.settings?.notify;
-      }
-      if (targetNotify && targetNotify.enabled) {
-        sendNotification({ notify: targetNotify }, title, content, extraVars).catch(() => {});
-      }
-    }
+    return undefined;
   },
   saveConfig: () => saveConfig(appConfig)
 });
 if (require.main === module) {
   setTimeout(() => taskScheduler.start(), 3000);
+  startVncDisplayReaper();
+  startViewerIdleMonitor();
 }
 
 // ==========================================================
@@ -3365,7 +4444,7 @@ function serveStatic(res, filePath, contentType) {
       // 若返回 HTML，动态将当前最新的系统主标题与副标题注入模板，杜绝页面刷新时回跳闪烁！
       if (contentType.includes('text/html')) {
         let htmlStr = data.toString('utf8');
-        const currentTitle = appConfig.settings?.systemTitle || '天翼云/移动云电脑保活签到中心';
+        const currentTitle = appConfig.settings?.systemTitle || '天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750';
         const currentSubtitle = appConfig.settings?.systemSubtitle || '多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机';
         htmlStr = htmlStr.replace(/<h1 id="main-system-title">[^<]*<\/h1>/, `<h1 id="main-system-title">${currentTitle}<\/h1>`);
         htmlStr = htmlStr.replace(/(<p style="font-size: 13px; color: var\(--text-muted\); margin-top: 2px;">)[^<]*(<\/p>)/, `$1${currentSubtitle}$2`);
@@ -3488,9 +4567,53 @@ async function proxyStaticAsset(res, targetUrl) {
   }
 }
 
+/**
+ * 会员到期/平台降级后需要拦截的“自动化与平台操作”路由。
+ * 登录、短信、查看状态、停止会话、删除账号等维护性入口不在其中 —— 用户仍可保住凭据。
+ */
+function isFrozenBlockedPath(pathname) {
+  if (!pathname.startsWith('/api/accounts/') && !pathname.startsWith('/api/ydpc/')) return false;
+  return /\/run\/[^/]+$/.test(pathname)
+    || /\/order$/.test(pathname)
+    || /\/power\/[^/]+$/.test(pathname)
+    || pathname.includes('/boot')
+    || /\/cloudphone\/(start|probe|power|headful\/start|viewer\/start|rotation|select)$/.test(pathname)
+    || /\/migu\/viewer\/start$/.test(pathname)
+    || /\/ecloud\/keepalive$/.test(pathname)
+    || /\/api\/ydpc\/[^/]+\/(heartbeat|cag-ping|verify-keepalive)$/.test(pathname);
+}
+
+/**
+ * 统一拦截冻结账号的动作类请求；返回 true 表示已响应，路由处理函数不再执行。
+ * 管理员放行（运维代操作），普通用户按会员规则拒绝。
+ */
+function rejectFrozenAccountRequest(req, res, pathname, parsedUrl = null) {
+  if (req.method !== 'POST' && req.method !== 'GET') return false;
+  if (!isFrozenBlockedPath(pathname)) return false;
+  const session = getSessionFromReq(req, parsedUrl);
+  if (!session || session.role === 'admin') return false;
+  const accId = pathname.split('/')[3];
+  const acc = appConfig.accounts.find(a => a.id === accId);
+  if (!acc || acc.ownerId !== session.userId) return false;
+  const gate = memberGate(acc);
+  if (gate.allowed) return false;
+  jsonResponse(res, {
+    error: gate.reason,
+    code: gate.level === 'none' ? 'MEMBERSHIP_EXPIRED' : 'MEMBERSHIP_LEVEL',
+    required: gate.required || null,
+    current: gate.level || 'none'
+  }, 403);
+  return true;
+}
+
 const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, `http://${req.headers.host}`);
   const pathname = parsedUrl.pathname;
+
+  // 站点访问统计：仅统计 / 与 /login 的页面 GET，静态资源/API 不计入，失败不影响业务。
+  try { trackSitePageVisit(req, res, pathname); } catch (e) { /* 统计失败不影响主流程 */ }
+
+  if (rejectFrozenAccountRequest(req, res, pathname, parsedUrl)) return;
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -3533,6 +4656,13 @@ function rewardNeedsDesktop(prodId, prodType) {
     if (!canUserAccessAccount(session, acc)) {
       res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
       res.end('<h3 style="font-family:sans-serif;padding:20px;">权限不足：无权访问该云电脑</h3>');
+      return;
+    }
+
+    // 会员未覆盖该平台时，远程桌面查看同样属于平台操作，必须拒绝（只读策略）。
+    if (session.role !== 'admin' && !memberGate(acc).allowed) {
+      res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<h3 style="font-family:sans-serif;padding:20px;">会员已到期或当前等级不支持该平台，无法查看云电脑。请联系管理员续费。</h3>');
       return;
     }
 
@@ -3815,9 +4945,242 @@ function rewardNeedsDesktop(prodId, prodType) {
     return;
   }
 
+  // 移动云手机：独立画面窗口（与天翼云「打开」同款交互：新窗口 + 实时画面 + 操作转发）。
+  // 云手机平台没有可注入登录态的官方 Web 客户端，因此画面提取复用侧车 JPEG 帧接口，
+  // 交互方式与卡片内查看器一致；窗口生命周期由 /cloudphone/viewer/* 租约管理。
+  if (pathname === '/cloudphone-view') {
+    const session = getSessionFromReq(req, parsedUrl);
+    if (!session) {
+      res.writeHead(401, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<h3 style="font-family:sans-serif;padding:20px;">未授权：请先在仪表盘登录后再访问云手机</h3>');
+      return;
+    }
+    const accId = parsedUrl.searchParams.get('accId');
+    const account = appConfig.accounts.find(a => a.id === accId && a.platform === 'cloudphone');
+    if (!account) {
+      res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<h3 style="font-family:sans-serif;padding:20px;">云手机账号不存在</h3>');
+      return;
+    }
+    if (!canUserAccessAccount(session, account)) {
+      res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<h3 style="font-family:sans-serif;padding:20px;">权限不足：无权访问该云手机</h3>');
+      return;
+    }
+    const phoneId = String(parsedUrl.searchParams.get('phoneId') || account.browserPhoneId || '');
+    const knownPhones = Array.isArray(account.stats?.cloudphoneKnownPhones) ? account.stats.cloudphoneKnownPhones : [];
+    const phone = knownPhones.find(item => String(item.phoneId) === phoneId);
+    const accountLabel = account.name || account.user || account.id;
+    const phoneLabel = phone?.phoneName || phoneId || '云手机';
+    const probeMode = isCloudphoneProbeAccount(account);
+    const pageToken = String(parsedUrl.searchParams.get('token') || '');
+    const jsonForPage = value => JSON.stringify(value).replace(/</g, '\\u003c');
+    const page = `<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>云手机画面</title>
+<style>
+html,body{margin:0;width:100%;height:100%;background:#0b1220;color:#e2e8f0;overflow:hidden;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+#stage{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:#000}
+#screen{max-width:100%;max-height:100%;object-fit:contain;cursor:crosshair;touch-action:none;user-select:none;-webkit-user-select:none}
+#bar{position:absolute;left:0;right:0;top:0;z-index:3;display:flex;align-items:center;gap:10px;padding:8px 12px;background:linear-gradient(180deg,rgba(11,18,32,.95),rgba(11,18,32,0));font-size:12px}
+#bar b{font-size:13px;color:#f8fafc}
+#status{opacity:.8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:60vw}
+button{background:#1e293b;border:1px solid #334155;color:#e2e8f0;border-radius:6px;padding:7px 11px;font-size:12px;cursor:pointer}
+button:hover{background:#334155}
+</style>
+</head>
+<body>
+<div id="bar"><b id="title"></b><span id="status">正在连接…</span><span style="flex:1"></span><button onclick="stopAndClose()">关闭</button></div>
+<div id="stage"><img id="screen" alt="云手机画面" draggable="false"></div>
+<script>
+var ACC_ID = ${jsonForPage(account.id)};
+var PHONE_ID = ${jsonForPage(phoneId)};
+var TOKEN = ${jsonForPage(pageToken)};
+var PROBE_MODE = ${probeMode ? 'true' : 'false'};
+var TITLE = ${jsonForPage(accountLabel + ' · ' + phoneLabel)};
+var sessionId = '';
+var refreshTimer = null;
+var objectUrl = null;
+var dragging = false;
+var moved = false;
+var startPt = null;
+var lastPt = null;
+var lastHeartbeat = 0;
+var img = document.getElementById('screen');
+var statusEl = document.getElementById('status');
+document.getElementById('title').textContent = TITLE;
+function api(path, opts) {
+  opts = opts || {};
+  var headers = Object.assign({}, opts.headers || {});
+  if (TOKEN) headers.Authorization = 'Bearer ' + TOKEN;
+  opts.headers = headers;
+  return fetch(path, opts);
+}
+function setStatus(text) { statusEl.textContent = text; }
+async function start() {
+  if (PROBE_MODE) {
+    setStatus('正在唤醒临时查看会话…');
+    var res = await api('/api/accounts/' + ACC_ID + '/cloudphone/viewer/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ phoneId: PHONE_ID, mode: 'viewer' })
+    });
+    if (!res.ok) {
+      var err = await res.json().catch(function() { return {}; });
+      throw new Error(err.error || ('HTTP ' + res.status));
+    }
+    var data = await res.json();
+    sessionId = data.sessionId || '';
+  }
+  refresh();
+}
+async function refresh() {
+  try {
+    var params = new URLSearchParams({ t: String(Date.now()) });
+    if (PHONE_ID) params.set('phoneId', PHONE_ID);
+    if (sessionId) params.set('sessionId', sessionId);
+    var res = await api('/api/accounts/' + ACC_ID + '/cloudphone/screen?' + params.toString());
+    if (!res.ok) {
+      var data = {};
+      try { data = await res.json(); } catch (e) { data = {}; }
+      throw new Error(data.error || ('HTTP ' + res.status));
+    }
+    var blob = await res.blob();
+    var url = URL.createObjectURL(blob);
+    var previous = objectUrl;
+    objectUrl = url;
+    img.src = url;
+    if (previous) setTimeout(function() { URL.revokeObjectURL(previous); }, 2000);
+    setStatus('画面已连接 · ' + new Date().toLocaleTimeString() + ' · 点击/拖动可操作');
+    if (sessionId) heartbeat();
+  } catch (error) {
+    setStatus('画面获取失败：' + error.message);
+  }
+  refreshTimer = setTimeout(refresh, 400);
+}
+function heartbeat() {
+  if (Date.now() - lastHeartbeat < 5000) return;
+  lastHeartbeat = Date.now();
+  api('/api/accounts/' + ACC_ID + '/cloudphone/viewer/heartbeat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sessionId: sessionId, phoneId: PHONE_ID })
+  }).catch(function() {});
+}
+function point(ev) {
+  var rect = img.getBoundingClientRect();
+  if (!rect.width || !rect.height || !img.naturalWidth || !img.naturalHeight) return null;
+  return {
+    x: Math.max(0, Math.min(img.naturalWidth - 1, Math.round((ev.clientX - rect.left) / rect.width * img.naturalWidth))),
+    y: Math.max(0, Math.min(img.naturalHeight - 1, Math.round((ev.clientY - rect.top) / rect.height * img.naturalHeight)))
+  };
+}
+function sendInput(payload) {
+  return api('/api/accounts/' + ACC_ID + '/cloudphone/input', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(Object.assign({ phoneId: PHONE_ID, sessionId: sessionId }, payload))
+  }).then(function(res) {
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+  }).catch(function(error) {
+    setStatus('操作失败：' + error.message);
+  });
+}
+function stopAndClose() {
+  if (refreshTimer) clearTimeout(refreshTimer);
+  if (sessionId) {
+    try {
+      fetch('/api/accounts/' + ACC_ID + '/cloudphone/viewer/stop', {
+        method: 'POST',
+        headers: TOKEN ? { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN } : { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sessionId }),
+        keepalive: true
+      });
+    } catch (e) {}
+  }
+  setTimeout(function() { window.close(); }, 100);
+}
+img.addEventListener('pointerdown', function(ev) {
+  ev.preventDefault();
+  try { img.setPointerCapture(ev.pointerId); } catch (e) {}
+  dragging = true;
+  moved = false;
+  startPt = point(ev);
+  lastPt = startPt;
+});
+img.addEventListener('pointermove', function(ev) {
+  if (!dragging) return;
+  var p = point(ev);
+  if (!p) return;
+  lastPt = p;
+  if (Math.abs(p.x - startPt.x) > 8 || Math.abs(p.y - startPt.y) > 8) moved = true;
+});
+img.addEventListener('pointerup', function(ev) {
+  if (!dragging) return;
+  dragging = false;
+  var p = point(ev) || lastPt;
+  if (!p) return;
+  if (moved) sendInput({ x1: startPt.x, y1: startPt.y, x2: p.x, y2: p.y, durationMs: 300 });
+  else sendInput({ x: p.x, y: p.y });
+});
+img.addEventListener('pointercancel', function() { dragging = false; });
+window.addEventListener('pagehide', function() {
+  if (refreshTimer) clearTimeout(refreshTimer);
+  if (sessionId) {
+    try {
+      fetch('/api/accounts/' + ACC_ID + '/cloudphone/viewer/stop', {
+        method: 'POST',
+        headers: TOKEN ? { 'Content-Type': 'application/json', Authorization: 'Bearer ' + TOKEN } : { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: sessionId }),
+        keepalive: true
+      });
+    } catch (e) {}
+  }
+});
+start().catch(function(error) { setStatus('启动失败：' + error.message); });
+</script>
+</body>
+</html>`;
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(page);
+    return;
+  }
+
   // 1. 静态资源
+  // 管理员独立页面：复用同一份 SPA（前端按 pathname 渲染对应页面），可直接访问与刷新。
+  const isAdminPagePath = pathname === '/accounts' || pathname === '/logs'
+    || pathname === '/settings' || pathname === '/users' || pathname === '/profile'
+    || pathname === '/accounts/' || pathname === '/logs/'
+    || pathname === '/settings/' || pathname === '/users/' || pathname === '/profile/';
+  if ((req.method === 'GET' || req.method === 'HEAD') && isAdminPagePath) {
+    serveStatic(res, path.join(STATIC_DIR, 'index.html'), 'text/html');
+    return;
+  }
   if (pathname === '/' || pathname === '/index.html') {
     serveStatic(res, path.join(STATIC_DIR, 'index.html'), 'text/html');
+    return;
+  }
+  // 登录/注册独立页（2026-11-14）：访客由前端统一跳转到 /login，成功后跳回主页。
+  // 标题/副标题由 serveStatic 按当前系统配置注入（login.html 预留注入锚点）。
+  if (pathname === '/login' || pathname === '/register') {
+    serveStatic(res, path.join(STATIC_DIR, 'login.html'), 'text/html');
+    return;
+  }
+  // TeleAgent 云电脑观看页：同源外壳 + iframe，负责让位心跳与关闭恢复保活。
+  if (pathname === '/teleagent-viewer') {
+    serveStatic(res, path.join(STATIC_DIR, 'teleagent-viewer.html'), 'text/html');
+    return;
+  }
+  // 站点图标：浏览器会直接请求根路径下的这些文件，重定向到 static/ 即可长期缓存
+  if (SITE_ICON_PATHS.has(pathname)) {
+    res.writeHead(302, {
+      'Location': '/static/' + pathname.substring(1),
+      'Cache-Control': 'public, max-age=86400'
+    });
+    res.end();
     return;
   }
   if (pathname.startsWith('/static/')) {
@@ -3828,6 +5191,9 @@ function rewardNeedsDesktop(prodId, prodType) {
       if (rel.endsWith('.css')) type = 'text/css; charset=utf-8';
       else if (rel.endsWith('.js')) type = 'application/javascript; charset=utf-8';
       else if (rel.endsWith('.html')) type = 'text/html; charset=utf-8';
+      else if (rel.endsWith('.ico')) type = 'image/x-icon';
+      else if (rel.endsWith('.png')) type = 'image/png';
+      else if (rel.endsWith('.svg')) type = 'image/svg+xml';
       serveStatic(res, file, type);
     } else {
       const targetUrl = 'https://pc.ctyun.cn' + pathname;
@@ -3845,6 +5211,38 @@ function rewardNeedsDesktop(prodId, prodType) {
     }
     const filtered = logs.filter(l => canUserSeeLog(session, l)).slice(-200);
     jsonResponse(res, filtered);
+    return;
+  }
+
+  // 按平台读取磁盘历史日志：低频平台（移动公众 / 云手机 / 咪咕）的日志
+  // 经常被高频平台挤出内存窗口，这里直接从 data/logs 分页回读。
+  if (pathname === '/api/logs/history' && req.method === 'GET') {
+    const session = getSessionFromReq(req, parsedUrl);
+    if (!session) {
+      jsonResponse(res, { error: '未授权：请登录后再操作' }, 401);
+      return;
+    }
+    const allowedPlatforms = new Set(['all', 'ctyun', 'ydpc', 'ecloud', 'cloudphone', 'migu']);
+    const requestedPlatform = String(parsedUrl.searchParams.get('platform') || 'all');
+    const platform = allowedPlatforms.has(requestedPlatform) ? requestedPlatform : 'all';
+    const limit = Math.max(1, Math.min(1000, parseInt(parsedUrl.searchParams.get('limit'), 10) || 300));
+    const before = String(parsedUrl.searchParams.get('before') || '').trim().slice(0, 32);
+    let result;
+    try {
+      result = logPersister.readHistory({ platform, limit, before });
+    } catch (e) {
+      appendLog('System', `读取历史日志失败: ${e.message}`, 'error');
+      jsonResponse(res, { error: '历史日志读取失败' }, 500);
+      return;
+    }
+    const entries = result.entries.filter(entry => canUserSeeLog(session, entry));
+    jsonResponse(res, {
+      entries,
+      hasMore: result.hasMore,
+      oldest: entries.length ? entries[0].timestamp : null,
+      // 用户可见过滤可能删掉一部分条目，游标仍以磁盘扫描结果为准。
+      nextBefore: result.nextBefore || (entries.length ? entries[0].timestamp : null)
+    });
     return;
   }
 
@@ -3915,6 +5313,31 @@ function rewardNeedsDesktop(prodId, prodType) {
   }
 
   // 3. 用户系统 (登录、注册、修改个人密码、当前用户状态)
+
+  // 注册图形验证码下发（公开接口；校验在注册接口内完成，一次性消费）。
+  // 【2026-11-14】恶意批量注册防护：不记录下发日志，避免刷接口制造日志风暴。
+  if (req.method === 'GET' && pathname === '/api/captcha/new') {
+    jsonResponse(res, captchaManager.newSliderCaptcha());
+    return;
+  }
+
+  // 拖动结束即时校验：成功只标记 verified，不消费；注册提交时再一次性消费。
+  if (req.method === 'POST' && pathname === '/api/captcha/slider/verify') {
+    const body = await parseJsonBody(req);
+    const check = captchaManager.checkSliderCaptcha(body.captchaId, body.captchaOffset);
+    if (!check.ok) {
+      jsonResponse(res, {
+        success: false,
+        error: '拼图未对齐，请重试',
+        reason: check.reason,
+        needNewCaptcha: true
+      }, 400);
+      return;
+    }
+    jsonResponse(res, { success: true });
+    return;
+  }
+
   if (req.method === 'POST' && pathname === '/api/auth/login') {
     const body = await parseJsonBody(req);
     const remember = body.remember === true; // "30 天内免登录"勾选 ⇒ 会话落盘 + 前端持久存储
@@ -3941,8 +5364,27 @@ function rewardNeedsDesktop(prodId, prodType) {
 
   if (req.method === 'POST' && pathname === '/api/auth/register') {
     const body = await parseJsonBody(req);
+    // 【2026-11-14】注册强制图形验证码：一次性消费，失败不落日志（防脚本刷接口制造日志风暴）。
+    const isSliderCaptcha = body.captchaOffset !== undefined;
+    const captchaCheck = isSliderCaptcha
+      ? captchaManager.checkSliderCaptcha(body.captchaId, body.captchaOffset)
+      : captchaManager.verifyCaptcha(body.captchaId, body.captchaCode);
+    if (!captchaCheck.ok) {
+      jsonResponse(res, { success: false, error: '滑动验证失败或已过期，请重新拖动滑块完成拼图', needNewCaptcha: true }, 400);
+      return;
+    }
+    // 【2026-11-14】注册频率限制：按 IP / 全局每日上限（只统计注册成功，跨重启不重置）。
+    const clientIp = getClientIp(req);
+    const rateCheck = checkRegisterRateLimit(clientIp);
+    if (!rateCheck.allowed) {
+      appendLog('Auth', `注册被频率限制拒绝 (IP: ${clientIp})：${rateCheck.reason}`, 'warning');
+      jsonResponse(res, { success: false, error: rateCheck.reason, needNewCaptcha: true, rateLimited: true }, 429);
+      return;
+    }
     const result = authManager.register(body.username, body.password);
     if (result.success) {
+      if (isSliderCaptcha) captchaManager.consumeSliderCaptcha(body.captchaId);
+      recordRegisterSuccess(clientIp);
       appendLog('Auth', `新用户 [${body.username}] 注册成功 (默认配额: ${result.user.maxQuota}台)`, 'success');
       jsonResponse(res, result, 201);
     } else {
@@ -4020,14 +5462,17 @@ function rewardNeedsDesktop(prodId, prodType) {
       const accountsCount = appConfig.accounts.filter(a => a.ownerId === session.userId).length;
       jsonResponse(res, {
         isLoggedIn: true,
-        systemTitle: appConfig.settings?.systemTitle || '天翼云/移动云电脑保活签到中心',
+        systemTitle: appConfig.settings?.systemTitle || '天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750',
         systemSubtitle: appConfig.settings?.systemSubtitle || '多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机',
         user: {
           id: user.id,
           username: user.username,
           role: user.role,
           maxQuota: user.maxQuota,
+          maxCloudphoneQuota: user.maxCloudphoneQuota || 0,
+          maxMiguQuota: user.maxMiguQuota || 0,
           avatar: user.avatar || '',
+          membership: membership.getMembershipView(user),
           accountsCount
         }
       });
@@ -4036,8 +5481,7 @@ function rewardNeedsDesktop(prodId, prodType) {
       jsonResponse(res, {
         isLoggedIn: false,
         allowRegistration: appConfig.settings?.allowRegistration === true,
-        defaultQuota: appConfig.settings?.defaultQuota || 2,
-        systemTitle: appConfig.settings?.systemTitle || '天翼云/移动云电脑保活签到中心',
+        systemTitle: appConfig.settings?.systemTitle || '天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750',
         systemSubtitle: appConfig.settings?.systemSubtitle || '多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机'
       });
     }
@@ -4059,6 +5503,51 @@ function rewardNeedsDesktop(prodId, prodType) {
 
     if (req.method === 'GET') {
       jsonResponse(res, authManager.getUsers());
+      return;
+    }
+
+    // 会员等级 / 到期时间设置（VIP 月卡）。
+    // body: { level: 'none'|'vip'|'svip', expiresAt: ISO } 或 { level, extendDays: 30 }
+    if (req.method === 'PUT' && pathname.endsWith('/membership')) {
+      const userId = pathname.split('/')[4];
+      const body = await parseJsonBody(req);
+      const result = authManager.updateUserMembership(userId, body, session.username);
+      if (!result.success) {
+        jsonResponse(res, { error: result.error }, result.error === '用户不存在' ? 404 : 400);
+        return;
+      }
+      const m = result.membership;
+      const expireText = m.permanent ? '永久' : (m.expiresAt || '');
+      appendLog('Admin', `管理员将用户 [${userId}] 的会员等级设为 ${m.level.toUpperCase()}，到期时间 ${expireText}`, 'info');
+      jsonResponse(res, { success: true, membership: m });
+      return;
+    }
+
+    // 咪咕云电脑独立配额：必须排在通用 /quota 之前（/migu-quota 同样包含子串 "/quota"）。
+    if (req.method === 'PUT' && pathname.endsWith('/migu-quota')) {
+      const userId = pathname.split('/')[4];
+      const body = await parseJsonBody(req);
+      const ok = authManager.updateUserMiguQuota(userId, body.maxMiguQuota);
+      if (ok) {
+        appendLog('Admin', `管理员调整了用户 [${userId}] 的咪咕云电脑添加配额为 ${parseInt(body.maxMiguQuota) || 0} 台`, 'info');
+        jsonResponse(res, { success: true });
+      } else {
+        jsonResponse(res, { error: '用户不存在' }, 404);
+      }
+      return;
+    }
+
+    // 移动云手机配额必须优先精确匹配：/cloudphone-quota 同样包含子串 "/quota"。
+    if (req.method === 'PUT' && pathname.endsWith('/cloudphone-quota')) {
+      const userId = pathname.split('/')[4];
+      const body = await parseJsonBody(req);
+      const ok = authManager.updateUserCloudphoneQuota(userId, body.maxCloudphoneQuota);
+      if (ok) {
+        appendLog('Admin', `管理员调整了用户 [${userId}] 的移动云手机添加配额为 ${parseInt(body.maxCloudphoneQuota) || 0} 台`, 'info');
+        jsonResponse(res, { success: true });
+      } else {
+        jsonResponse(res, { error: '用户不存在' }, 404);
+      }
       return;
     }
 
@@ -4108,6 +5597,12 @@ function rewardNeedsDesktop(prodId, prodType) {
   }
 
   // 6. 统计状态
+  // 公共站点统计（登录/游客都可见；只读，不暴露账号数据）
+  if (req.method === 'GET' && pathname === '/api/site-stats') {
+    jsonResponse(res, getSiteStatsSnapshot(req));
+    return;
+  }
+
   if (req.method === 'GET' && pathname === '/api/status') {
     const session = getSessionFromReq(req);
     // 未登录访客不暴露账号统计数据
@@ -4117,6 +5612,7 @@ function rewardNeedsDesktop(prodId, prodType) {
         onlineKeepAlive: 0,
         signedToday: 0,
         currentTime: new Date().toISOString().replace('T', ' ').substring(0, 19),
+        uptimeSeconds: getServiceUptimeTotalSeconds(),
         isGuest: true
       });
       return;
@@ -4136,7 +5632,7 @@ function rewardNeedsDesktop(prodId, prodType) {
 
     for (const a of visibleAccounts) {
       // 严格过滤：移动云电脑 / 移动公众均无积分与任务中心，直接跳过积分统计与明细展示
-      if (a.platform === 'ydpc' || a.platform === 'ecloud') continue;
+      if (a.platform === 'ydpc' || a.platform === 'ecloud' || a.platform === 'cloudphone' || a.platform === 'teleagent') continue;
 
       const client = clientInstances.get(a.id);
       const tasks = client?.metrics?.officialTasks || [];
@@ -4191,6 +5687,7 @@ function rewardNeedsDesktop(prodId, prodType) {
       totalEarnedPoints: totalTodayEarned,
       pointsDetails: pointsDetails,
       currentTime: getBeijingTimeString(),
+      uptimeSeconds: getServiceUptimeTotalSeconds(),
       isGuest: false
     });
     return;
@@ -4225,11 +5722,17 @@ function rewardNeedsDesktop(prodId, prodType) {
         }
       }
 
-      if (acc.features?.keepAlive === false || acc.manualShutdown === true) {
+      // 【2026-10-30】会员闸门必须排在最前：页面刷新会走到这里拉起 worker，
+      // 若只在“添加账号”处拦截，到期用户一刷新就会重新开始保活。
+      const accountAccess = memberGate(acc);
+      if (!accountAccess.allowed) {
+        if (client.workerRunning) client.stopKeepAliveWorker();
+        client.metrics.status = 'offline';
+      } else if (acc.features?.keepAlive === false || acc.manualShutdown === true) {
         client.stopKeepAliveWorker();
         client.metrics.status = 'offline';
         client.metrics.cycleCountdown = client.metrics.keepAliveSeconds || 60;
-      } else if (acc.enabled && acc.features?.keepAlive === true) {
+      } else if (acc.enabled && acc.features?.keepAlive === true && acc.platform !== 'cloudphone') {
         if (!client.workerRunning) {
           client.startKeepAliveWorker();
         }
@@ -4241,6 +5744,114 @@ function rewardNeedsDesktop(prodId, prodType) {
 
     const enriched = userAccounts.map(acc => {
       const client = getClient(acc);
+      if (acc.platform === 'cloudphone') {
+        const { accessKey, secretKey, apiHost, browserStorageState, browserSessionUrl, cloudphonePhoneSessions, ...safeAccount } = acc;
+        const knownPhones = Array.isArray(acc.stats?.cloudphoneKnownPhones) ? acc.stats.cloudphoneKnownPhones : [];
+        const livePhones = Array.isArray(client.metrics?.phones) ? client.metrics.phones : [];
+        const liveMap = new Map(livePhones.map(phone => [String(phone.phoneId), phone]));
+        const probeCoordinator = taskScheduler?.probeCoordinator;
+        let phoneSessions = {};
+        try {
+          phoneSessions = JSON.parse(acc.cloudphonePhoneSessions || '{}') || {};
+        } catch (error) {
+          phoneSessions = {};
+        }
+        const mergePhone = phone => {
+          const live = liveMap.get(String(phone.phoneId)) || {};
+          const session = phoneSessions[String(phone.phoneId)] || {};
+          const phoneProbe = probeCoordinator && isCloudphoneProbeAccount(acc)
+            ? probeCoordinator.getPhoneProbeView(acc, phone.phoneId)
+            : null;
+          // 平台真实开关机状态：优先 prepareProgress（0=运行中，非 0=已关机/过渡），
+          // 浏览器账号没有该字段时回退到 WS/phoneStatus。
+          const powerState = resolveCloudphonePowerState({
+            prepareProgress: phoneProbe ? phoneProbe.prepareProgress : null,
+            wsState: live.wsState || phone.wsState,
+            phoneStatus: live.phoneStatus || phone.phoneStatus || (phoneProbe ? phoneProbe.phoneStatus : '')
+          });
+          return {
+            ...phone,
+            ...live,
+            phoneId: String(phone.phoneId),
+            phoneName: live.phoneName || phone.phoneName || '',
+            platformType: String(live.platformType || phone.platformType || '1'),
+            lockStatus: phone.lockStatus ?? live.lockStatus ?? session.lockStatus ?? 0,
+            // 每台云手机独立的 auth token 只下发“是否已记录/记录时间”，
+            // token 本体只留在服务端加密存储中，绝不进入账号视图。
+            tokenReady: !!session.deviceToken,
+            tokenCapturedAt: Number(session.capturedAt) || null,
+            powerState,
+            probe: phoneProbe
+          };
+        };
+        const phones = knownPhones.length ? knownPhones.map(mergePhone) : livePhones.map(mergePhone);
+        const probeView = probeCoordinator && isCloudphoneProbeAccount(acc)
+          ? probeCoordinator.getAccountView(acc)
+          : null;
+        const nativeMode = acc.nativeKeepAlive === true;
+        return {
+          ...safeAccount,
+          platform: 'cloudphone',
+          lifecycleMode: nativeMode ? 'native' : (isCloudphoneProbeAccount(acc) ? 'probe' : 'continuous'),
+          nativeKeepAlive: nativeMode,
+          source: client.metrics?.source || (nativeMode ? 'native' : 'browser'),
+          probe: probeView,
+          // 生效中的重进间隔（秒）；未设置账号级值时为环境默认。
+          reentryIntervalSec: probeView ? probeView.intervalSec : null,
+          // 原始配置值：null 表示“继承默认”，供前端下拉框正确回显。
+          configuredReentryIntervalSec: acc.reentryIntervalSec === undefined ? null : acc.reentryIntervalSec,
+          // 原生保活只需要 storageState（nToken/cookie），恢复地址不是必需。
+          hasSavedSession: nativeMode
+            ? !!browserStorageState
+            : !!(browserStorageState && browserSessionUrl),
+          sessionState: client.metrics?.sessionState || 'stopped',
+          sessionMessage: client.metrics?.sessionMessage
+            || (nativeMode ? '原生 API 保活待命' : '浏览器会话尚未启动'),
+          lastSocketActivity: client.metrics?.lastSocketActivity || null,
+          sliderState: client.metrics?.sliderState || 'idle',
+          sliderMessage: client.metrics?.sliderMessage || '',
+          phoneId: client.metrics?.phoneId || acc.browserPhoneId || '',
+          phoneStatus: client.metrics?.phoneStatus || acc.browserPhoneStatus || 'unknown',
+          sessionCheckIntervalSec: client.metrics?.sessionCheckIntervalSec || acc.sessionCheckIntervalSec || 3600,
+          // 原始配置值：0/null 表示“继承默认”，供前端下拉框正确回显。
+          configuredSessionCheckIntervalSec: acc.sessionCheckIntervalSec || 0,
+          keepaliveMode: client.metrics?.keepaliveMode || 'auto',
+          rotationNextAt: client.metrics?.rotationNextAt || 0,
+          rotationPaused: client.metrics?.rotationPaused === true,
+          rotationDwellSec: client.metrics?.rotationDwellSec || acc.rotationDwellSec || 120,
+          configuredRotationDwellSec: acc.rotationDwellSec || 0,
+          independentReentrySec: client.metrics?.independentReentrySec ?? (acc.independentReentrySec === 0 ? 0 : 600),
+          configuredIndependentReentrySec: acc.independentReentrySec === undefined ? null : acc.independentReentrySec,
+          phones: client.metrics?.phones && client.metrics.phones.length
+            ? client.metrics.phones.map(mergePhone)
+            : phones,
+          probes: acc.stats?.cloudphoneProbes || {},
+          phonesUpdatedAt: client.metrics?.phonesUpdatedAt || null,
+          activePhoneId: client.metrics?.phoneId || acc.browserPhoneId || '',
+          hasStorageState: !!acc.browserStorageState,
+          headfulViewer: typeof client.getHeadfulViewerStatus === 'function'
+            ? client.getHeadfulViewerStatus()
+            : null,
+          vncPort: CLOUDPHONE_VNC_PORT,
+          vncUrl: buildAccountVncUrl(acc),
+          vncToken: acc.id,
+          liveMetrics: client.metrics
+        };
+      }
+      if (acc.platform === 'teleagent') {
+        // TeleAgent：operationToken 属于凭据，序列化只给状态，绝不回传密文/明文。
+        const { operationTokenEnc, passwordEnc, ...safeAccount } = acc;
+        const status = client.metrics || {};
+        return {
+          ...safeAccount,
+          platform: 'teleagent',
+          hasToken: !!operationTokenEnc,
+          hasPassword: !!passwordEnc,
+          sessionExpired: status.status === 'auth_required',
+          desktops: client.metrics?.desktops || acc.desktops || safeAccount.desktops || [],
+          liveMetrics: status
+        };
+      }
       if (acc.platform === 'ecloud') {
         // 移动公众：逐台**序列化时现算**保活视图（倒计时/最近动作必须现算才新鲜），
         // 因此不落盘、不缓存；计算异常时静默回落到原始字段。
@@ -4284,6 +5895,22 @@ function rewardNeedsDesktop(prodId, prodType) {
           liveMetrics: client.metrics
         };
       }
+      if (acc.platform === 'migu') {
+        // 咪咕：会话 token/join 帧属于敏感运行态，序列化时只给状态，不给原文。
+        const { miguSession, browserStorageState, password, ...safeAccount } = acc;
+        const status = typeof client.getStatus === 'function' ? client.getStatus() : {};
+        return {
+          ...safeAccount,
+          platform: 'migu',
+          hasSavedSession: !!(miguSession || browserStorageState),
+          hasStorageState: !!browserStorageState,
+          vncPort: CLOUDPHONE_VNC_PORT,
+          vncUrl: buildAccountVncUrl(acc),
+          vncToken: acc.id,
+          ...status,
+          liveMetrics: status
+        };
+      }
       const ctyunDesktops = ((client.desktopsCache && client.desktopsCache.length > 0) ? client.desktopsCache : (acc.desktops || [])).map(d => {
         const spec = CtYunClient.extractDesktopSpecs(d, d.flavorName || '公众版');
         return {
@@ -4303,6 +5930,19 @@ function rewardNeedsDesktop(prodId, prodType) {
         liveMetrics: client.metrics
       };
     });
+
+    // 逐账号附带会员准入结果：前端据此置灰/标注，服务端仍是唯一权威。
+    const accessById = new Map((userAccounts || []).map(a => [a.id, memberGate(a)]));
+    for (const item of enriched) {
+      const gate = accessById.get(item.id);
+      item.access = gate ? { allowed: gate.allowed, reason: gate.reason || '', required: gate.required || null } : { allowed: true, reason: '' };
+      // 冻结账号不暴露远程桌面入口，避免前端渲染出可点击但必然失败的链接。
+      if (item.access.allowed === false) {
+        item.vncUrl = '';
+        item.vncToken = '';
+      }
+    }
+
     jsonResponse(res, enriched);
     return;
   }
@@ -4399,9 +6039,12 @@ function rewardNeedsDesktop(prodId, prodType) {
 
     const currentOwnerId = session.userId;
     const currentUser = authManager.getUserById(currentOwnerId);
+    // 【2026-10-30】会员等级必须覆盖该平台，且优先于配额检查返回明确原因。
+    if (currentUser && rejectIfPlatformUnavailable(res, currentUser, 'ydpc')) return;
     if (currentUser && currentUser.role !== 'admin') {
-      const currentOwned = appConfig.accounts.filter(a => a.ownerId === currentOwnerId).length;
-      const userMax = currentUser.maxQuota || 2;
+      // 【2026-10-27】云电脑配额只统计云电脑账号；移动云手机、咪咕云电脑各由独立配额控制。
+      const currentOwned = appConfig.accounts.filter(a => a.ownerId === currentOwnerId && a.platform !== 'cloudphone' && a.platform !== 'migu').length;
+      const userMax = currentUser.maxQuota || 0;
       if (currentOwned >= userMax) {
         jsonResponse(res, {
           error: `已达到云电脑添加配额上限（当前配额: ${userMax}台），无法继续添加！请联系管理员提高配额。`
@@ -4479,6 +6122,1503 @@ function rewardNeedsDesktop(prodId, prodType) {
     return;
   }
 
+  // 移动云云手机 C 端网页会话：账号只保存备注，不保存登录凭据或临时会话链接。
+  if (req.method === 'POST' && pathname === '/api/accounts/cloudphone/add') {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录后再添加云手机' }, 401); return; }
+
+    const currentOwnerId = session.userId;
+    const currentUser = authManager.getUserById(currentOwnerId);
+
+    // 【2026-10-30】移动云手机属于 SVIP 平台。
+    if (currentUser && rejectIfPlatformUnavailable(res, currentUser, 'cloudphone')) return;
+
+    const body = await parseJsonBody(req);
+    const name = String(body.name || '').trim();
+    const phone = String(body.user || body.phone || '').trim();
+    if (!name) {
+      jsonResponse(res, { error: '请填写云手机账号备注' }, 400);
+      return;
+    }
+    if (!/^1\d{10}$/.test(phone)) {
+      jsonResponse(res, { error: '请填写正确的 11 位手机号' }, 400);
+      return;
+    }
+
+    // 同名且尚未完成登录的账号直接复用：上一次发码/登录失败后重试不报“已存在”，
+    // 也不会重复占用配额。已完成登录的同名账号仍需先删除或改用「重新登录」。
+    const sameName = appConfig.accounts.find(a =>
+      a.platform === 'cloudphone' && a.ownerId === currentOwnerId && a.name === name
+    );
+    if (sameName) {
+      if (sameName.browserStorageState) {
+        jsonResponse(res, { error: `云手机会话 ${name} 已存在` }, 400);
+        return;
+      }
+      sameName.user = phone;
+      sameName.nativeKeepAlive = false;
+      saveConfig(appConfig);
+      appendLog('CLOUDPHONE', `[${name}] 复用未完成登录的账号，继续短信验证码登录`, 'info', name, 'cloudphone');
+      jsonResponse(res, { success: true, account: sameName, reused: true }, 200);
+      return;
+    }
+
+    // 【2026-10-22 修订】移动云手机配额对**所有角色**生效（含超级管理员）：
+    // 配额设为 0 时任何账号都不得再添加；只有云电脑配额保留管理员豁免。
+    if (currentUser) {
+      const currentCloudphoneOwned = appConfig.accounts.filter(a => a.ownerId === currentOwnerId && a.platform === 'cloudphone').length;
+      const cloudphoneQuota = currentUser.maxCloudphoneQuota || 0;
+      if (currentCloudphoneOwned >= cloudphoneQuota) {
+        jsonResponse(res, { error: `已达到移动云手机添加配额上限（当前配额: ${cloudphoneQuota} 台），无法继续添加！请超级管理员提高配额。` }, 400);
+        return;
+      }
+    }
+
+    const newAccount = {
+      id: 'cp_' + crypto.randomUUID().substring(0, 8),
+      platform: 'cloudphone',
+      ownerId: currentOwnerId,
+      name,
+      user: phone,
+      enabled: true,
+      features: { keepAlive: true },
+      // 新账号默认走浏览器 H5 巡检（进入云机内部才算成功）；需要原生保活的
+      // 账号可在卡片上单独打开 nativeKeepAlive。
+      nativeKeepAlive: false,
+      stats: { keepAliveStatus: 'offline' },
+      sessionCheckIntervalSec: 3600,
+      createdAt: new Date().toISOString()
+    };
+
+    const client = new CloudPhoneClient(newAccount, {
+      appendLog,
+      saveConfig: () => saveConfig(appConfig),
+      // 是否走 hourly 定时重进由账号白名单决定；未命中时保持 continuous。
+      probeLifecycle: isCloudphoneProbeAccount(newAccount)
+    });
+    appConfig.accounts.push(newAccount);
+    clientInstances.set(newAccount.id, client);
+    saveConfig(appConfig);
+    // 与咪咕云电脑一致：账号建好后由面板表单提交手机号/验证码，
+    // 浏览器在后台无头运行，不再让用户跳转到可见浏览器里登录。
+    appendLog('CLOUDPHONE', `[${name}] 账号已创建，请在面板输入短信验证码完成登录`, 'info', name, 'cloudphone');
+    jsonResponse(res, { success: true, account: newAccount }, 201);
+    return;
+  }
+
+  // 咪咕快游云电脑：手机号只做账号标识；登录由浏览器完成，Node 只托管会话与心跳。
+  if (req.method === 'POST' && pathname === '/api/accounts/migu/add') {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录后再添加咪咕账号' }, 401); return; }
+
+    const currentOwnerId = session.userId;
+    // 【2026-10-27】咪咕云电脑独立配额：只统计 migu 账号，默认 0 台。
+    // 与移动云手机一致，配额对所有角色生效（显式设为 0 时超级管理员也不能再加）。
+    const currentUser = authManager.getUserById(currentOwnerId);
+    // 【2026-10-30】咪咕云电脑属于 SVIP 平台。
+    if (currentUser && rejectIfPlatformUnavailable(res, currentUser, 'migu')) return;
+    if (currentUser) {
+      const miguOwned = appConfig.accounts.filter(a => a.ownerId === currentOwnerId && a.platform === 'migu').length;
+      const miguQuota = currentUser.maxMiguQuota || 0;
+      if (miguOwned >= miguQuota) {
+        jsonResponse(res, {
+          error: `已达到咪咕云电脑添加配额上限（当前配额: ${miguQuota} 台），无法继续添加！请超级管理员提高配额。`
+        }, 400);
+        return;
+      }
+    }
+
+    const body = await parseJsonBody(req);
+    const name = String(body.name || '').trim();
+    const user = String(body.user || '').trim();
+    if (!name || !user) {
+      jsonResponse(res, { error: '请填写咪咕账号备注和手机号' }, 400);
+      return;
+    }
+    if (appConfig.accounts.some(a => a.platform === 'migu' && a.ownerId === currentOwnerId && (a.name === name || a.user === user))) {
+      jsonResponse(res, { error: `咪咕账号 ${name} 已存在` }, 400);
+      return;
+    }
+
+    const newAccount = {
+      id: 'mg_' + crypto.randomUUID().substring(0, 8),
+      platform: 'migu',
+      ownerId: currentOwnerId,
+      name,
+      user,
+      password: String(body.password || ''),
+      enabled: true,
+      features: { keepAlive: true },
+      miguSession: null,
+      browserStorageState: '',
+      stats: { keepAliveStatus: 'offline' },
+      createdAt: new Date().toISOString()
+    };
+
+    appConfig.accounts.push(newAccount);
+    saveConfig(appConfig);
+
+    const client = getClient(newAccount);
+    // 不在此处拉起浏览器：前端立即打开面板内登录弹窗（扫码 / 手机密码）。
+    appendLog('MIGU', `[${name}] 已创建咪咕账号，请在面板内完成扫码或手机密码登录`, 'info', name, 'migu');
+    jsonResponse(res, {
+      success: true,
+      account: { ...newAccount, password: undefined, miguSession: undefined, browserStorageState: undefined }
+    }, 201);
+    return;
+  }
+
+  if (req.method === 'GET' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/status$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/status$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    jsonResponse(res, { success: true, status: typeof client.getStatus === 'function' ? client.getStatus() : {} });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/relaunch$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/relaunch$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    client.relaunch();
+    appendLog('MIGU', `[${account.name}] 已请求重新登录咪咕，请完成扫码或手机密码登录`, 'info', account.name, 'migu');
+    jsonResponse(res, { success: true, message: '请完成扫码或手机密码登录' });
+    return;
+  }
+
+  // 咪咕面板内登录：扫码 / 手机密码，不跳转浏览器。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/start$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/start$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    try {
+      const client = getClient(account);
+      await client.startLogin();
+      jsonResponse(res, { success: true, login: client.getLoginStatus() });
+    } catch (error) {
+      jsonResponse(res, { error: '打开咪咕登录失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/qr$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/qr$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    try {
+      const client = getClient(account);
+      // 默认复用当前有效二维码；只有用户点「刷新二维码」才重新生成，
+      // 避免并发刷新把界面上正在展示的那张二维码换成已销毁的 iframe。
+      const body = await parseJsonBody(req);
+      const qr = await client.startQrLogin(body && body.refresh === true);
+      jsonResponse(res, { success: true, qrcUrl: qr.qrcUrl, login: client.getLoginStatus() });
+    } catch (error) {
+      jsonResponse(res, { error: '生成二维码失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  if (req.method === 'GET' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/qr\/status$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/qr\/status$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    try {
+      const client = getClient(account);
+      const qrStatus = await client.pollQrLogin();
+      jsonResponse(res, { success: true, qr: qrStatus, login: client.getLoginStatus() });
+    } catch (error) {
+      jsonResponse(res, { error: '查询扫码状态失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/password$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/password$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const phone = String(body.phone || '').trim();
+    const password = String(body.password || '');
+    const captcha = String(body.captcha || '').trim();
+    if (!phone || !password) {
+      jsonResponse(res, { error: '手机号和密码不能为空' }, 400);
+      return;
+    }
+    try {
+      const client = getClient(account);
+      const result = await client.passwordLogin(phone, password, captcha);
+      jsonResponse(res, { success: true, result, login: client.getLoginStatus() });
+    } catch (error) {
+      jsonResponse(res, { error: '手机密码登录失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  // 咪咕短信验证码登录：发送验证码 / 提交验证码，均由面板内登录页完成。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/sms\/send$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/sms\/send$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const phone = String(body.phone || '').trim();
+    const captcha = String(body.captcha || '').trim();
+    if (!phone) {
+      jsonResponse(res, { error: '请填写手机号' }, 400);
+      return;
+    }
+    try {
+      const client = getClient(account);
+      const result = await client.sendSmsCode(phone, captcha);
+      jsonResponse(res, { success: true, result, login: client.getLoginStatus() });
+    } catch (error) {
+      jsonResponse(res, { error: '发送验证码失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/sms$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/sms$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const phone = String(body.phone || '').trim();
+    const code = String(body.code || '').trim();
+    const captcha = String(body.captcha || '').trim();
+    if (!phone || !code) {
+      jsonResponse(res, { error: '手机号和短信验证码不能为空' }, 400);
+      return;
+    }
+    try {
+      const client = getClient(account);
+      const result = await client.smsLogin(phone, code, captcha);
+      jsonResponse(res, { success: true, result, login: client.getLoginStatus() });
+    } catch (error) {
+      jsonResponse(res, { error: '短信登录失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  if (req.method === 'GET' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/status$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/status$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    jsonResponse(res, { success: true, ...client.getLoginStatus() });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/stop$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/login\/stop$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    await client.stopLogin();
+    jsonResponse(res, { success: true });
+    return;
+  }
+
+  // 咪咕实时画面：打开一个保持不关的 Playwright 浏览器；抓到 join 后由页面维持会话。
+  // 咪咕云电脑 noVNC：按需启动 x11vnc，再返回账号独立 noVNC 链接。
+  // 只连接已经存在的有头浏览器窗口，绝不调用 startViewer()，因此不会新建会话。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/vnc\/open$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/vnc\/open$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    try {
+      const client = getClient(account);
+      viewerLastAccess.set(account.id, Date.now());
+      const assignment = await vncManager.ensure(account.id);
+      const viewer = typeof client.getViewerStatus === 'function' ? client.getViewerStatus() : {};
+      const viewerActive = viewer.active === true;
+      jsonResponse(res, {
+        success: true,
+        url: buildAccountVncUrl(account),
+        display: assignment.display,
+        viewerActive,
+        message: viewerActive
+          ? ''
+          : '常驻画面未运行，noVNC 可能显示空白；重新登录会新建会话并可能重置桌面'
+      });
+      appendLog(
+        'MIGU',
+        `[${account.name}] 已按需启动 noVNC 显示 ${assignment.display}（画面${viewerActive ? '在线' : '未运行'}）`,
+        'info',
+        account.name,
+        'migu'
+      );
+    } catch (error) {
+      jsonResponse(res, { error: '启动 noVNC 失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/viewer\/start$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/viewer\/start$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    viewerLastAccess.set(account.id, Date.now());
+    // 等待登录/进入最多 4 分钟，不能阻塞 HTTP；状态由卡片轮询。
+    client.startViewer().catch((err) => {
+      appendLog('MIGU', `[${account.name}] 打开实时画面失败：${err.message}`, 'error', account.name, 'migu');
+    });
+    const mode = (CLOUDPHONE_VNC_URL || CLOUDPHONE_VNC_PORT) ? 'novnc' : 'window';
+    jsonResponse(res, {
+      success: true,
+      mode,
+      vncPort: CLOUDPHONE_VNC_PORT,
+      vncUrl: buildAccountVncUrl(account),
+      vncToken: account.id,
+      message: mode === 'window'
+        ? '正在服务器本机打开画面窗口；如看不到窗口，请确认控制台与浏览器在同一台机器'
+        : '正在打开画面浏览器，请通过 noVNC 查看'
+    });
+    return;
+  }
+
+  // 显式结束咪咕会话（危险操作：会结束常驻画面/原生链，平台可能清空云电脑数据）。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/session\/stop$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/session\/stop$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    await client.stopSession();
+    appendLog('MIGU', `[${account.name}] 已显式结束会话（云电脑数据可能被清空）`, 'warning', account.name, 'migu');
+    jsonResponse(res, { success: true });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/viewer\/stop$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/viewer\/stop$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    await client.stopViewer();
+    appendLog('MIGU', `[${account.name}] 已关闭实时画面，恢复原生心跳`, 'info', account.name, 'migu');
+    jsonResponse(res, { success: true });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/viewer\/status$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/viewer\/status$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    jsonResponse(res, {
+      success: true,
+      viewer: typeof client.getViewerStatus === 'function' ? client.getViewerStatus() : { active: false }
+    });
+    return;
+  }
+
+  // 咪咕内置查看器：JPEG 帧（登录页和云电脑画面都可看）。
+  if (req.method === 'GET' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/screen$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/screen$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    viewerLastAccess.set(account.id, Date.now());
+    try {
+      const shot = await getClient(account).requestScreenshot();
+      const buffer = Buffer.from(shot.data || '', 'base64');
+      if (!buffer.length) throw new Error('截图数据为空');
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        'Pragma': 'no-cache',
+        'Content-Length': buffer.length,
+        'X-Image-Width': String(shot.width || 1400),
+        'X-Image-Height': String(shot.height || 900)
+      });
+      res.end(buffer);
+    } catch (error) {
+      jsonResponse(res, { error: '获取咪咕画面失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  // 咪咕内置查看器：点击/滑动/文本/按键。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/input$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/migu\/input$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'migu');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    viewerLastAccess.set(account.id, Date.now());
+    const body = await parseJsonBody(req);
+    const client = getClient(account);
+    try {
+      if (body.text !== undefined) {
+        const text = typeof body.text === 'string' ? body.text : '';
+        if (!text) { jsonResponse(res, { error: '输入文本不能为空' }, 400); return; }
+        if (text.length > 500) { jsonResponse(res, { error: '输入文本过长' }, 400); return; }
+        await client.sendText(text);
+        jsonResponse(res, { success: true });
+        return;
+      }
+      if (body.key !== undefined) {
+        const key = typeof body.key === 'string' ? body.key.trim() : '';
+        const allowed = new Set([
+          'Enter', 'Backspace', 'Tab', 'Escape', 'Delete',
+          'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+          'Home', 'End', 'PageUp', 'PageDown', ' '
+        ]);
+        if (!allowed.has(key)) { jsonResponse(res, { error: '不支持的按键' }, 400); return; }
+        await client.sendKey(key);
+        jsonResponse(res, { success: true });
+        return;
+      }
+      const x1 = Number(body.x1);
+      const y1 = Number(body.y1);
+      const x2 = Number(body.x2);
+      const y2 = Number(body.y2);
+      if (Number.isFinite(x1) && Number.isFinite(y1) && Number.isFinite(x2) && Number.isFinite(y2)) {
+        const durationMs = Math.max(60, Math.min(1500, parseInt(body.durationMs, 10) || 300));
+        await client.sendSwipe(
+          Math.max(0, Math.round(x1)),
+          Math.max(0, Math.round(y1)),
+          Math.max(0, Math.round(x2)),
+          Math.max(0, Math.round(y2)),
+          durationMs
+        );
+      } else {
+        const x = Number(body.x);
+        const y = Number(body.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          jsonResponse(res, { error: '坐标无效' }, 400);
+          return;
+        }
+        await client.sendClick(Math.max(0, Math.round(x)), Math.max(0, Math.round(y)));
+      }
+      jsonResponse(res, { success: true });
+    } catch (error) {
+      jsonResponse(res, { error: '发送操作失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  // 移动云手机面板内短信登录：与咪咕云电脑一致，不跳转浏览器。
+  // 账号建好后由这里启动无头登录 worker，用户在控制台表单里输入手机号和验证码；
+  // 站点弹出安全验证滑块时由 Python 侧车自动完成。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/login\/start$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/login\/start$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const phone = String(body.phone || account.user || '').trim();
+    if (!/^1\d{10}$/.test(phone)) {
+      jsonResponse(res, { error: '请填写正确的 11 位手机号' }, 400);
+      return;
+    }
+    if (account.user !== phone) {
+      account.user = phone;
+      saveConfig(appConfig);
+    }
+    const client = getClient(account);
+    // 有头查看占用同一个账号 worker 时先关闭，避免与登录会话并发。
+    const activeViewer = typeof client.getHeadfulViewerStatus === 'function'
+      ? client.getHeadfulViewerStatus()
+      : null;
+    if (activeViewer && activeViewer.active) {
+      await client.stopHeadfulViewer({ force: true, reason: 'panel-login', restartHeadless: false }).catch(() => {});
+    }
+    // 已经处于面板登录会话时直接复用：重复点「获取验证码/登录」不能反复重启浏览器，
+    // 否则页面重载会丢失已下发的验证码与滑块进度。
+    const reusePanelLogin = client.workerRunning === true && client.panelLogin === true;
+    if (!reusePanelLogin) {
+      client.startKeepAliveWorker({
+        interactiveLogin: true,
+        panelLogin: true,
+        forceRestart: true,
+        mode: isCloudphoneProbeAccount(account) ? 'login' : 'keepalive'
+      });
+    }
+    try {
+      // worker_ready 之后才能接收 sms_send / sms_login 指令。
+      await client.waitForWorkerReady(90000);
+    } catch (error) {
+      jsonResponse(res, { error: '短信登录页启动失败：' + error.message }, 503);
+      return;
+    }
+    jsonResponse(res, { success: true, login: client.getLoginStatus() });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/login\/sms\/send$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/login\/sms\/send$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const phone = String(body.phone || account.user || '').trim();
+    if (!/^1\d{10}$/.test(phone)) {
+      jsonResponse(res, { error: '请填写正确的 11 位手机号' }, 400);
+      return;
+    }
+    const client = getClient(account);
+    if (!client.workerRunning) {
+      jsonResponse(res, { error: '短信登录会话未启动，请先点击“保存并发送验证码”' }, 409);
+      return;
+    }
+    try {
+      const result = await client.sendLoginSmsCode(phone);
+      if (account.user !== phone) {
+        account.user = phone;
+        saveConfig(appConfig);
+      }
+      const ok = result && result.ok === true;
+      appendLog(
+        'CLOUDPHONE',
+        `[${account.name || account.user}] 面板发送验证码${ok ? '成功' : '失败'}${ok ? '' : '：' + ((result && result.message) || '')}`,
+        ok ? 'info' : 'warning',
+        account.name,
+        'cloudphone'
+      );
+      jsonResponse(res, {
+        success: ok,
+        message: (result && result.message) || '',
+        login: client.getLoginStatus()
+      }, ok ? 200 : 502);
+    } catch (error) {
+      jsonResponse(res, { error: '发送验证码失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/login\/sms$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/login\/sms$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const phone = String(body.phone || account.user || '').trim();
+    const code = String(body.code || '').trim();
+    if (!/^1\d{10}$/.test(phone)) {
+      jsonResponse(res, { error: '请填写正确的 11 位手机号' }, 400);
+      return;
+    }
+    if (!code) {
+      jsonResponse(res, { error: '请填写短信验证码' }, 400);
+      return;
+    }
+    const client = getClient(account);
+    if (!client.workerRunning) {
+      jsonResponse(res, { error: '短信登录会话未启动，请重新获取验证码' }, 409);
+      return;
+    }
+    try {
+      const result = await client.submitLoginSmsCode(phone, code);
+      if (account.user !== phone) {
+        account.user = phone;
+        saveConfig(appConfig);
+      }
+      const ok = result && result.ok === true;
+      // 原生保活账号登录成功后立即解除 session_expired 阻断并排一次探针。
+      if (ok && account.nativeKeepAlive === true) {
+        handleCloudphoneAuthRefreshed(account.id);
+      }
+      appendLog(
+        'CLOUDPHONE',
+        `[${account.name || account.user}] 短信登录提交${ok ? '成功' : '失败'}${ok ? '' : '：' + ((result && result.message) || '')}`,
+        ok ? 'info' : 'warning',
+        account.name,
+        'cloudphone'
+      );
+      jsonResponse(res, {
+        success: ok,
+        message: (result && result.message) || '',
+        loggedIn: !!(result && result.loggedIn),
+        login: client.getLoginStatus()
+      }, ok ? 200 : 502);
+    } catch (error) {
+      jsonResponse(res, { error: '短信登录失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  if (req.method === 'GET' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/login\/status$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/login\/status$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    const login = client.getLoginStatus();
+    // 新账号只有登录成功并进入云手机后才写入 storageState + 会话地址；
+    // 会话已经进入实例/WS 时也算成功，避免保存动作稍慢导致面板一直等待。
+    const loggedIn = (account.nativeKeepAlive === true && !!account.browserStorageState)
+      || !!(account.browserStorageState && account.browserSessionUrl)
+      || ['websocket_active', 'websocket_idle', 'instance_ready', 'native_ready'].includes(login.sessionState);
+    jsonResponse(res, { success: true, loggedIn, ...login });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/start$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/start$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    if (!account.enabled || account.features?.keepAlive === false) {
+      jsonResponse(res, { error: '请先启用账号及账号级保活开关，再启动浏览器会话' }, 400);
+      return;
+    }
+    const client = getClient(account);
+    const activeViewer = typeof client.getHeadfulViewerStatus === 'function'
+      ? client.getHeadfulViewerStatus()
+      : null;
+    if (activeViewer && (activeViewer.active || activeViewer.starting)) {
+      jsonResponse(res, { error: '有头查看窗口进行中，请先关闭查看窗口', code: 'HEADFUL_VIEWER_ACTIVE' }, 409);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    if (isCloudphoneProbeAccount(account)) {
+      try {
+        const viewer = await taskScheduler.openCloudphoneViewer(account.id, {
+          phoneId: body.phoneId || account.browserPhoneId || '',
+          mode: body.interactiveLogin === true ? 'login' : 'viewer',
+          sessionId: body.sessionId || ''
+        });
+        jsonResponse(res, {
+          success: true,
+          sessionId: viewer?.sessionId || '',
+          expiresAt: viewer?.expiresAt || 0,
+          message: '临时浏览器会话启动请求已发送'
+        });
+      } catch (error) {
+        jsonResponse(res, { error: error.message || '启动临时浏览器会话失败' }, 503);
+      }
+      return;
+    }
+    const interactive = body.interactiveLogin === true;
+    let display = '';
+    if (interactive) {
+      const vnc = await vncManager.ensure(account.id).catch(() => null);
+      display = vnc ? vnc.display : '';
+    }
+    client.startKeepAliveWorker({
+      interactiveLogin: interactive,
+      forceRestart: body.forceRestart === true,
+      display
+    });
+    jsonResponse(res, { success: true, message: '浏览器会话启动请求已发送' });
+    return;
+  }
+
+  // 移动云手机：有头查看（账号独立 Xvfb + kiosk Chromium），noVNC 只显示云手机画面。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/headful\/start$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/headful\/start$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    if (account.enabled === false) {
+      jsonResponse(res, { error: '账号已停用', code: 'ACCOUNT_DISABLED' }, 400);
+      return;
+    }
+    if (isCloudphoneProbeAccount(account)) {
+      // 每小时重进账号的 worker 由巡检协调器独占，直接开有头浏览器会和巡检互相抢占。
+      // 按需查看统一走 /cloudphone/viewer/start + /cloudphone/screen 的 JPEG 通道。
+      jsonResponse(res, {
+        error: '该账号为定时重进模式，请使用「查看画面」按需调取画面',
+        code: 'PROBE_MODE_USE_INLINE_VIEWER'
+      }, 400);
+      return;
+    }
+    const vncUrl = buildHeadfulVncUrl(account);
+    if (!vncUrl) {
+      jsonResponse(res, { error: '未配置 noVNC 公网入口，无法打开查看窗口', code: 'NOVNC_NOT_CONFIGURED' }, 503);
+      return;
+    }
+    const client = getClient(account);
+    const body = await parseJsonBody(req);
+    const phoneId = String(body.phoneId || account.browserPhoneId || client.metrics?.phoneId || '').trim();
+    if (!phoneId) {
+      jsonResponse(res, { error: '请先选择要查看的云手机', code: 'PHONE_REQUIRED' }, 400);
+      return;
+    }
+    const knownPhones = Array.isArray(client.metrics?.phones) ? client.metrics.phones : [];
+    if (knownPhones.length > 0 && !knownPhones.some(item => String(item.phoneId || '') === phoneId)) {
+      jsonResponse(res, { error: '云手机不存在或已被移除', code: 'PHONE_NOT_FOUND' }, 400);
+      return;
+    }
+    const viewerStatus = typeof client.getHeadfulViewerStatus === 'function'
+      ? client.getHeadfulViewerStatus()
+      : null;
+    if (viewerStatus && (viewerStatus.active || viewerStatus.starting)) {
+      if (body.takeover !== true) {
+        jsonResponse(res, { error: '该账号已有进行中的查看窗口', code: 'VIEWER_ALREADY_ACTIVE', status: viewerStatus }, 409);
+        return;
+      }
+      // 接管后马上用同一块显示重新打开，不能在这里释放，否则要重建 Xvfb。
+      await client.stopHeadfulViewer({ force: true, reason: 'takeover', restartHeadless: false, releaseDisplay: false }).catch(() => {});
+    }
+    // 必须使用账号自己的显示；失败时拒绝，绝不回退到共享的 :99。
+    const vnc = await vncManager.ensure(account.id).catch(() => null);
+    if (!vnc || !vnc.display) {
+      jsonResponse(res, { error: '账号独立显示分配失败', code: 'DISPLAY_UNAVAILABLE' }, 503);
+      return;
+    }
+    try {
+      const started = await client.startHeadfulViewer({
+        display: vnc.display,
+        phoneId,
+        platformType: body.platformType || '1',
+        sessionId: crypto.randomUUID()
+      });
+      jsonResponse(res, {
+        success: true,
+        sessionId: started.sessionId,
+        vncUrl,
+        vncToken: account.id,
+        phoneId: started.phoneId,
+        display: started.display,
+        expiresAt: started.expiresAt,
+        maxExpiresAt: started.maxExpiresAt
+      });
+    } catch (error) {
+      const errorCode = error.code || 'VIEWER_START_FAILED';
+      const statusCode = ['LOGIN_REQUIRED', 'PHONE_REQUIRED', 'PHONE_NOT_FOUND', 'ACCOUNT_DISABLED'].includes(errorCode)
+        ? 400
+        : (['VIEWER_ALREADY_ACTIVE', 'VIEWER_START_IN_PROGRESS', 'LOGIN_IN_PROGRESS'].includes(errorCode) ? 409 : 503);
+      jsonResponse(res, { error: error.message || '查看窗口启动失败', code: errorCode }, statusCode);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/headful\/heartbeat$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/headful\/heartbeat$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    const body = await parseJsonBody(req);
+    const expiresAt = typeof client.touchHeadfulViewer === 'function'
+      ? client.touchHeadfulViewer(body.sessionId)
+      : 0;
+    if (expiresAt === -1) {
+      jsonResponse(res, { error: '查看窗口已达最长时限，已自动结束', code: 'VIEWER_EXPIRED' }, 409);
+      return;
+    }
+    if (!expiresAt) {
+      jsonResponse(res, { error: '查看窗口未启动或已结束', code: 'VIEWER_NOT_STARTED' }, 409);
+      return;
+    }
+    jsonResponse(res, { success: true, expiresAt });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/headful\/stop$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/headful\/stop$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    const body = await parseJsonBody(req);
+    const result = await client.stopHeadfulViewer({
+      sessionId: body.sessionId || '',
+      force: body.force === true,
+      reason: body.reason || 'manual',
+      restartHeadless: body.restartHeadless !== false
+    });
+    if (!result.stopped && result.code === 'SESSION_MISMATCH') {
+      jsonResponse(res, { error: '查看会话不匹配', code: 'SESSION_MISMATCH' }, 409);
+      return;
+    }
+    jsonResponse(res, {
+      success: true,
+      stopped: result.stopped === true,
+      restartedHeadless: result.restartedHeadless === true
+    });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/headful\/status$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/headful\/status$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const client = getClient(account);
+    const headfulViewer = typeof client.getHeadfulViewerStatus === 'function'
+      ? client.getHeadfulViewerStatus()
+      : { active: false, starting: false };
+    jsonResponse(res, { success: true, ...headfulViewer });
+    return;
+  }
+
+  // 移动云手机：浏览器内实时查看画面（JPEG 帧）与点击操作。
+  if (req.method === 'GET' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/screen$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/screen$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    try {
+      const requestUrl = new URL(req.url, 'http://localhost');
+      const phoneId = String(requestUrl.searchParams.get('phoneId') || '');
+      if (isCloudphoneProbeAccount(account)) {
+        const sessionId = String(requestUrl.searchParams.get('sessionId') || '');
+        const leaseExpiresAt = await taskScheduler.touchCloudphoneViewer(account.id, sessionId, phoneId);
+        if (!leaseExpiresAt) {
+          jsonResponse(res, { error: '查看会话未启动或已过期', code: 'VIEWER_NOT_STARTED' }, 409);
+          return;
+        }
+      }
+      const shot = await getClient(account).requestScreenshot(phoneId);
+      const buffer = Buffer.from(shot.data || '', 'base64');
+      if (!buffer.length) throw new Error('截图数据为空');
+      // 原生查看器实际取到画面帧，是比 H5 网页自检更强的健康证据：
+      // 刷新探针健康状态，避免网页卡在“更新中”时把设备误判为画面卡死。
+      try {
+        if (buffer.length >= CLOUDPHONE_VIEWER_FRAME_MIN_BYTES
+            && taskScheduler && taskScheduler.probeCoordinator
+            && typeof taskScheduler.probeCoordinator.markViewerScreenOk === 'function') {
+          taskScheduler.probeCoordinator.markViewerScreenOk(account, phoneId);
+        }
+      } catch (healthError) { /* 健康标记失败不影响画面返回 */ }
+      res.writeHead(200, {
+        'Content-Type': 'image/jpeg',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        'Pragma': 'no-cache',
+        'Content-Length': buffer.length,
+        'X-Image-Width': String(shot.width || 1280),
+        'X-Image-Height': String(shot.height || 800)
+      });
+      res.end(buffer);
+    } catch (error) {
+      jsonResponse(res, { error: '获取云手机画面失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/input$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/input$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const phoneId = String(body.phoneId || '');
+    if (isCloudphoneProbeAccount(account)) {
+      const sessionId = String(body.sessionId || '');
+      const leaseExpiresAt = await taskScheduler.touchCloudphoneViewer(account.id, sessionId, phoneId);
+      if (!leaseExpiresAt) {
+        jsonResponse(res, { error: '查看会话未启动或已过期', code: 'VIEWER_NOT_STARTED' }, 409);
+        return;
+      }
+    }
+    // 内置浏览器登录：文本输入与按键。任何电脑/手机只要登录了仪表盘，
+    // 都能在页面内操作容器里的可见浏览器，不再依赖 noVNC 端口。
+    if (body.text !== undefined) {
+      const text = typeof body.text === 'string' ? body.text : '';
+      if (!text) { jsonResponse(res, { error: '输入文本不能为空' }, 400); return; }
+      if (text.length > CLOUDPHONE_MAX_INPUT_TEXT) { jsonResponse(res, { error: '输入文本过长' }, 400); return; }
+      try {
+        await getClient(account).sendText(text, phoneId);
+        jsonResponse(res, { success: true });
+      } catch (error) {
+        jsonResponse(res, { error: '发送文本失败：' + error.message }, 503);
+      }
+      return;
+    }
+    if (body.key !== undefined) {
+      const key = typeof body.key === 'string' ? body.key.trim() : '';
+      if (!CLOUDPHONE_KEYS.has(key)) { jsonResponse(res, { error: '不支持的按键' }, 400); return; }
+      try {
+        await getClient(account).sendKey(key, phoneId);
+        jsonResponse(res, { success: true });
+      } catch (error) {
+        jsonResponse(res, { error: '发送按键失败：' + error.message }, 503);
+      }
+      return;
+    }
+    const x1 = Number(body.x1);
+    const y1 = Number(body.y1);
+    const x2 = Number(body.x2);
+    const y2 = Number(body.y2);
+    try {
+      if (Number.isFinite(x1) && Number.isFinite(y1) && Number.isFinite(x2) && Number.isFinite(y2)) {
+        const durationMs = Math.max(60, Math.min(1500, parseInt(body.durationMs, 10) || 300));
+        await getClient(account).sendSwipe(
+          Math.max(0, Math.round(x1)),
+          Math.max(0, Math.round(y1)),
+          Math.max(0, Math.round(x2)),
+          Math.max(0, Math.round(y2)),
+          durationMs,
+          phoneId
+        );
+      } else {
+        const x = Number(body.x);
+        const y = Number(body.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          jsonResponse(res, { error: '坐标无效' }, 400);
+          return;
+        }
+        await getClient(account).sendClick(
+          Math.max(0, Math.round(x)),
+          Math.max(0, Math.round(y)),
+          phoneId
+        );
+      }
+      jsonResponse(res, { success: true });
+    } catch (error) {
+      jsonResponse(res, { error: '发送操作失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  // 移动云手机：自动完成登录页的滑块拼图（安全验证）。
+  // 该滑块只响应 touch 事件，鼠标拖拽不会生效，因此由侧车用 CDP 触摸事件完成。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/slider-solve$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/slider-solve$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    try {
+      const result = await getClient(account).solveSlider();
+      if (result && result.ok) {
+        appendLog('CLOUDPHONE', `[${account.name || account.user}] 自动滑块验证已通过（偏移 ${result.offset}px）`, 'success', account.name, 'cloudphone');
+      } else {
+        appendLog('CLOUDPHONE', `[${account.name || account.user}] 自动滑块未通过：${result?.reason || '未知原因'}`, 'warning', account.name, 'cloudphone');
+      }
+      jsonResponse(res, { success: !!(result && result.ok), result: result || {} });
+    } catch (error) {
+      jsonResponse(res, { error: '自动滑块失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  // 移动云手机电源管理：开机 / 关机 / 重启（走站点同款签名接口）。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/power$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/power$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const action = String(body.action || '');
+    if (!['power_on', 'power_off', 'reboot', 'precheck'].includes(action)) {
+      jsonResponse(res, { error: '不支持的电源操作' }, 400);
+      return;
+    }
+    if (isCloudphoneProbeAccount(account)) {
+      try {
+        const result = await taskScheduler.runCloudphonePower(
+          account.id,
+          action,
+          body.phoneId,
+          body.platformType
+        );
+        if (!result || !result.ok) {
+          jsonResponse(res, { error: (result && result.message) || '电源操作失败', status: (result && result.status) || '' }, 502);
+          return;
+        }
+        const label = action === 'power_on' ? '开机' : action === 'power_off' ? '关机' : action === 'reboot' ? '重启' : '关机预检';
+        appendLog('CLOUDPHONE', `[${account.name || account.user}] 云手机${label}指令已被平台受理`, 'info', account.name, 'cloudphone');
+        jsonResponse(res, { success: true, action, message: result.message || '操作已受理' });
+      } catch (error) {
+        jsonResponse(res, { error: '电源操作失败：' + error.message }, 503);
+      }
+      return;
+    }
+    try {
+      const result = await getClient(account).sendPowerAction(action, {
+        phoneId: body.phoneId,
+        platformType: body.platformType
+      });
+      if (!result.ok) {
+        jsonResponse(res, { error: result.message || '电源操作失败', status: result.status || '' }, 502);
+        return;
+      }
+      const label = action === 'power_on' ? '开机' : action === 'power_off' ? '关机' : action === 'reboot' ? '重启' : '关机预检';
+      appendLog('CLOUDPHONE', `[${account.name || account.user}] 云手机${label}指令已被平台受理`, 'info', account.name, 'cloudphone');
+      jsonResponse(res, { success: true, action, message: result.message || '操作已受理' });
+    } catch (error) {
+      jsonResponse(res, { error: '电源操作失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  // 移动云手机：列出当前 139 账号名下的所有云手机（只读）。
+  if (req.method === 'GET' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/phones$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/phones$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    try {
+      const client = getClient(account);
+      if (isCloudphoneProbeAccount(account)) {
+        const known = Array.isArray(account.stats?.cloudphoneKnownPhones) ? account.stats.cloudphoneKnownPhones : [];
+        const withProbe = known.map(phone => ({
+          ...phone,
+          probe: taskScheduler?.probeCoordinator?.getPhoneProbeView(account, phone.phoneId) || null
+        }));
+        if (!withProbe.length) taskScheduler?.triggerCloudphoneProbe(account.id);
+        jsonResponse(res, {
+          success: true,
+          phones: withProbe,
+          discovering: withProbe.length === 0,
+          message: withProbe.length ? '' : '已排队刷新云手机列表'
+        });
+        return;
+      }
+      const phones = await client.refreshPhones();
+      if (!phones.length && !client.workerRunning) {
+        jsonResponse(res, { error: '浏览器会话未运行，请先恢复会话' }, 503);
+        return;
+      }
+      jsonResponse(res, { success: true, phones });
+    } catch (error) {
+      jsonResponse(res, { error: '获取云手机列表失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  // 移动云手机：暂停 / 恢复轮换保活（查看画面时暂停，关闭后恢复）。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/rotation$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/rotation$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const action = String(body.action || '');
+    if (!['pause', 'resume'].includes(action)) {
+      jsonResponse(res, { error: 'action 必须是 pause 或 resume' }, 400);
+      return;
+    }
+    if (isCloudphoneProbeAccount(account)) {
+      // 兼容旧前端的 pause/resume 调用；巡检模式没有轮换，由 viewer lease 负责暂停。
+      jsonResponse(res, { success: true, action, probeMode: true });
+      return;
+    }
+    try {
+      getClient(account).setRotationPaused(action === 'pause');
+      jsonResponse(res, { success: true, action });
+    } catch (error) {
+      jsonResponse(res, { error: '轮换控制失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  // 移动云手机：切换当前保活/查看的云手机（同一 139 账号名下多台）。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/select$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/select$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const phoneId = String(body.phoneId || '').trim();
+    const platformType = String(body.platformType || '1');
+    if (!phoneId) {
+      jsonResponse(res, { error: 'phoneId 不能为空' }, 400);
+      return;
+    }
+    if (isCloudphoneProbeAccount(account)) {
+      const sessionId = String(body.sessionId || '');
+      const leaseExpiresAt = await taskScheduler.touchCloudphoneViewer(account.id, sessionId, phoneId);
+      if (!leaseExpiresAt) {
+        jsonResponse(res, { error: '查看会话未启动或已过期', code: 'VIEWER_NOT_STARTED' }, 409);
+        return;
+      }
+    }
+    try {
+      const knownPhone = (Array.isArray(account.stats?.cloudphoneKnownPhones) ? account.stats.cloudphoneKnownPhones : [])
+        .find(item => String(item.phoneId) === phoneId);
+      const result = await getClient(account).selectPhone(phoneId, platformType, {
+        persist: !isCloudphoneProbeAccount(account),
+        lockStatus: body.lockStatus != null ? body.lockStatus : (knownPhone ? knownPhone.lockStatus : 0)
+      });
+      if (!result.ok) {
+        jsonResponse(res, { error: result.error || '切换云手机失败' }, 502);
+        return;
+      }
+      appendLog('CLOUDPHONE', `[${account.name || account.user}] 已切换当前保活云手机: ${phoneId}`, 'info', account.name, 'cloudphone');
+      jsonResponse(res, { success: true, phoneId, platformType });
+    } catch (error) {
+      jsonResponse(res, { error: '切换云手机失败：' + error.message }, 503);
+    }
+    return;
+  }
+
+  // 移动云手机：巡检模式的手动触发与按需查看 lease。
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/probe$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/probe$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    if (!isCloudphoneProbeAccount(account)) {
+      jsonResponse(res, { error: '该账号当前为常驻保活模式，未启用定时重进' }, 400);
+      return;
+    }
+    if (account.enabled === false || account.features?.keepAlive === false) {
+      jsonResponse(res, { error: '请先启用账号及保活开关' }, 400);
+      return;
+    }
+    if (!account.browserStorageState) {
+      jsonResponse(res, { error: '账号尚未登录，请先完成短信登录' }, 400);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const queued = taskScheduler.triggerCloudphoneProbe(account.id, String(body.phoneId || ''));
+    jsonResponse(res, { success: true, queued, message: queued ? '已加入重进队列' : '定时重进未启用' });
+    return;
+  }
+
+  if (req.method === 'GET' && pathname === '/api/cloudphone/probe/status') {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const status = taskScheduler.getCloudphoneProbeStatus() || { mode: CLOUDPHONE_LIFECYCLE_MODE };
+    const accessible = session.role === 'admin'
+      ? appConfig.accounts
+      : appConfig.accounts.filter(account => account.ownerId === session.userId);
+    if (session.role !== 'admin' && status.current
+        && !accessible.some(account => account.id === status.current.accountId)) {
+      status.current = null;
+    }
+    const accounts = accessible
+      .filter(account => account.platform === 'cloudphone')
+      .map(account => ({
+        accountId: account.id,
+        name: account.name || account.user || '',
+        view: taskScheduler.probeCoordinator?.getAccountView(account) || null
+      }));
+    jsonResponse(res, { ...status, accounts });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/viewer\/start$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/viewer\/start$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    if (!isCloudphoneProbeAccount(account)) {
+      jsonResponse(res, { error: '该账号当前为常驻保活模式，无需临时查看会话' }, 400);
+      return;
+    }
+    if (account.enabled === false || account.features?.keepAlive === false) {
+      jsonResponse(res, { error: '请先启用账号及巡检保活开关，再查看画面' }, 400);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    try {
+      const viewer = await taskScheduler.openCloudphoneViewer(account.id, {
+        phoneId: String(body.phoneId || account.browserPhoneId || ''),
+        mode: body.mode === 'login' ? 'login' : 'viewer',
+        sessionId: String(body.sessionId || '')
+      });
+      jsonResponse(res, { success: true, ...viewer });
+    } catch (error) {
+      jsonResponse(res, { error: error.message || '打开临时查看会话失败' }, 503);
+    }
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/viewer\/heartbeat$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/viewer\/heartbeat$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const expiresAt = await taskScheduler.touchCloudphoneViewer(account.id, String(body.sessionId || ''), String(body.phoneId || ''));
+    if (!expiresAt) {
+      jsonResponse(res, { error: '查看会话未启动或已过期', code: 'VIEWER_NOT_STARTED' }, 409);
+      return;
+    }
+    jsonResponse(res, { success: true, expiresAt });
+    return;
+  }
+
+  if (req.method === 'POST' && pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/viewer\/stop$/)) {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请先登录' }, 401); return; }
+    const accountId = pathname.match(/^\/api\/accounts\/([^/]+)\/cloudphone\/viewer\/stop$/)[1];
+    const account = appConfig.accounts.find(item => item.id === accountId && item.platform === 'cloudphone');
+    if (!account || !canUserAccessAccount(session, account)) {
+      jsonResponse(res, { error: '账号不存在或无权操作' }, account ? 403 : 404);
+      return;
+    }
+    const body = await parseJsonBody(req);
+    const closed = await taskScheduler.closeCloudphoneViewer(account.id, String(body.sessionId || ''));
+    jsonResponse(res, { success: closed !== false });
+    return;
+  }
+
+  // 7.8 添加 TeleAgent 云电脑账号
+  // ---------------------------------------------------------------
+  // 凭据是 TeleAgent 网页端的 operationToken（约 29 天）。添加时只做一次只读校验
+  // （instance/list），绝不在这里领取实例或开关机 —— 真正的保活由 worker 按周期执行。
+  if (req.method === 'POST' && pathname === '/api/accounts/teleagent/add') {
+    const session = getSessionFromReq(req);
+    if (!session) {
+      jsonResponse(res, { error: '未授权：请先登录或注册账号后再添加云电脑！' }, 401);
+      return;
+    }
+
+    const currentOwnerId = session.userId;
+    const currentUser = authManager.getUserById(currentOwnerId);
+    if (currentUser && rejectIfPlatformUnavailable(res, currentUser, 'teleagent')) return;
+    if (currentUser && currentUser.role !== 'admin') {
+      const currentOwned = appConfig.accounts.filter(a => a.ownerId === currentOwnerId && a.platform !== 'cloudphone' && a.platform !== 'migu').length;
+      const userMax = currentUser.maxQuota || 0;
+      if (currentOwned >= userMax) {
+        jsonResponse(res, { error: `已达到云电脑添加配额上限（当前配额: ${userMax}台），无法继续添加！请联系管理员提高配额。` }, 400);
+        return;
+      }
+    }
+
+    const body = await parseJsonBody(req);
+    let token = normalizeOperationToken(body.token || body.cookie);
+    const user = (body.user || '').trim();
+    const password = String(body.password || '');
+    const name = (body.name || user || 'TeleAgent').trim();
+    const mode = ['session', 'pulse', 'http'].includes(body.mode) ? body.mode : 'session';
+    const keepaliveInterval = Math.max(120, parseInt(body.keepaliveInterval, 10) || 300);
+    const kickParsed = parseInt(body.kickWaitSec, 10);
+    const kickWaitSec = Number.isFinite(kickParsed) ? Math.max(0, kickParsed) : 1800;
+    const moveSec = Math.max(2, parseInt(body.moveSec, 10) || 30);
+
+    if (!token) {
+      if (!user || !password) {
+        jsonResponse(res, { error: '请填写 TeleAgent 手机号/账号与密码，或直接粘贴 operationToken' }, 400);
+        return;
+      }
+      const login = new TeleAgentLogin({
+        log: (message, level) => appendLog(TELEAGENT_LOG_SOURCE, `[${name}] ${message}`, level, name, 'teleagent')
+      });
+      try {
+        const loginResult = await login.loginByPassword(user, password);
+        token = loginResult.operationToken;
+      } catch (e) {
+        jsonResponse(res, { error: `TeleAgent 自动登录失败：${e.message}` }, 400);
+        return;
+      }
+    }
+
+    let instance = null;
+    try {
+      const probe = new TeleAgentApi({ token });
+      const list = await probe.listInstances();
+      instance = list[0] || null;
+      if (instance) {
+        const dup = appConfig.accounts.find(a => a.platform === 'teleagent' && a.instanceId === instance.id);
+        if (dup) {
+          jsonResponse(res, { error: `该云电脑实例已被账号【${dup.name || dup.user || dup.id}】绑定，请勿重复添加` }, 400);
+          return;
+        }
+      }
+    } catch (e) {
+      const message = isTeleAgentAuthError(e)
+        ? 'operationToken 无效或已过期，请重新登录 TeleAgent 网页端复制'
+        : `TeleAgent 校验失败: ${e.message}`;
+      jsonResponse(res, { error: message }, 400);
+      return;
+    }
+
+    const acc = {
+      id: 'ta_' + crypto.randomUUID().substring(0, 8),
+      platform: 'teleagent',
+      ownerId: currentOwnerId,
+      name,
+      user,
+      enabled: true,
+      operationTokenEnc: encryptPassword(token),
+      passwordEnc: password ? encryptPassword(password) : '',
+      keepaliveMode: mode,
+      keepaliveInterval,
+      kickWaitSec,
+      moveSec,
+      instanceId: instance ? instance.id : '',
+      instanceStatus: instance ? instance.status : 0,
+      features: { keepAlive: true },
+      desktops: instance ? [{
+        desktopId: instance.id,
+        objId: instance.id,
+        instanceId: instance.id,
+        desktopName: instance.name || instance.instanceName || `TeleAgent-${String(instance.id).slice(-4)}`,
+        useStatus: instance.status,
+        useStatusText: { 100: '运行中', 4: '运行中', 3: '已关机', 5: '排队中' }[instance.status] || `状态 ${instance.status}`,
+        keepaliveEnabled: true,
+        keepaliveInterval
+      }] : [],
+      stats: { keepAliveStatus: 'offline', lastKeepAliveTime: '' },
+      createdAt: new Date().toISOString()
+    };
+
+    appConfig.accounts.push(acc);
+    saveConfig(appConfig);
+    appendLog(
+      TELEAGENT_LOG_SOURCE,
+      `[${name}] TeleAgent 账号添加成功${instance ? `，实例 ${instance.id}（status=${instance.status}）` : '，账号名下暂无实例'}`,
+      'success',
+      name,
+      'teleagent'
+    );
+
+    const client = getClient(acc);
+    try { client.startKeepAliveWorker(); } catch (e) {
+      appendLog(TELEAGENT_LOG_SOURCE, `[${name}] 保活启动失败: ${e.message}`, 'warning', name, 'teleagent');
+    }
+
+    const { operationTokenEnc, ...safeAccount } = acc;
+    jsonResponse(res, { success: true, account: safeAccount, instance }, 201);
+    return;
+  }
+
   // 7.9 添加移动公众（ecloud）账号
   // ---------------------------------------------------------------
   // 与移动爱家/天翼云的添加流程**各自独立实现**（用户明令：三平台机制不重叠），
@@ -4494,9 +7634,12 @@ function rewardNeedsDesktop(prodId, prodType) {
 
     const currentOwnerId = session.userId;
     const currentUser = authManager.getUserById(currentOwnerId);
+    // 【2026-10-30】会员等级必须覆盖该平台，且优先于配额检查返回明确原因。
+    if (currentUser && rejectIfPlatformUnavailable(res, currentUser, 'ecloud')) return;
     if (currentUser && currentUser.role !== 'admin') {
-      const currentOwned = appConfig.accounts.filter(a => a.ownerId === currentOwnerId).length;
-      const userMax = currentUser.maxQuota || 2;
+      // 【2026-10-27】云电脑配额只统计云电脑账号；移动云手机、咪咕云电脑各由独立配额控制。
+      const currentOwned = appConfig.accounts.filter(a => a.ownerId === currentOwnerId && a.platform !== 'cloudphone' && a.platform !== 'migu').length;
+      const userMax = currentUser.maxQuota || 0;
       if (currentOwned >= userMax) {
         jsonResponse(res, { error: `已达到云电脑添加配额上限（当前配额: ${userMax}台），无法继续添加！请联系管理员提高配额。` }, 400);
         return;
@@ -4659,6 +7802,19 @@ function rewardNeedsDesktop(prodId, prodType) {
     const acc = appConfig.accounts.find(a => a.id === body.accountId && a.platform === 'ecloud');
     if (!acc) { jsonResponse(res, { error: '未找到该移动公众账号' }, 404); return; }
     if (!canUserAccessAccount(session, acc)) { jsonResponse(res, { error: '权限不足：无权操作该账号' }, 403); return; }
+    // 该入口的账号 ID 放在 body 里，路径级统一拦截覆盖不到，必须就地过会员闸门。
+    if (session.role !== 'admin') {
+      const gate = memberGate(acc);
+      if (!gate.allowed) {
+        jsonResponse(res, {
+          error: gate.reason,
+          code: gate.level === 'none' ? 'MEMBERSHIP_EXPIRED' : 'MEMBERSHIP_LEVEL',
+          required: gate.required || null,
+          current: gate.level || 'none'
+        }, 403);
+        return;
+      }
+    }
     const client = getClient(acc);
     try {
       const out = await client.runKeepAliveOnce();
@@ -4681,10 +7837,14 @@ function rewardNeedsDesktop(prodId, prodType) {
     const currentOwnerId = session.userId;
     const currentUser = authManager.getUserById(currentOwnerId);
 
+    // 【2026-10-30】会员等级必须覆盖该平台，且优先于配额检查返回明确原因。
+    if (currentUser && rejectIfPlatformUnavailable(res, currentUser, 'ctyun')) return;
+
     // 配额限制判断：普通用户受配额上限约束，管理员无限制
     if (currentUser && currentUser.role !== 'admin') {
-      const currentOwned = appConfig.accounts.filter(a => a.ownerId === currentOwnerId).length;
-      const userMax = currentUser.maxQuota || 2;
+      // 【2026-10-27】云电脑配额只统计云电脑账号；移动云手机、咪咕云电脑各由独立配额控制。
+      const currentOwned = appConfig.accounts.filter(a => a.ownerId === currentOwnerId && a.platform !== 'cloudphone' && a.platform !== 'migu').length;
+      const userMax = currentUser.maxQuota || 0;
       if (currentOwned >= userMax) {
         jsonResponse(res, {
           error: `已达到云电脑添加配额上限（当前配额: ${userMax}台），无法继续添加！请联系管理员提高配额。`
@@ -4733,6 +7893,8 @@ function rewardNeedsDesktop(prodId, prodType) {
     const newAcc = {
       id,
       platform: 'ctyun',
+      // 创建时间用于“新账号在今日任务时间点之后添加时自动补跑”的判定
+      createdAt: new Date().toISOString(),
       ownerId: currentOwnerId,
       name,
       user,
@@ -4852,6 +8014,13 @@ function rewardNeedsDesktop(prodId, prodType) {
         targetDesktop[featureName] = finalValue;
         updatedTarget = targetDesktop;
       }
+    } else if (acc.platform === 'cloudphone') {
+      acc.instances = acc.instances || [];
+      const targetInstance = acc.instances.find(instance => String(instance.instanceId) === vmKey);
+      if (targetInstance) {
+        targetInstance[featureName] = finalValue;
+        updatedTarget = targetInstance;
+      }
     } else {
       acc.desktops = acc.desktops || [];
       const targetDesktop = acc.desktops.find(d => String(d.desktopId || d.objId) === vmKey);
@@ -4867,6 +8036,8 @@ function rewardNeedsDesktop(prodId, prodType) {
       client.account.vms = acc.vms;
     } else if (acc.platform === 'ecloud' && client && client.account) {
       client.account.desktops = acc.desktops;
+    } else if (acc.platform === 'cloudphone' && client && client.account) {
+      client.account.instances = acc.instances;
     } else if (client && client.account) {
       client.account.desktops = acc.desktops;
     }
@@ -4887,7 +8058,12 @@ function rewardNeedsDesktop(prodId, prodType) {
     else if (featureName === 'keepaliveInterval') featureCn = `独立保活周期 (${finalValue ? Math.round(finalValue/60) + '分钟' : '继承账号默认'})`;
 
     appendLog('System', `[${acc.name}] 已将云主机 [${vmKey}] 的【${featureCn}】更新为: ${finalValue ? (typeof finalValue === 'boolean' ? '开启' : finalValue + '秒') : '关闭/继承'}`, 'info');
-    jsonResponse(res, { success: true, target: updatedTarget, account: acc });
+    if (acc.platform === 'cloudphone') {
+      const { accessKey, secretKey, browserStorageState, browserSessionUrl, cloudphonePhoneSessions, ...safeAccount } = acc;
+      jsonResponse(res, { success: true, target: updatedTarget, account: safeAccount });
+    } else {
+      jsonResponse(res, { success: true, target: updatedTarget, account: acc });
+    }
     return;
   }
 
@@ -4914,21 +8090,100 @@ function rewardNeedsDesktop(prodId, prodType) {
     const body = await parseJsonBody(req);
     if (body.name) acc.name = body.name;
     if (body.user) acc.user = body.user;
-    if (body.password) acc.password = body.password;
+    // TeleAgent 的密码只进 passwordEnc（自动续期用），绝不落明文 password 字段。
+    if (body.password && acc.platform !== 'teleagent') acc.password = body.password;
     if (body.accountType) acc.accountType = body.accountType;
-    if (body.keepaliveInterval) acc.keepaliveInterval = body.keepaliveInterval;
+    if (body.keepaliveInterval) {
+      const parsed = parseInt(body.keepaliveInterval, 10);
+      acc.keepaliveInterval = acc.platform === 'teleagent'
+        ? Math.max(120, parsed || 300)
+        : body.keepaliveInterval;
+    }
     if (body.deviceCode) acc.deviceCode = body.deviceCode;
+    if (acc.platform === 'teleagent') {
+      if (body.password) acc.passwordEnc = encryptPassword(body.password);
+      if (['session', 'pulse', 'http'].includes(body.keepaliveMode)) acc.keepaliveMode = body.keepaliveMode;
+      if (body.kickWaitSec !== undefined) {
+        const wait = parseInt(body.kickWaitSec, 10);
+        acc.kickWaitSec = Number.isFinite(wait) ? Math.max(0, wait) : 1800;
+      }
+      if (body.moveSec !== undefined) {
+        const move = parseInt(body.moveSec, 10);
+        acc.moveSec = Number.isFinite(move) ? Math.max(2, move) : 30;
+      }
+    }
     if (body.displayConfig) acc.displayConfig = { ...acc.displayConfig, ...body.displayConfig };
     if (typeof body.enabled === 'boolean') acc.enabled = body.enabled;
     if (typeof body.bound === 'boolean') acc.bound = body.bound;
     if (body.features) acc.features = { ...acc.features, ...body.features };
+    if (body.sessionCheckIntervalSec !== undefined) {
+      // 空值/0 = 继承默认（60 分钟）；否则至少 60 秒。
+      const parsedInterval = parseInt(body.sessionCheckIntervalSec, 10);
+      acc.sessionCheckIntervalSec = Number.isFinite(parsedInterval) && parsedInterval > 0
+        ? Math.max(60, parsedInterval)
+        : null;
+    }
+    if (body.rotationDwellSec !== undefined) {
+      // 空值/0 = 继承环境默认（120 秒）；否则至少 30 秒。
+      const parsedDwell = parseInt(body.rotationDwellSec, 10);
+      acc.rotationDwellSec = Number.isFinite(parsedDwell) && parsedDwell > 0
+        ? Math.max(30, parsedDwell)
+        : null;
+    }
+    if (body.independentReentrySec !== undefined) {
+      // null/'' = 继承环境默认（600 秒）；0 = 关闭；>0 = 主动重进周期。
+      const rawReentry = body.independentReentrySec;
+      if (rawReentry === null || rawReentry === '') {
+        acc.independentReentrySec = null;
+      } else {
+        const parsedReentry = parseInt(rawReentry, 10);
+        acc.independentReentrySec = Number.isFinite(parsedReentry) && parsedReentry >= 0
+          ? (parsedReentry === 0 ? 0 : Math.max(30, parsedReentry))
+          : null;
+      }
+    }
+    if (body.reentryIntervalSec !== undefined) {
+      // 账号级重进间隔：只接受 1 / 3 / 5 / 10 / 30 / 60 分钟；null/'' = 继承环境默认。
+      // 每台云手机仍按自己的 lastProbeAt 独立计时，这里只决定账号共用周期。
+      // 3 分钟仅在前端 native 模式展示，服务端统一放行，便于 API/灰度直接设置。
+      const presets = new Set([60, 180, 300, 600, 1800, 3600]);
+      if (body.reentryIntervalSec === null || body.reentryIntervalSec === '') {
+        acc.reentryIntervalSec = null;
+      } else {
+        const parsedInterval = parseInt(body.reentryIntervalSec, 10);
+        acc.reentryIntervalSec = presets.has(parsedInterval) ? parsedInterval : null;
+      }
+    }
+    // 原生 API 保活：账号级 opt-in。只切换驱动，不改变 features.keepAlive 总开关。
+    const previousNativeKeepAlive = acc.nativeKeepAlive === true;
+    if (acc.platform === 'cloudphone' && body.nativeKeepAlive !== undefined) {
+      const nextNative = body.nativeKeepAlive === true;
+      if (nextNative && !acc.browserStorageState) {
+        jsonResponse(res, { error: '请先完成短信登录，再启用原生 API 保活' }, 400);
+        return;
+      }
+      acc.nativeKeepAlive = nextNative;
+    }
     if (body.redeemConfig) acc.redeemConfig = { ...acc.redeemConfig, ...body.redeemConfig };
-    if (body.stats) acc.stats = { ...acc.stats, ...body.stats };
+    if (body.stats) {
+      // 巡检状态由协调器独占；前端/导入数据不得覆盖，避免把 50 台手机的到期时间清空。
+      const incomingStats = { ...body.stats };
+      delete incomingStats.cloudphoneProbes;
+      delete incomingStats.cloudphoneKnownPhones;
+      delete incomingStats.cloudphoneProbe;
+      delete incomingStats.cloudphoneProbeRound;
+      delete incomingStats.cloudphoneDeadlineAlertAt;
+      acc.stats = { ...acc.stats, ...incomingStats };
+    }
 
     // 移动云电脑：重新同步云主机列表与时长状态
     if (acc.platform === 'ydpc') {
       const client = getClient(acc);
       if (body.accountType) client.sohoClient.accountType = body.accountType;
+      // 用户修改账号/密码/账号类型或重新验证时，解除 SOHO 登录失败熔断。
+      if (body.user || body.password || body.accountType) {
+        try { client.clearAuthBlock?.(); } catch (e) { /* 熔断清理失败不阻塞保存 */ }
+      }
       await client.refreshVms().catch(() => {});
     }
 
@@ -4964,6 +8219,57 @@ function rewardNeedsDesktop(prodId, prodType) {
 
     const client = getClient(acc);
 
+    // TeleAgent：模式/周期/让位时长属于 worker 构造参数，变更后必须重建执行体。
+    if (acc.platform === 'teleagent') {
+      client.updateAccount(acc);
+      if (body.keepaliveMode !== undefined || body.kickWaitSec !== undefined || body.moveSec !== undefined || body.keepaliveInterval !== undefined) {
+        if (client.workerRunning) client.stopKeepAliveWorker();
+      }
+      // 保存了新密码：后台立即试一次登录，成功则 Token 热更新；失败只告警，不推翻保存结果。
+      if (body.password) client.relogin('manual').catch(() => {});
+    }
+
+    // 云手机巡检周期：无需重启侧车，直接把新周期下发到运行中的侧车。
+    if (acc.platform === 'cloudphone' && body.sessionCheckIntervalSec !== undefined) {
+      client.setSessionCheckInterval(acc.sessionCheckIntervalSec);
+    }
+    // 轮换停留时间：同样即时下发给运行中的侧车。
+    if (acc.platform === 'cloudphone' && body.rotationDwellSec !== undefined) {
+      client.setRotationDwell(acc.rotationDwellSec);
+    }
+    // 独立模式主动重进周期：即时下发。
+    if (acc.platform === 'cloudphone' && body.independentReentrySec !== undefined) {
+      client.setIndependentReentry(acc.independentReentrySec);
+    }
+    // 账号级重进间隔：立即按新周期重算“下次重进”，避免 UI 仍显示旧倒计时。
+    if (acc.platform === 'cloudphone' && body.reentryIntervalSec !== undefined) {
+      taskScheduler?.probeCoordinator?.refreshAccountSchedule?.(acc);
+    }
+    // 原生 API 保活开关：热切换驱动，并避免浏览器/原生两套机制并存。
+    if (acc.platform === 'cloudphone'
+        && body.nativeKeepAlive !== undefined
+        && previousNativeKeepAlive !== (acc.nativeKeepAlive === true)) {
+      if (acc.nativeKeepAlive === true) {
+        await client.stopKeepAliveWorkerAsync({ timeoutMs: 15000 }).catch(() => {});
+        client.setNativeEnabled(true);
+        client.setManagedByCoordinator(true);
+        taskScheduler?.probeCoordinator?.clearSessionBlock?.(acc.id);
+        taskScheduler?.resumeCloudphoneProbe?.(`native_on:${acc.id}`);
+        taskScheduler?.triggerCloudphoneProbe?.(acc.id);
+        appendLog(
+          'CLOUDPHONE',
+          `[${acc.name}] 已启用原生 API 保活：日常重进由 Node 调用平台接口，浏览器仅用于登录/查看`,
+          'info',
+          acc.name,
+          'cloudphone'
+        );
+      } else {
+        client.setNativeEnabled(false);
+        client.setManagedByCoordinator(isCloudphoneProbeAccount(acc));
+        appendLog('CLOUDPHONE', `[${acc.name}] 已关闭原生 API 保活`, 'info', acc.name, 'cloudphone');
+      }
+    }
+
     // 如果用户关闭了挂机开关，若当前正处于挂机长连接会话中，立即主动断开并转入脉冲休眠
     if (body.features && body.features.cloudHang === false) {
       if (client.endCurrentSession) {
@@ -4974,13 +8280,34 @@ function rewardNeedsDesktop(prodId, prodType) {
       }
     }
 
-    if (acc.enabled && acc.features?.keepAlive === true) {
+    // 【2026-10-30】会员闸门：即使开关本身被打开，冻结账号也不得重启保活/巡检。
+    const canAutomateThisAccount = memberGate(acc).allowed;
+
+    if (acc.platform === 'cloudphone' && isCloudphoneProbeAccount(acc)) {
+      const gateChanged = body.enabled !== undefined
+        || (body.features && body.features.keepAlive !== undefined);
+      if (acc.enabled !== false && acc.features?.keepAlive !== false && canAutomateThisAccount) {
+        taskScheduler.resumeCloudphoneProbe(`gate_off:${acc.id}`);
+        if (gateChanged) taskScheduler.triggerCloudphoneProbe(acc.id);
+      } else {
+        await taskScheduler.pauseCloudphoneProbe(`gate_off:${acc.id}`, { abort: true, ttlMs: 24 * 60 * 60 * 1000 });
+        client.stopKeepAliveWorker();
+      }
+    } else if (acc.enabled && acc.features?.keepAlive === true && canAutomateThisAccount) {
       if (!client.workerRunning) client.startKeepAliveWorker();
     } else {
       client.stopKeepAliveWorker();
     }
 
-    jsonResponse(res, acc);
+    if (acc.platform === 'cloudphone') {
+      const { accessKey, secretKey, browserStorageState, browserSessionUrl, cloudphonePhoneSessions, ...safeAccount } = acc;
+      jsonResponse(res, safeAccount);
+    } else if (acc.platform === 'teleagent') {
+      const { operationTokenEnc, passwordEnc, ...safeAccount } = acc;
+      jsonResponse(res, { ...safeAccount, hasToken: !!operationTokenEnc, hasPassword: !!passwordEnc });
+    } else {
+      jsonResponse(res, acc);
+    }
     return;
   }
 
@@ -5034,7 +8361,7 @@ function rewardNeedsDesktop(prodId, prodType) {
 
       saveConfig(appConfig);
       appendLog('System', `已删除账号: ${deleted.name}`, 'warning');
-      jsonResponse(res, { success: true });
+        jsonResponse(res, { success: true });
     } else {
       jsonResponse(res, { error: '账号不存在' }, 404);
     }
@@ -5103,6 +8430,11 @@ function rewardNeedsDesktop(prodId, prodType) {
       jsonResponse(res, { error: '未授权：请先登录后再操作' }, 401);
       return;
     }
+    // 天翼云扫码属于 VIP 平台。已有天翼云账号的用户允许生成二维码用于“重新授权”（保住凭据）；
+    // 没有任何天翼云账号时才提前拦截，避免用户扫完码才被告知无法新增。
+    const qrUser = authManager.getUserById(session.userId);
+    const hasCtyunAccount = appConfig.accounts.some(a => a.ownerId === session.userId && a.platform === 'ctyun');
+    if (qrUser && !hasCtyunAccount && rejectIfPlatformUnavailable(res, qrUser, 'ctyun')) return;
 
     const devCode = generateDeviceCode();
     const tempClient = new CtYunClient({ deviceCode: devCode, user: 'qrcode_temp' });
@@ -5169,9 +8501,13 @@ function rewardNeedsDesktop(prodId, prodType) {
           const client = getClient(existingAcc);
           client.loginInfo = loginData;
           client.account.sessionExpired = false;
-          client.startKeepAliveWorker();
-
-          appendLog('Auth', `[${existingAcc.name}] 🎉 官方扫码重新授权成功！已恢复在线保活。`, 'success', existingAcc.name, 'ctyun');
+          // 登录本身允许（保住凭据），但会员未覆盖该平台时绝不顺手恢复保活。
+          if (memberGate(existingAcc).allowed) {
+            client.startKeepAliveWorker();
+            appendLog('Auth', `[${existingAcc.name}] 🎉 官方扫码重新授权成功！已恢复在线保活。`, 'success', existingAcc.name, 'ctyun');
+          } else {
+            appendLog('Auth', `[${existingAcc.name}] 官方扫码重新授权成功，但当前会员未覆盖该平台，保活保持停止。`, 'warning', existingAcc.name, 'ctyun');
+          }
           jsonResponse(res, {
             success: true,
             codeStatus: 'authorize',
@@ -5181,11 +8517,13 @@ function rewardNeedsDesktop(prodId, prodType) {
           return;
         }
 
-        // 新建账号前检查普通用户配额
+        // 新建账号前检查会员平台权限与普通用户配额
         const currentUser = authManager.getUserById(currentOwnerId);
+        if (currentUser && rejectIfPlatformUnavailable(res, currentUser, 'ctyun')) return;
         if (currentUser && currentUser.role !== 'admin') {
-          const currentOwned = appConfig.accounts.filter(a => a.ownerId === currentOwnerId).length;
-          const userMax = currentUser.maxQuota || 2;
+          // 【2026-10-27】云电脑配额只统计云电脑账号；移动云手机、咪咕云电脑各由独立配额控制。
+          const currentOwned = appConfig.accounts.filter(a => a.ownerId === currentOwnerId && a.platform !== 'cloudphone' && a.platform !== 'migu').length;
+          const userMax = currentUser.maxQuota || 0;
           if (currentOwned >= userMax) {
             jsonResponse(res, {
               error: `已达到云电脑添加配额上限（当前配额: ${userMax}台），无法继续添加！请联系管理员提高配额。`
@@ -5198,6 +8536,7 @@ function rewardNeedsDesktop(prodId, prodType) {
         const newAcc = {
           id,
           platform: 'ctyun',
+          createdAt: new Date().toISOString(),
           ownerId: currentOwnerId,
           name: finalName,
           user: userPhone,
@@ -5421,7 +8760,9 @@ function rewardNeedsDesktop(prodId, prodType) {
         }
         saveConfig(appConfig);
         appendLog('Auth', `[${acc.name}] 恭喜！新设备验证通过，设备码永久信任！每日签到与静默续期已全面恢复。`, 'success');
-        client.startKeepAliveWorker();
+        // 绑定设备属于凭据维护（允许），但保活只能在会员覆盖该平台时恢复。
+        if (memberGate(acc).allowed) client.startKeepAliveWorker();
+        else appendLog('Auth', `[${acc.name}] 当前会员未覆盖该平台，设备已绑定但保活保持停止。`, 'warning');
         jsonResponse(res, { success: true, message: '设备绑定成功！' });
       } else {
         appendLog('Auth', `[${acc.name}] 设备绑定失败: ${bindData.msg}`, 'error');
@@ -5557,6 +8898,13 @@ function rewardNeedsDesktop(prodId, prodType) {
     const acc = appConfig.accounts.find(a => a.id === accId);
     if (acc && canUserAccessAccount(session, acc)) {
       const client = getClient(acc);
+      // TeleAgent：与天翼云电脑完全同一套前后台心跳语义 —— 前台页面 5 秒一次，
+      // 每次续 15 秒；页面关闭后心跳停止，最多 15 秒自动恢复保活。
+      if (acc.platform === 'teleagent') {
+        const ok = typeof client.holdFor === 'function' ? client.holdFor(15000) : false;
+        jsonResponse(res, { success: !!ok, active: true });
+        return;
+      }
       // 保持避让：只要前台网页还在打开操作，每次心跳刷新避让有效期 (延长 15 秒)
       client.yieldToWebUser(0.25);
       jsonResponse(res, { success: true, active: true });
@@ -5577,6 +8925,12 @@ function rewardNeedsDesktop(prodId, prodType) {
     const acc = appConfig.accounts.find(a => a.id === accId);
     if (acc && canUserAccessAccount(session, acc)) {
       const client = getClient(acc);
+      // TeleAgent：页面关闭立即恢复保活，与天翼云电脑 web-close 同语义。
+      if (acc.platform === 'teleagent') {
+        const ok = typeof client.resumeNow === 'function' ? client.resumeNow() : false;
+        jsonResponse(res, { success: !!ok, resumed: true });
+        return;
+      }
       client.resumeFromWebUser();
       jsonResponse(res, { success: true, resumed: true });
     } else {
@@ -5909,6 +9263,65 @@ function rewardNeedsDesktop(prodId, prodType) {
   }
 
   // 云电脑电源管理操作 API (开机 / 重启 / 关机) —— 支持天翼云与移动云
+  // TeleAgent 专属动作：更新 Token / 立即重连 / 取桌面入口
+  // 与电源、任务动作分开，避免把"保活会话"和"平台电源"混成一条路由。
+  if (req.method === 'POST' && pathname.startsWith('/api/accounts/') && pathname.includes('/teleagent/')) {
+    const parts = pathname.split('/');
+    const accId = parts[3];
+    const action = parts[5] || '';
+    const acc = appConfig.accounts.find(a => a.id === accId && a.platform === 'teleagent');
+    if (!acc) {
+      jsonResponse(res, { error: 'TeleAgent 账号不存在' }, 404);
+      return;
+    }
+
+    const session = getSessionFromReq(req);
+    if (!session) {
+      jsonResponse(res, { error: '未授权：请登录后再操作' }, 401);
+      return;
+    }
+    if (!canUserAccessAccount(session, acc)) {
+      jsonResponse(res, { error: '权限不足：无权操作该账号' }, 403);
+      return;
+    }
+
+    const client = getClient(acc);
+    const body = await parseJsonBody(req).catch(() => ({}));
+    try {
+      if (action === 'token') {
+        const r = await client.updateToken(normalizeOperationToken(body.token || body.cookie));
+        saveConfig(appConfig);
+        jsonResponse(res, { success: true, ...r });
+        return;
+      }
+      if (action === 'relogin') {
+        const ok = await client.relogin('manual');
+        saveConfig(appConfig);
+        if (ok) {
+          jsonResponse(res, { success: true, message: '账号密码登录成功，operationToken 已刷新' });
+        } else {
+          jsonResponse(res, { success: false, error: client.lastReloginError || '自动登录失败' }, 400);
+        }
+        return;
+      }
+      if (action === 'reconnect') {
+        const ok = client.resumeNow();
+        jsonResponse(res, { success: !!ok, message: ok ? '已触发立即重连' : '保活开关已关闭，未启动' });
+        return;
+      }
+      if (action === 'connect-url') {
+        // 观看页传 holdSec=60：由 web-active 5 秒心跳续期；页面关闭后最多 15 秒自动恢复。
+        const r = await client.getConnectUrl({ holdSec: body.holdSec });
+        jsonResponse(res, { success: true, ...r });
+        return;
+      }
+      jsonResponse(res, { error: `不支持的 TeleAgent 动作: ${action}` }, 400);
+    } catch (e) {
+      jsonResponse(res, { error: e.message || 'TeleAgent 操作失败' }, 400);
+    }
+    return;
+  }
+
   if (req.method === 'POST' && (pathname.startsWith('/api/accounts/') || pathname.startsWith('/api/ydpc/')) && (pathname.includes('/power/') || pathname.includes('/boot'))) {
     const session = getSessionFromReq(req);
     if (!session) {
@@ -5964,6 +9377,22 @@ function rewardNeedsDesktop(prodId, prodType) {
         }
         const resPower = await client.powerDesktop(targetInstance, operate);
         jsonResponse(res, resPower);
+        return;
+      }
+
+      // TeleAgent：平台只暴露 start / restart（没有可靠的关机接口）
+      if (acc.platform === 'teleagent') {
+        if (['poweron', 'boot', 'start'].includes(actionLower)) {
+          const r = await client.startInstanceAction();
+          jsonResponse(res, { success: true, message: '已下发启动请求，实例启动需约 1 分钟', ...r });
+          return;
+        }
+        if (['reboot', 'restart'].includes(actionLower)) {
+          const r = await client.restartInstanceAction();
+          jsonResponse(res, { success: true, message: '已下发平台重启，约 3 分钟恢复', ...r });
+          return;
+        }
+        jsonResponse(res, { error: `TeleAgent 不支持该电源操作: ${actionLower}（仅 poweron/reboot）` }, 400);
         return;
       }
 
@@ -6263,6 +9692,113 @@ function rewardNeedsDesktop(prodId, prodType) {
     return;
   }
 
+  // 18.5 超级管理员：完整数据备份导出（users/settings/accounts/devices，不含 logs）
+  if (req.method === 'GET' && pathname === '/api/admin/backup/export') {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请登录后再导出完整备份' }, 401); return; }
+    if (session.role !== 'admin') { jsonResponse(res, { error: '权限不足：仅超级管理员可导出完整备份' }, 403); return; }
+
+    const backupData = {
+      format: FULL_BACKUP_FORMAT,
+      version: FULL_BACKUP_VERSION,
+      exportTime: getBeijingTimeString(),
+      exportedBy: session.username,
+      excluded: ['logs', 'auth_sessions'],
+      settings: appConfig.settings || {},
+      users: appConfig.users || [],
+      accounts: appConfig.accounts || [],
+      devices: collectDeviceFilesForBackup()
+    };
+
+    appendLog('System', `管理员 [${session.username}] 导出了完整数据备份（${backupData.users.length} 个用户 / ${backupData.accounts.length} 个账号；不含日志）`, 'info');
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': `attachment; filename="ctyun_full_backup_${Date.now()}.json"`,
+      'Access-Control-Allow-Origin': '*'
+    });
+    res.end(JSON.stringify(backupData, null, 2));
+    return;
+  }
+
+  // 18.6 超级管理员：完整数据还原（覆盖 users/settings/accounts/devices；绝不触碰 logs）
+  if (req.method === 'POST' && pathname === '/api/admin/backup/restore') {
+    const session = getSessionFromReq(req);
+    if (!session) { jsonResponse(res, { error: '未授权：请登录后再恢复完整备份' }, 401); return; }
+    if (session.role !== 'admin') { jsonResponse(res, { error: '权限不足：仅超级管理员可恢复完整备份' }, 403); return; }
+
+    const body = await parseJsonBody(req);
+    if (!body || body.format !== FULL_BACKUP_FORMAT) {
+      jsonResponse(res, { error: '备份格式不正确：缺少 format=' + FULL_BACKUP_FORMAT }, 400);
+      return;
+    }
+    if (!Array.isArray(body.users) || !Array.isArray(body.accounts)) {
+      jsonResponse(res, { error: '备份格式不正确：users 与 accounts 必须是数组' }, 400);
+      return;
+    }
+
+    const backupUsers = dedupeBackupItems(body.users.filter(u =>
+      u && u.id && u.username && (u.role === 'admin' || u.role === 'user')
+    ));
+    if (!backupUsers.some(u => u.role === 'admin')) {
+      jsonResponse(res, { error: '备份中必须至少包含一个超级管理员账号' }, 400);
+      return;
+    }
+
+    // 防锁死：当前执行恢复的管理员必须保留；同名不同 ID 时明确拒绝。
+    const actingAdmin = authManager.getUserById(session.userId);
+    if (actingAdmin && !backupUsers.some(u => u.id === actingAdmin.id)) {
+      if (backupUsers.some(u => u.username === actingAdmin.username)) {
+        jsonResponse(res, { error: `备份中存在与当前管理员同名（${actingAdmin.username}）但 ID 不同的用户，为避免锁死已中止恢复` }, 400);
+        return;
+      }
+      backupUsers.push(JSON.parse(JSON.stringify(actingAdmin)));
+    }
+
+    const validUserIds = new Set(backupUsers.map(u => String(u.id)));
+    const backupAccounts = dedupeBackupItems(body.accounts.filter(a => a && a.id)).map(a => {
+      const account = { ...a };
+      if (!account.platform) account.platform = 'ctyun';
+      if (!account.ownerId || !validUserIds.has(String(account.ownerId))) account.ownerId = session.userId;
+      return account;
+    });
+
+    // 停止并清理现有保活实例，避免旧账号的 worker 残留。
+    for (const [, client] of clientInstances.entries()) {
+      try { client.stopKeepAliveWorker(); } catch (e) {}
+    }
+    clientInstances.clear();
+
+    appConfig.users = backupUsers;
+    appConfig.accounts = backupAccounts;
+    // 旧备份没有会员字段：补 SVIP 永久，避免恢复后全站停摆。
+    authManager.migrateMembership();
+    if (body.settings && typeof body.settings === 'object' && !Array.isArray(body.settings)) {
+      appConfig.settings = { ...getDefaultConfig().settings, ...body.settings };
+    }
+    const restoredDevices = restoreDeviceFilesFromBackup(body.devices);
+    saveConfig(appConfig);
+
+    try {
+      taskScheduler.scheduleNextRun();
+      taskScheduler.checkStartupCatchup();
+    } catch (e) {}
+
+    // 平滑重启保活（有已保存登录态的账号会自动恢复）。
+    setTimeout(() => {
+      try { initAllKeepAlive(); } catch (e) {}
+    }, 500);
+
+    appendLog('System', `管理员 [${session.username}] 已从完整备份恢复 ${backupUsers.length} 个用户、${backupAccounts.length} 个账号、${restoredDevices} 个设备文件（日志未恢复）`, 'warning');
+    jsonResponse(res, {
+      success: true,
+      users: backupUsers.length,
+      accounts: backupAccounts.length,
+      devices: restoredDevices,
+      requiresRelogin: !backupUsers.some(u => u.id === session.userId)
+    });
+    return;
+  }
+
   // 19. 配置导出与备份接口 (导出当前用户或管理员所有账号与设置)
   if (req.method === 'GET' && pathname === '/api/config/export') {
     const session = getSessionFromReq(req, parsedUrl);
@@ -6283,6 +9819,17 @@ function rewardNeedsDesktop(prodId, prodType) {
       role: session.role,
       settings: session.role === 'admin' ? appConfig.settings : undefined,
       accounts: exportAccounts.map(a => {
+        if (a.platform === 'cloudphone') {
+          return {
+            platform: 'cloudphone',
+            name: a.name || a.user,
+            user: a.user,
+            enabled: a.enabled !== false,
+            features: a.features || { keepAlive: true },
+            sessionCheckIntervalSec: Math.max(60, parseInt(a.sessionCheckIntervalSec, 10) || 3600),
+            requiresInteractiveLogin: true
+          };
+        }
         if (a.platform === 'ecloud') {
           // 移动公众标准化导出（与 ydpc / ctyun 各自独立的分支，绝不混用字段语义）
           return {
@@ -6357,17 +9904,38 @@ function rewardNeedsDesktop(prodId, prodType) {
       jsonResponse(res, { error: '导入失败：未在 JSON 文件中解析到合法的 accounts 数组' }, 400);
       return;
     }
-
     const mode = body.mode || 'merge'; // merge (合并新增) 或 overwrite (覆盖当前名下)
     const targetOwnerId = session.userId;
     const currentUser = authManager.getUserById(targetOwnerId);
 
-    // 配额计算
-    if (currentUser && currentUser.role !== 'admin') {
-      const currentOwned = mode === 'overwrite' ? 0 : appConfig.accounts.filter(a => a.ownerId === targetOwnerId).length;
-      if (currentOwned + importAccounts.length > (currentUser.maxQuota || 2)) {
+    // 配额计算：云电脑 / 移动云手机 / 咪咕云电脑分别按各自配额校验（overwrite 视为从 0 开始）。
+    // 【2026-10-27】云手机与咪咕配额对所有角色生效（含超级管理员），云电脑配额保留管理员豁免。
+    if (currentUser) {
+      const owned = mode === 'overwrite' ? [] : appConfig.accounts.filter(a => a.ownerId === targetOwnerId);
+      const ownedDesktops = owned.filter(a => a.platform !== 'cloudphone' && a.platform !== 'migu').length;
+      const ownedCloudphones = owned.filter(a => a.platform === 'cloudphone').length;
+      const ownedMigu = owned.filter(a => a.platform === 'migu').length;
+      const importedCloudphones = importAccounts.filter(item => item.platform === 'cloudphone').length;
+      const importedMigu = importAccounts.filter(item => item.platform === 'migu').length;
+      const importedDesktops = importAccounts.length - importedCloudphones - importedMigu;
+      const desktopQuota = currentUser.maxQuota || 0;
+      const cloudphoneQuota = currentUser.maxCloudphoneQuota || 0;
+      const miguQuota = currentUser.maxMiguQuota || 0;
+      if (currentUser.role !== 'admin' && ownedDesktops + importedDesktops > desktopQuota) {
         jsonResponse(res, {
-          error: `导入失败：导入后账号数量 (${currentOwned + importAccounts.length}) 超出允许配额上限 (${currentUser.maxQuota}台)！`
+          error: `导入失败：导入后云电脑账号数量 (${ownedDesktops + importedDesktops}) 超出允许配额上限 (${desktopQuota}台)！`
+        }, 400);
+        return;
+      }
+      if (ownedCloudphones + importedCloudphones > cloudphoneQuota) {
+        jsonResponse(res, {
+          error: `导入失败：导入后移动云手机数量 (${ownedCloudphones + importedCloudphones}) 超出允许配额上限 (${cloudphoneQuota}台)！`
+        }, 400);
+        return;
+      }
+      if (ownedMigu + importedMigu > miguQuota) {
+        jsonResponse(res, {
+          error: `导入失败：导入后咪咕云电脑数量 (${ownedMigu + importedMigu}) 超出允许配额上限 (${miguQuota}台)！`
         }, 400);
         return;
       }
@@ -6391,7 +9959,13 @@ function rewardNeedsDesktop(prodId, prodType) {
       // ── 平台归属判定 (第一优先级：显式 platform 标签绝对优先，绝不篡改) ──
       let isYdpc = false;
       let isEcloud = false;
-      if (item.platform === 'ecloud') {
+      let isCloudphone = false;
+      let isMigu = false;
+      if (item.platform === 'cloudphone') {
+        isCloudphone = true;
+      } else if (item.platform === 'migu') {
+        isMigu = true;
+      } else if (item.platform === 'ecloud') {
         isEcloud = true;
       } else if (item.platform === 'ydpc') {
         isYdpc = true;
@@ -6418,15 +9992,21 @@ function rewardNeedsDesktop(prodId, prodType) {
         }
       }
 
-      const platformStr = isEcloud ? 'ecloud' : (isYdpc ? 'ydpc' : 'ctyun');
+      const platformStr = isMigu ? 'migu' : (isCloudphone ? 'cloudphone' : (isEcloud ? 'ecloud' : (isYdpc ? 'ydpc' : 'ctyun')));
 
       // ── 天翼云登录模式判定 (authMode === 'qrcode' 或密码为空均视为扫码绑定) ──
-      const isQrAccount = !isYdpc && (item.authMode === 'qrcode' || !item.password);
+      const isQrAccount = !isCloudphone && !isYdpc && !isMigu && (item.authMode === 'qrcode' || !item.password);
 
       // 如果是 merge，检查手机号/账号名是否已存在同平台账号
       const existing = appConfig.accounts.find(a => a.user === item.user && a.ownerId === targetOwnerId && (a.platform || 'ctyun') === platformStr);
       if (existing) {
         existing.name = item.name || existing.name;
+        if (isCloudphone) {
+          existing.enabled = item.enabled !== false;
+          existing.features = item.features || { keepAlive: true };
+          importedCount++;
+          continue;
+        }
         if (item.password) existing.password = item.password;
         if (isYdpc && item.accountType) existing.accountType = item.accountType;
         if (isYdpc && item.keepaliveInterval) existing.keepaliveInterval = item.keepaliveInterval;
@@ -6442,10 +10022,12 @@ function rewardNeedsDesktop(prodId, prodType) {
         continue;
       }
 
-      const id = (isYdpc ? 'yd_' : (isEcloud ? 'ec_' : 'ct_')) + crypto.randomUUID().substring(0, 8);
+      const id = (isMigu ? 'mg_' : (isCloudphone ? 'cp_' : (isYdpc ? 'yd_' : (isEcloud ? 'ec_' : 'ct_')))) + crypto.randomUUID().substring(0, 8);
       const newAcc = {
         id,
         platform: platformStr,
+        // 导入即视为“此刻新增”，用于新账号任务补跑判定
+        createdAt: new Date().toISOString(),
         ownerId: targetOwnerId,
         accountType: isYdpc ? (item.accountType || 'main') : undefined,
         name: item.name || item.user,
@@ -6458,7 +10040,7 @@ function rewardNeedsDesktop(prodId, prodType) {
         enabled: item.enabled !== false,
         bound: isYdpc ? true : (item.bound !== false),
         sessionExpired: isQrAccount ? true : false,
-        features: item.features || (isEcloud ? buildEcloudDefaultFeatures() : (isYdpc ? {
+        features: item.features || (isMigu || isCloudphone ? { keepAlive: true } : (isEcloud ? buildEcloudDefaultFeatures() : (isYdpc ? {
           keepAlive: true,
           controlPlaneKeepalive: true,
           dataPlaneKeepalive: true
@@ -6470,7 +10052,7 @@ function rewardNeedsDesktop(prodId, prodType) {
           autoRedeem: false,
           // 2026-09-28：移动云自动开机守护默认开启（用户拍板）
           autoBoot: true
-        })),
+        }))),
         redeemConfig: item.redeemConfig || {
           enabled: false,
           targetType: 'redeem',
@@ -6487,30 +10069,39 @@ function rewardNeedsDesktop(prodId, prodType) {
           lastRedeemDate: ''
         },
         vms: isYdpc ? (item.vms || []) : [],
-        desktops: !isYdpc ? (item.desktops || []) : [],
+        desktops: (isYdpc || isMigu) ? [] : (item.desktops || []),
         stats: item.stats || {
           lastSignTime: '',
           lastAiChatTime: '',
           lastHangTime: '',
           hangMinutesToday: 0,
           points: 0,
-          keepAliveStatus: isYdpc ? 'online' : (isQrAccount ? 'offline' : 'online'),
+          keepAliveStatus: isYdpc ? 'online' : (isQrAccount || isCloudphone || isMigu ? 'offline' : 'online'),
           lastError: ''
         }
       };
       appConfig.accounts.push(newAcc);
       importedCount++;
 
-      // 自动唤醒长连接保活
-      const client = getClient(newAcc);
-      if (isYdpc) {
-        client.refreshVms().then(() => {
-          if (newAcc.enabled && newAcc.features?.keepAlive !== false) {
-            client.startKeepAliveWorker();
+      // 自动唤醒长连接保活。
+      // 【2026-10-30】导入同样受会员闸门约束：超出等级的平台账号保留数据但静默冻结，
+      // 绝不因为“导入”这个动作绕过会员限制。
+      if (memberGate(newAcc).allowed) {
+        const client = getClient(newAcc);
+        if (isYdpc) {
+          client.refreshVms().then(() => {
+            if (newAcc.enabled && newAcc.features?.keepAlive !== false) {
+              client.startKeepAliveWorker();
+            }
+          }).catch(() => {});
+        } else if (isMigu) {
+          // 咪咕账号只有自带可复用会话时才静默恢复，否则等用户重新登录。
+          if (newAcc.enabled && (newAcc.miguSession || newAcc.browserStorageState)) {
+            client.startKeepAliveWorker({ interactive: false });
           }
-        }).catch(() => {});
-      } else if (newAcc.password && newAcc.enabled && newAcc.features?.keepAlive !== false) {
-        client.startKeepAliveWorker();
+        } else if ((newAcc.password || isCloudphone) && newAcc.enabled && newAcc.features?.keepAlive !== false) {
+          client.startKeepAliveWorker();
+        }
       }
     }
 
@@ -6528,8 +10119,18 @@ function rewardNeedsDesktop(prodId, prodType) {
 
   // 21. 重启保活守护
   if (req.method === 'POST' && pathname === '/api/keeper/restart') {
-    appendLog('Keeper', '收到重启指令，正在重置所有保活周期...', 'warning');
+    appendLog('Keeper', '收到重启指令，正在重置保活周期...', 'warning');
     for (const [id, client] of clientInstances.entries()) {
+      const account = appConfig.accounts.find(a => a.id === id);
+      if (account && account.platform === 'cloudphone') {
+        // 云手机保活完全依赖当前浏览器里的登录态与 WebSocket。停掉再拉起会被
+        // 平台视为一个新会话，用户就被迫重新短信登录。健康侧车保持原样：
+        // 未运行时补启动，运行中则不动（24h 巡检已停用，统一走常驻/轮换保活）。
+        if (!client.workerRunning && memberGate(account).allowed) {
+          client.startKeepAliveWorker();
+        }
+        continue;
+      }
       client.stopKeepAliveWorker();
     }
     setTimeout(initAllKeepAlive, 1500);
@@ -6569,6 +10170,7 @@ module.exports = {
   appConfig,
   server,
   taskScheduler,
+  syncRedeemStatsFromConfig,
   initAllKeepAlive,
   // 【2026-09-24】导出权威开关解析与平台归属判定，供回归网做**行为断言**
   // （此前只能做静态文本断言；导出后可直接真实调用，防止"长得像但语义错了"）。

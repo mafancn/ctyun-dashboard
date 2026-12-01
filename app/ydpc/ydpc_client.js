@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const { SohoClient } = require('./soho_client');
 const { performCagAuthHold } = require('./cag_client');
 const { MqttKeepAliveClient } = require('./mqtt_client');
@@ -122,26 +123,147 @@ class YdpcClient {
     this.dataPlaneTasks = new Map();
     // 上一次独立观测到的"是否关机"（userServiceId → boolean），用于检测 运行中→已关机 转移
     this._vmPrevOffState = new Map();
+
+    // SOHO 认证失败熔断：账号密码错误/验证码/未设置时，连续每 60s 重登会制造数万条
+    // 无效请求与日志。这里按凭据指纹熔断；用户修改账号或重新验证后自动解除。
+    const persistedAuthBlockUntil = Number(account.stats?.ydpcAuthBlockedUntil) || 0;
+    const persistedAuthFatal = account.stats?.ydpcAuthFatal === true;
+    // 旧版本曾把临时“服务端系统异常”也写成 10 分钟熔断；升级后把这类
+    // 非账号密码错误的长阻断缩短为 60 秒，避免重启后白等 10 分钟。
+    this._authBlockedUntil = persistedAuthBlockUntil > Date.now() && !persistedAuthFatal
+      ? Math.min(persistedAuthBlockUntil, Date.now() + 60000)
+      : persistedAuthBlockUntil;
+    this._lastAuthError = String(account.stats?.lastYdpcAuthError || '');
+    this._authBlockedCred = String(account.stats?.ydpcAuthBlockedCredHash || '');
+    this._authBlockLogged = false;
+  }
+
+  _credentialHash() {
+    const raw = `${this.account.user || ''}\u0000${this.account.password || ''}`;
+    return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 24);
+  }
+
+  isAuthBlocked() {
+    return Number(this._authBlockedUntil) > Date.now();
+  }
+
+  clearAuthBlock() {
+    const had = this._authBlockedUntil > 0 || !!this._lastAuthError;
+    this._authBlockedUntil = 0;
+    this._lastAuthError = '';
+    this._authBlockedCred = '';
+    this._authBlockLogged = false;
+    if (this.account.stats) {
+      delete this.account.stats.ydpcAuthBlockedUntil;
+      delete this.account.stats.lastYdpcAuthError;
+      delete this.account.stats.lastYdpcAuthErrorAt;
+      delete this.account.stats.ydpcAuthFatal;
+      delete this.account.stats.ydpcAuthBlockedCredHash;
+    }
+    if (had) {
+      try { this.saveConfig(); } catch (e) { /* 落盘失败不阻塞 */ }
+      this.appendLog('SOHO', `[${this.account.name || this.account.user}] 登录失败熔断已解除，下一次巡检将重新尝试登录。`, 'info', this.account.name, 'ydpc');
+    }
+    return had;
+  }
+
+  _applyAuthBlockedState(accName) {
+    this.metrics.status = 'offline';
+    this.metrics.lastHeartbeatResult = `SOHO 登录已暂停（${this._lastAuthError || '需要重新验证'}）`;
+    this.account.stats = this.account.stats || {};
+    this.account.stats.keepAliveStatus = 'offline';
+    for (const usid of Array.from(this.dataPlaneTasks.keys())) {
+      this.stopDataPlaneTask(usid, accName);
+    }
+    for (const vm of (this.account.vms || [])) {
+      this._recordVmAction(vm.userServiceId, 'SOHO 登录失效 · 已暂停自动重试，等待重新验证', 'error');
+    }
   }
 
   async login() {
     const accName = this.account.name || this.account.user;
+    const credHash = this._credentialHash();
+
+    // 用户修改了用户名/密码（或重新验证）后，凭据指纹变化 ⇒ 立即解除旧熔断。
+    let clearedBlock = false;
+    if (this._authBlockedCred && credHash && this._authBlockedCred !== credHash) {
+      clearedBlock = true;
+      this._authBlockedUntil = 0;
+      this._lastAuthError = '';
+      this._authBlockedCred = '';
+      this._authBlockLogged = false;
+      if (this.account.stats) {
+        delete this.account.stats.ydpcAuthBlockedUntil;
+        delete this.account.stats.lastYdpcAuthError;
+        delete this.account.stats.lastYdpcAuthErrorAt;
+        delete this.account.stats.ydpcAuthFatal;
+        delete this.account.stats.ydpcAuthBlockedCredHash;
+      }
+      this.appendLog('SOHO', `[${accName}] 检测到登录凭据已更新，解除登录失败熔断。`, 'info', accName, 'ydpc');
+    }
+
+    if (this.isAuthBlocked()) {
+      return { success: false, error: this._lastAuthError, blocked: true, fatal: true };
+    }
+
     try {
       this.appendLog('SOHO', `[${accName}] 正在向中国移动 SOHO 认证中心登录 (类型: ${this.account.accountType === 'sub' ? '独立子账号' : '和家亲主账号'})...`, 'info', accName, 'ydpc');
       const res = await this.sohoClient.login(this.account.user, this.account.password, this.account.accountType || 'main');
-      this.appendLog('SOHO', `[${accName}] ✅ SOHO 鉴权登录成功 (UserId: ${res.userId})`, 'success', accName, 'ydpc');
+      const recovered = this._lastAuthError !== '';
+      this._authBlockedUntil = 0;
+      this._lastAuthError = '';
+      this._authBlockLogged = false;
+      if (this.account.stats) {
+        delete this.account.stats.ydpcAuthBlockedUntil;
+        delete this.account.stats.lastYdpcAuthError;
+        delete this.account.stats.lastYdpcAuthErrorAt;
+        delete this.account.stats.ydpcAuthFatal;
+        delete this.account.stats.ydpcAuthBlockedCredHash;
+      }
+      this.appendLog('SOHO', `[${accName}] ✅ SOHO 鉴权登录成功 (UserId: ${res.userId})${recovered ? '，已恢复自动保活' : ''}`, 'success', accName, 'ydpc');
+      if (recovered || clearedBlock) { try { this.saveConfig(); } catch (e) { /* 落盘失败不阻塞 */ } }
       return { success: true, data: res };
     } catch (err) {
-      this.appendLog('SOHO', `[${accName}] ❌ SOHO 登录失败: ${err.message}`, 'error', accName, 'ydpc');
-      return { success: false, error: err.message };
+      const msg = String(err && err.message ? err.message : 'SOHO 登录失败');
+      // 账号/密码/验证码类错误是确定性的：重试不会自愈，长熔断等用户重新验证。
+      // 网络抖动/服务端系统异常等短熔断，避免一次抖动停掉一整天。
+      const fatal = /账号或密码错误|密码错误|验证码|未设置|账号不存在|用户不存在|认证失败/.test(msg);
+      const blockMs = fatal ? 6 * 60 * 60 * 1000 : 60 * 1000;
+      this._authBlockedUntil = Date.now() + blockMs;
+      this._lastAuthError = msg;
+      this._authBlockedCred = credHash;
+      this.account.stats = this.account.stats || {};
+      this.account.stats.ydpcAuthBlockedUntil = this._authBlockedUntil;
+      this.account.stats.lastYdpcAuthError = msg;
+      this.account.stats.lastYdpcAuthErrorAt = new Date().toISOString();
+      this.account.stats.ydpcAuthFatal = fatal;
+      this.account.stats.ydpcAuthBlockedCredHash = credHash;
+      try { this.saveConfig(); } catch (e) { /* 落盘失败不阻塞 */ }
+      if (!this._authBlockLogged) {
+        this._authBlockLogged = true;
+        const mins = Math.round(blockMs / 60000);
+        this.appendLog(
+          'SOHO',
+          `[${accName}] ❌ SOHO 登录失败: ${msg} —— 自动登录已暂停 ${mins} 分钟${fatal ? '（账号密码/验证码问题，请重新验证）' : '（临时异常，稍后自动重试）'}`,
+          'error', accName, 'ydpc'
+        );
+      }
+      return { success: false, error: msg, blocked: true, fatal };
     }
   }
-
   async refreshVms() {
     const accName = this.account.name || this.account.user;
+    if (this.isAuthBlocked()) {
+      this._applyAuthBlockedState(accName);
+      return false;
+    }
     try {
       if (!this.sohoClient.sohoToken) {
-        await this.login();
+        const loginRes = await this.login();
+        if (!loginRes || loginRes.success === false) {
+          this._applyAuthBlockedState(accName);
+          return false;
+        }
       }
       const vms = await this.sohoClient.listCloudPcs();
 
@@ -255,6 +377,10 @@ class YdpcClient {
           if (old.vendorProbedAt !== undefined) vm.vendorProbedAt = old.vendorProbedAt;
           if (old.vendorProbeStale !== undefined) vm.vendorProbeStale = old.vendorProbeStale;
           if (old._lastAutoBootAt !== undefined) vm._lastAutoBootAt = old._lastAutoBootAt;
+          if (old._lastAutoBootError !== undefined) vm._lastAutoBootError = old._lastAutoBootError;
+          if (old._autoBootBlockedUntil !== undefined) vm._autoBootBlockedUntil = old._autoBootBlockedUntil;
+          if (old._hasNotifiedOff !== undefined) vm._hasNotifiedOff = old._hasNotifiedOff;
+          if (old._hasNotifiedBooting !== undefined) vm._hasNotifiedBooting = old._hasNotifiedBooting;
         } else {
           if (vm.keepaliveEnabled === undefined) vm.keepaliveEnabled = true;
           if (vm.autoBootEnabled === undefined) vm.autoBootEnabled = false;
@@ -792,6 +918,7 @@ class YdpcClient {
     if (!task) return;
     const wasDemoted = task.demoted === true;
     task.failStreak = 0;
+    task._errRetry = 0;
     task.lastProgressAt = Date.now();
     if (wasDemoted) {
       task.demoted = false;
@@ -856,6 +983,67 @@ class YdpcClient {
     return accOn && vmOn;
   }
 
+  /**
+   * 单机自动开机守护执行体。
+   *
+   * 关键顺序：必须在「单机保活开关 / 保活时间轮」判定之前执行。
+   * 历史实现把自动开机放在 vm.keepaliveEnabled === false 的 continue 之后，
+   * 导致用户关掉保活但开启 🛡️ 守护时，机器永远不会被拉起。
+   */
+  async _maybeAutoBootVm(vm, accName) {
+    if (!vm || !isYdpcVmOff(vm)) return false;
+    const armed = this._autoBootArmed(vm);
+    const limited = this.isVmLimitedExpired(vm);
+    if (!armed) {
+      if (!vm._hasNotifiedOff) {
+        vm._hasNotifiedOff = true;
+        this.appendLog('SOHO', `[${accName}][${vm.vmName}] 检测到机器已关机（未开启自动开机守护），本次不自动拉起。`, 'info', accName, 'ydpc');
+        this._recordVmAction(vm.userServiceId, '已关机 · 守护未开启，本次不自动拉起', 'off');
+      }
+      return false;
+    }
+    if (limited) {
+      if (!vm._hasNotifiedOff) {
+        vm._hasNotifiedOff = true;
+        this.appendLog('SOHO', `[${accName}][${vm.vmName}] 检测到机器已关机（当前套餐时长受限），自动开机守护已熔断。`, 'info', accName, 'ydpc');
+        this._recordVmAction(vm.userServiceId, '已关机 · 时长受限，自动开机已熔断', 'off');
+      }
+      return false;
+    }
+    const now = Date.now();
+    if (Number(vm._autoBootBlockedUntil) > now) return false;
+    if (now - (Number(vm._lastAutoBootAt) || 0) <= 10 * 60 * 1000) return false;
+
+    vm._lastAutoBootAt = now;
+    if (!vm._hasNotifiedBooting) {
+      this.appendLog('CAG', `[${accName}][${vm.vmName}] 检测到关机，正在通过 CAG 通道自动拉起...`, 'info', accName, 'ydpc');
+      vm._hasNotifiedBooting = true;
+    }
+    try {
+      await this.bootVmViaCag(vm.userServiceId, accName);
+      vm._hasNotifiedOff = false;
+      vm._hasNotifiedBooting = false;
+      vm._lastAutoBootError = '';
+      vm._autoBootBlockedUntil = 0;
+      this._recordVmAction(vm.userServiceId, '✅ CAG 自动开机指令已下发', 'ok');
+      return true;
+    } catch (e) {
+      const msg = String(e && e.message ? e.message : '未知错误');
+      vm._lastAutoBootError = msg;
+      // 云算粒/余额类失败是平台侧硬限制，10 分钟重试一次只会刷日志且不会成功。
+      // 进入 30 分钟静默等待，并在卡片上明确显示原因。
+      const terminal = /云算粒|余额不足|欠费|已耗尽|已用尽|到期/.test(msg);
+      if (terminal) vm._autoBootBlockedUntil = Date.now() + 30 * 60 * 1000;
+      this.appendLog(
+        'CAG',
+        `[${accName}][${vm.vmName}] 自动开机失败: ${msg}${terminal ? '（已暂停 30 分钟，请补充云算粒/套餐后重试）' : ''}`,
+        'warning', accName, 'ydpc'
+      );
+      this._recordVmAction(vm.userServiceId, `自动开机失败: ${msg}`, 'error');
+      return false;
+    }
+  }
+
   describeVmKeepAlive(vm) {
     const f = (this.account && this.account.features) || {};
     const usid = String((vm && vm.userServiceId) || '');
@@ -910,6 +1098,10 @@ class YdpcClient {
         tone = 'warn';
         actionText = '时长耗尽 · 已关机';
         hintText = '套餐时长已用完，自动开机守护已熔断';
+      } else if (autoBootArmed && Number(vm._autoBootBlockedUntil) > Date.now() && vm._lastAutoBootError) {
+        tone = 'warn';
+        actionText = '自动开机失败 · 等待平台恢复';
+        hintText = `${vm._lastAutoBootError}（30 分钟后重试，请先补充云算粒/套餐）`;
       } else if (autoBootArmed && routeKind === 'SCG') {
         // 【2026-09-26 恢复】SCG 开机已真机打通（CEM 通道），守护对 SCG 机器真实生效：
         tone = 'idle';
@@ -1283,6 +1475,12 @@ class YdpcClient {
               session.errors > 0 ? 'warn' : 'ok'
             );
             task.socket = null;
+            await this._sliceRedialBackoff(task, {
+              elapsedSec: session.elapsedSec,
+              healthy: !(session.errors > 0),
+              holdSec: HOLD_SLICE_S,
+              name
+            });
             continue;
           }
 
@@ -1304,6 +1502,7 @@ class YdpcClient {
           this._noteDataPlaneProgress(task, usid, name);
 
           // 3. 预热 + HB 心跳 hold（阻塞直到切片结束或连接断开）
+          const sliceStartedAt = Date.now();
           const counters = await keepaliveRawZtecLoop(dial.socket, {
             interval: 1.0,
             stopAfter: HOLD_SLICE_S,
@@ -1323,9 +1522,15 @@ class YdpcClient {
             counters.error ? 'warn' : 'ok'
           );
 
-          // 4. 收尾，进入下一轮重拨
+          // 4. 收尾，进入下一轮重拨（提前中断的切片要退避，否则会变成几秒一轮的重拨风暴）
           try { dial.socket.destroy(); } catch (e) { /* 已关闭 */ }
           task.socket = null;
+          await this._sliceRedialBackoff(task, {
+            elapsedSec: (Date.now() - sliceStartedAt) / 1000,
+            healthy: !counters.error,
+            holdSec: HOLD_SLICE_S,
+            name
+          });
         } catch (err) {
           if (!task.running || task.stopFlag) break;
           const errMsg = String(err.message || '');
@@ -1356,12 +1561,18 @@ class YdpcClient {
             await new Promise((r) => setTimeout(r, 60000));
             continue;
           }
-          // 非耗尽类错误（网络抖动 / 拨号失败等）→ 短暂退避后重试
+          // 非耗尽类错误（网络抖动 / 拨号失败等）→ 指数退避，避免 30s 一轮的重拨风暴。
           this._noteDataPlaneFailure(task, usid, name, errMsg);
-          this.appendLog('CAGRAW', `[${name}] 数据面保活异常，30s 后重试：${errMsg}`, 'warning', name, 'ydpc');
+          const retryDelayMs = this._nextDataPlaneErrorDelayMs(task);
+          const retrySec = Math.round(retryDelayMs / 1000);
+          this.appendLog(
+            'CAGRAW',
+            `[${name}] 数据面保活异常，${retrySec >= 60 ? Math.round(retrySec / 60) + ' 分钟' : retrySec + ' 秒'}后重试（第 ${task._errRetry} 次）：${errMsg}`,
+            'warning', name, 'ydpc'
+          );
           try { if (task.socket) task.socket.destroy(); } catch (e) { /* 已关闭 */ }
           task.socket = null;
-          await new Promise((r) => setTimeout(r, 30000));
+          await new Promise((r) => setTimeout(r, retryDelayMs));
         }
       }
       if (this.dataPlaneTasks.get(usid) === task) this.dataPlaneTasks.delete(usid);
@@ -1370,6 +1581,46 @@ class YdpcClient {
     this.appendLog('CAGRAW', `[${name}] 🚀 数据面保活已启动 (userServiceId: ${usid})`, 'info', name, 'ydpc');
     this._recordVmAction(usid, '📡 数据面隧道建立中', 'idle');
     loop().catch(() => {});
+  }
+
+  /**
+   * 数据面短命切片的退避阶梯（60s→120s→240s→480s→16m→30m 封顶）。
+   *
+   * 正常切片会 hold 满 15 分钟，走完直接清零、不引入任何延迟。
+   * 历史上 3s→60s 的阶梯上限太低：一个稳定失败的账号仍会每分钟重拨一次，
+   * 每次都重新 CAG 开机 + TLS 握手，线上单账号两天出现 1456 次退避。
+   * 现在连续失败会快速升到 30 分钟，避免重拨风暴；成功一次立即清零。
+   */
+  _nextDataPlaneErrorDelayMs(task) {
+    const n = (task._errRetry = (task._errRetry || 0) + 1);
+    return Math.min(30 * 60 * 1000, 60 * 1000 * 2 ** Math.min(n - 1, 5));
+  }
+
+  _sliceRedialDelayMs(task, { elapsedSec, healthy, holdSec }) {
+    const expectedSec = Math.max(30, Number(holdSec) || 0);
+    if (healthy && Number(elapsedSec) >= expectedSec * 0.5) {
+      task._sliceRetry = 0;
+      return 0;
+    }
+    const n = (task._sliceRetry = (task._sliceRetry || 0) + 1);
+    return Math.min(30 * 60 * 1000, 60 * 1000 * 2 ** Math.min(n - 1, 5));
+  }
+
+  async _sliceRedialBackoff(task, { elapsedSec, healthy, holdSec, name = '' }) {
+    if (!task.running || task.stopFlag) return 0;
+    const delay = this._sliceRedialDelayMs(task, { elapsedSec, healthy, holdSec });
+    if (delay <= 0) return 0;
+    const n = task._sliceRetry;
+    const expectedSec = Math.max(30, Number(holdSec) || 0);
+    this.appendLog(
+      'CAGRAW',
+      `[${name}] 数据面切片仅存活 ${Math.round(Number(elapsedSec) || 0)}s` +
+      `（正常应 ${Math.round(expectedSec / 60)} 分钟），${Math.round(delay / 1000)}s 后再重拨` +
+      `（第 ${n} 次退避）`,
+      'warning', name, 'ydpc'
+    );
+    await new Promise((r) => setTimeout(r, delay));
+    return delay;
   }
 
   /**
@@ -1573,17 +1824,34 @@ class YdpcClient {
         const isAllChannelsOff = this.account.features?.controlPlaneKeepalive === false &&
                                  this.account.features?.mqttKeepAlive === false &&
                                  this.account.features?.dataPlaneKeepalive === false;
-        if (this.account.features?.keepAlive === false || isAllChannelsOff) {
-          // 账号级保活总开关关闭（或通道全关）→ 停掉所有数据面任务
+        const channelsOff = this.account.features?.keepAlive === false || isAllChannelsOff;
+        // 自动开机守护独立于保活通道：即使保活通道全关，只要还有「已关机 + 守护已开」的机器，
+        // 本轮仍必须继续往下走，不能在这里直接 return。
+        const autoBootWanted = (this.account.vms || []).some(v =>
+          isYdpcVmOff(v) && this._autoBootArmed(v) && !this.isVmLimitedExpired(v)
+        );
+        if (channelsOff) {
+          // 停掉所有数据面任务
           for (const usid of Array.from(this.dataPlaneTasks.keys())) {
             this.stopDataPlaneTask(usid, accName);
           }
           this.metrics.status = 'offline';
           this.metrics.lastHeartbeatResult = '自动化保活通道已全部关闭 (待命中)';
-          // 逐台登记，让"当前动作"在界面上按主机展示关闭原因（而不是停留在旧动作）
-          for (const vm of (this.account.vms || [])) {
-            this._recordVmAction(vm.userServiceId, '全局保活已关闭 · 本机未参与巡检', 'off');
+          if (!autoBootWanted) {
+            // 没有待拉起的关机机 → 保持原有早退，不产生额外网络动作。
+            for (const vm of (this.account.vms || [])) {
+              this._recordVmAction(vm.userServiceId, '全局保活已关闭 · 本机未参与巡检', 'off');
+            }
+            if (this.workerRunning) {
+              this.loopTimer = setTimeout(runCycle, TICK_INTERVAL_MS);
+            }
+            return;
           }
+        }
+
+        // 认证熔断期间：不再刷新列表、不再拨数据面、不再自动开机，等待用户重新验证。
+        if (this.isAuthBlocked()) {
+          this._applyAuthBlockedState(accName);
           if (this.workerRunning) {
             this.loopTimer = setTimeout(runCycle, TICK_INTERVAL_MS);
           }
@@ -1633,6 +1901,19 @@ class YdpcClient {
           }
           if (vm._lastGateNote) vm._lastGateNote = '';
 
+          // 自动开机必须优先于「单机保活关闭」和「保活时间轮」：
+          // 用户可能只想在平台强制关机后拉起，而不想维持长连接保活。
+          await this._maybeAutoBootVm(vm, accName);
+
+          if (channelsOff) {
+            // 保活通道关闭时只执行自动开机，不再启动数据面/控制面动作。
+            this.stopDataPlaneTask(vm.userServiceId, accName);
+            if (isYdpcVmOff(vm)) {
+              this._recordVmAction(vm.userServiceId, '全局保活已关闭 · 仅保留自动开机守护', 'off');
+            }
+            continue;
+          }
+
           // 0. 数据面保活调度（幂等，必须在 continue 之前：即使单机保活关闭
           //    或时间戳未到，也要及时停止/保持数据面任务）。
           //    开关口径：账号级 features.dataPlaneKeepalive + 单机「⚡保活」+ 运行中。
@@ -1664,39 +1945,6 @@ class YdpcClient {
 
           // 时长耗尽判定统一走 isVmLimitedExpired（与数据面调度共用同一份逻辑，避免漂移）
           const isLimitedExpired = this.isVmLimitedExpired(vm);
-
-          // 1. 自动开机守护逻辑（2026-09-23 恢复，走 CAG/CEM 干净通道）
-          // 【2026-09-28 用户拍板】武装判定统一走 _autoBootArmed（含 SCG 的账号默认开；
-          // 纯 ZTE 账号保持默认关 —— ZTE 开机会真实消耗限时套餐时长，需显式开启）。
-          // 时长耗尽的机器由 isLimitedExpired 熔断（网关本就拒绝，避免空转耗接口）。
-          if (isVmOff && this._autoBootArmed(vm) && !isLimitedExpired) {
-            const lastBootAt = vm._lastAutoBootAt || 0;
-            // 冷却期：同一台机器 10 分钟内不重复尝试拉起，避免刷接口
-            if (Date.now() - lastBootAt > 10 * 60 * 1000) {
-              vm._lastAutoBootAt = Date.now();
-              if (!vm._hasNotifiedBooting) {
-                this.appendLog('CAG', `[${accName}][${vm.vmName}] 检测到关机，正在通过 CAG 通道自动拉起...`, 'info', accName, 'ydpc');
-                vm._hasNotifiedBooting = true;
-              }
-              try {
-                await this.bootVmViaCag(vm.userServiceId, accName);
-                vm._hasNotifiedOff = false;
-                vm._hasNotifiedBooting = false;
-                this._recordVmAction(vm.userServiceId, '✅ CAG 自动开机指令已下发', 'ok');
-              } catch (e) {
-                this.appendLog('CAG', `[${accName}][${vm.vmName}] 自动开机失败: ${e.message}`, 'warning', accName, 'ydpc');
-                this._recordVmAction(vm.userServiceId, `自动开机失败: ${e.message}`, 'error');
-              }
-            }
-          } else if (isVmOff && !vm._hasNotifiedOff) {
-            vm._hasNotifiedOff = true;
-            // 【2026-09-28 修复】此处曾写 `!accAutoBootOn || !vmAutoBootOn` —— 两个局部量已随武装判定
-            // 抽取为 _autoBootArmed 而删除，关机且未武装的机器一旦走到本分支就抛 ReferenceError，
-            // 整账号本轮巡检被中断。原因必须从同一入口派生，不得再复制第二份开关判据。
-            const why = this._autoBootArmed(vm) ? '当前套餐时长受限' : '未开启自动开机守护';
-            this.appendLog('SOHO', `[${accName}][${vm.vmName}] 检测到机器已关机（${why}），本次不自动拉起。如需开机请在移动爱家官方 App 连接一次，或开启"自动开机守护"。`, 'info', accName, 'ydpc');
-            this._recordVmAction(vm.userServiceId, `已关机 · ${why}，本次不自动拉起`, 'off');
-          }
 
           const cpOn = this.account.features?.controlPlaneKeepalive !== false;
           // 本轮实际完成的动作（用于按主机维度展示"当前动作"，账号级文案无法区分多机）

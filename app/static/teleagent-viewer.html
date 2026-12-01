@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>天翼云电脑</title>
+<style>
+  html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+  #frame { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; background: #000; display: block; }
+  #loading { position: fixed; inset: 0; z-index: 10; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; background: #000; color: #9ca3af; font: 13px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif; transition: opacity .25s ease; animation: hideLoading .2s ease 9s forwards; }
+  #loading.hidden { opacity: 0; pointer-events: none; }
+  @keyframes hideLoading { to { opacity: 0; visibility: hidden; } }
+  .spinner { width: 28px; height: 28px; border: 3px solid #1f2937; border-top-color: #22c55e; border-radius: 50%; animation: spin .9s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #err { max-width: 560px; padding: 0 24px; text-align: center; color: #fca5a5; display: none; }
+</style>
+</head>
+<body>
+<iframe id="frame" allow="clipboard-read; clipboard-write; fullscreen" allowfullscreen></iframe>
+<div id="loading"><div class="spinner" id="spin"></div><div id="state">正在连接云电脑…</div><div id="err"></div></div>
+<script>
+(function () {
+  const params = new URLSearchParams(location.search);
+  const accId = params.get('accId') || '';
+  const name = params.get('name') || '';
+  const token = localStorage.getItem('ctyun_auth_token') || sessionStorage.getItem('ctyun_auth_token') || '';
+  const frame = document.getElementById('frame');
+  const loading = document.getElementById('loading');
+  const spin = document.getElementById('spin');
+  const stateEl = document.getElementById('state');
+  const errBox = document.getElementById('err');
+  const idPart = encodeURIComponent(accId);
+  let closed = false;
+  let heartbeat = null;
+
+  if (name) document.title = '天翼云电脑 - ' + name;
+
+  function headers() {
+    return token
+      ? { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }
+      : { 'Content-Type': 'application/json' };
+  }
+  function showError(text) {
+    errBox.textContent = text;
+    errBox.style.display = 'block';
+    spin.style.display = 'none';
+    stateEl.textContent = '连接失败';
+    // 取消“9 秒后自动隐藏遮罩”的兜底动画，错误必须让用户看见。
+    loading.style.animation = 'none';
+    loading.style.opacity = '1';
+    loading.style.visibility = 'visible';
+    // 连接失败时停止心跳并立刻恢复保活，避免心跳把 worker 继续按在让位状态。
+    closed = true;
+    if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+    resume(true);
+  }
+  async function beat() {
+    if (closed || !accId) return;
+    try {
+      // 与天翼云电脑完全同一套：5 秒一次 web-active，每次续 15 秒。
+      await fetch('/api/accounts/' + idPart + '/web-active?token=' + encodeURIComponent(token), { method: 'POST' });
+    } catch (e) { /* 网络抖动下一轮再续 */ }
+  }
+  function resume(keepalive) {
+    if (!accId) return;
+    // 与天翼云电脑完全同一套：beforeunload 用 sendBeacon 打 web-close。
+    const url = '/api/accounts/' + idPart + '/web-close?token=' + encodeURIComponent(token);
+    let sent = false;
+    try {
+      if (navigator.sendBeacon) sent = navigator.sendBeacon(url);
+    } catch (e) { sent = false; }
+    if (sent) return;
+    fetch(url, { method: 'POST', keepalive: !!keepalive }).catch(function () {});
+  }
+  async function start() {
+    if (!accId) return showError('缺少账号参数 accId');
+    if (!token) return showError('登录已失效，请回到控制台重新登录后再打开');
+    beat();
+    heartbeat = setInterval(beat, 5000);
+    try {
+      const r = await fetch('/api/accounts/' + idPart + '/teleagent/connect-url', {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ holdSec: 60 })
+      });
+      const d = await r.json().catch(function () { return {}; });
+      if (!r.ok || !d.url) return showError(d.error || '获取云电脑入口失败');
+      frame.onload = function () { loading.classList.add('hidden'); };
+      frame.src = d.url;
+      // 云电脑页面可能长时间保持 loading（长连接不断开），6 秒后无条件收起遮罩，
+      // 让桌面自己的“正在连接”界面可见；否则遮罩会一直挡在前面。
+      setTimeout(function () { loading.classList.add('hidden'); }, 3000);
+    } catch (e) {
+      showError('网络异常：' + e.message);
+    }
+  }
+
+  window.addEventListener('pagehide', function () {
+    closed = true;
+    if (heartbeat) clearInterval(heartbeat);
+    resume(true);
+  });
+  window.addEventListener('beforeunload', function () {
+    closed = true;
+    if (heartbeat) clearInterval(heartbeat);
+    resume(true);
+  });
+
+  start();
+})();
+</script>
+</body>
+</html>

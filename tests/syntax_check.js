@@ -14,9 +14,21 @@ const ROOT = path.resolve(__dirname, '..');
 
 const FILES = [
   'server.js',
+  'app/auth_manager.js',
+  'app/membership.js',
   'app/persist_log.js',
   'app/tasks/native_tasks.js',
   'app/tasks/scheduler.js',
+  'app/tasks/cloudphone_probe.js',
+  'app/cloudphone/web_keepalive_client.js',
+  'app/cloudphone/native_client.js',
+  'app/migu/migu_constants.js',
+  'app/migu/migu_protocol.js',
+  'app/migu/migu_launcher.js',
+  'app/migu/migu_viewer.js',
+  'app/migu/migu_login.js',
+  'app/migu/migu_client.js',
+  'app/vnc_manager.js',
   'app/ydpc/ydpc_client.js',
   'app/ydpc/product_route.js',
   'app/ydpc/cag_boot.js',
@@ -25,7 +37,17 @@ const FILES = [
   'app/ydpc/scg_keepalive.js',
   'app/ecloud/ecloud_engine.js',
   'app/ecloud/ecloud_client.js',
+  'app/teleagent/http_json.js',
+  'app/teleagent/teleagent_api.js',
+  'app/teleagent/login.js',
+  'app/teleagent/ctyun_transport.js',
+  'app/teleagent/clink_channel.js',
+  'app/teleagent/clink_session.js',
+  'app/teleagent/keepalive_worker.js',
+  'app/teleagent/teleagent_client.js',
   'app/static/app.js',
+  'app/static/login.js',
+  'app/captcha.js',
 ];
 
 let failed = 0;
@@ -34,11 +56,16 @@ let failed = 0;
 // 教训：变异验证曾因清单漂移而退化成假 PASS（见 tests/mutation_check.js 的 2026-09-23 修复）。
 const REQUIRED = [
   'server.js',
+  'app/auth_manager.js',
+  'app/membership.js',
   'app/ydpc/product_route.js',
   'app/ydpc/zte_cag_tls.js',
   'app/ydpc/scg_keepalive.js',
   'app/ecloud/ecloud_engine.js',
   'app/ecloud/ecloud_client.js',
+  'app/teleagent/teleagent_client.js',
+  'app/teleagent/keepalive_worker.js',
+  'app/tasks/cloudphone_probe.js',
 ];
 for (const f of REQUIRED) {
   if (!FILES.includes(f)) {

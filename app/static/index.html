@@ -3,56 +3,104 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <title>天翼云 / 移动爱家 保活签到中心</title>
-  <link rel="stylesheet" href="/static/style.css">
+  <title>天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750</title>
+  <script>(function(){try{var t=localStorage.getItem('ui-theme-v4')||'light';document.documentElement.setAttribute('data-theme',t==='dark'?'dark':'light');}catch(e){document.documentElement.setAttribute('data-theme','light');}})();</script>
+  <script>(function(){try{if(localStorage.getItem('sidebar-collapsed-v1')==='1')document.documentElement.classList.add('sidebar-collapsed');}catch(e){}})();</script>
+  <link rel="icon" href="/static/favicon.ico" sizes="any">
+  <link rel="shortcut icon" href="/static/favicon.ico">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+  <link rel="stylesheet" href="/static/style.css?v=3.6.1">
 </head>
 <body>
-  <div class="container">
+  <div class="app-shell">
+    <aside class="app-sidebar" id="app-sidebar">
+      <div class="side-brand">
+        <div class="mark"><img src="/static/logo.png?v=3.6.1" alt="40086.CN"></div>
+        <div class="side-brand-text"><b>40086.CN</b><b class="side-brand-subname">数字云运维</b></div>
+        <button type="button" class="side-close" id="side-close" aria-label="关闭导航菜单" onclick="closeMobileNav()">×</button>
+      </div>
+      <div>
+        <div class="side-label">Workspace</div>
+        <nav class="side-nav">
+          <button type="button" class="on" data-page="dashboard" onclick="navigateToPage('dashboard')">
+            <span class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span><span class="txt">总览</span>
+          </button>
+          <button type="button" data-page="accounts" class="auth-only" onclick="navigateToPage('accounts')">
+            <span class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg></span><span class="txt">账号管理</span>
+          </button>
+          <button type="button" data-page="logs" class="auth-only" onclick="navigateToPage('logs')">
+            <span class="ico"><svg viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h10"/></svg></span><span class="txt">运行日志</span>
+          </button>
+          <button type="button" data-page="profile" class="auth-only" onclick="navigateToPage('profile')">
+            <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.5"/><path d="M4.5 20a7.5 7.5 0 0 1 15 0"/></svg></span><span class="txt">个人中心</span>
+          </button>
+          <button type="button" data-page="settings" class="admin-only" onclick="navigateToPage('settings')">
+            <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.62.68 1.05 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg></span><span class="txt">系统设置</span>
+          </button>
+          <button type="button" data-page="users" class="admin-only" onclick="navigateToPage('users')">
+            <span class="ico"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0"/><path d="M17 8h4M19 6v4"/></svg></span><span class="txt">用户与配额</span>
+          </button>
+        </nav>
+      </div>
+      <div class="side-foot">
+        <a class="side-friend-link" href="https://hub.40086.cn/" target="_blank" rel="noopener noreferrer" title="友情链接：数字社区（新标签页打开）">
+          <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg></span>
+          <span class="txt">友情链接 · 数字社区</span>
+          <span class="arrow">↗</span>
+        </a>
+        <div class="side-stats" id="site-stats-bar" title="站点访问统计">
+          <div class="side-stats-row"><span class="k">今日活跃</span><span class="v"><b id="site-stat-active">-</b><span class="u">人</span></span></div>
+          <div class="side-stats-row"><span class="k">今日更新</span><span class="v"><b id="site-stat-updates">-</b><span class="u">个</span></span></div>
+          <div class="side-stats-row"><span class="k">本站已有</span><span class="v"><b id="site-stat-total">-</b><span class="u">人访问</span></span></div>
+          <div class="side-stats-row"><span class="k">今日已有</span><span class="v"><b id="site-stat-today">-</b><span class="u">人访问</span></span></div>
+          <div class="side-stats-row side-stats-ip"><span class="k">您的 IP</span><span class="v" id="site-stat-ip">-</span></div>
+        </div>
+        <div class="side-card side-status-card">
+          <div class="side-stats-row side-status-row">
+            <span class="k">运行状态</span>
+            <span class="v side-status-value"><span class="dot"></span><span id="side-run-state">服务在线</span></span>
+          </div>
+          <div class="side-stats-row side-uptime-row">
+            <span class="k">累计运行</span>
+            <span class="v" id="side-uptime">-</span>
+          </div>
+        </div>
+        <div class="side-version" id="side-version">📌 当前版本: <b>V3.6.1</b></div>
+        <button type="button" class="side-disclaimer" id="side-disclaimer" onclick="openModal('disclaimer-modal')">⚠️ 免责声明 · 点击查看</button>
+      </div>
+      <button type="button" class="side-collapse" id="side-collapse" onclick="toggleSidebarCollapse()" title="收起/展开侧边栏">
+        <span class="ico" id="side-collapse-icon">«</span><span class="txt">收起侧边栏</span>
+      </button>
+    </aside>
+    <div class="mobile-nav-backdrop" id="mobile-nav-backdrop" aria-hidden="true" onclick="closeMobileNav()"></div>
+    <div class="app-main">
+      <div class="container">
     <!-- 顶部导航 -->
     <header>
       <div class="logo-group">
-        <div class="logo-icon">☁️</div>
+        <button type="button" class="mobile-nav-toggle" id="mobile-nav-toggle" aria-label="打开导航菜单" aria-controls="app-sidebar" aria-expanded="false" onclick="toggleMobileNav()">☰</button>
+        <div class="logo-icon"><img src="/static/logo.png?v=3.6.1" alt="天翼云控制台"></div>
         <div class="title-group">
-          <h1 id="main-system-title">天翼云 / 移动爱家 保活签到中心</h1>
+          <h1 id="main-system-title">天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750</h1>
           <p style="font-size: 13px; color: var(--text-muted); margin-top: 2px;">多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机</p>
         </div>
       </div>
       <div class="header-actions">
-        <!-- 未登录时仅显示登录/注册按钮 -->
-        <button class="btn btn-primary" id="btn-auth-action" onclick="openAuthModal()">🔑 立即登录</button>
+        <button type="button" class="theme-toggle" id="theme-toggle" title="切换深色/浅色主题" onclick="toggleUiTheme()">☾</button>
 
-        <!-- 登录后呈现的精简导航区：仅保留「➕ 添加云电脑」、「⚙️ 系统设置下拉」以及「头像下拉框」 -->
+        <!-- 登录后呈现的精简导航区：仅保留「➕ 添加云电脑」 -->
         <div id="logged-actions-group" class="hidden" style="display: flex; align-items: center; gap: 10px;">
           <button class="btn btn-primary" onclick="openAddAccountModal()">➕ 添加云电脑</button>
-
-          <!-- 系统管理下拉菜单栏 (仅超级管理员可见) -->
-          <div class="user-dropdown hidden" id="settings-dropdown-container">
-            <button class="btn" onclick="toggleSettingsMenu()">⚙️ 系统管理 ▾</button>
-            <div class="dropdown-menu hidden" id="settings-dropdown-menu">
-              <button class="dropdown-item" onclick="openSettingsModal(); hideSettingsMenu();">⚙️ 全局系统与平台调度</button>
-              <button class="dropdown-item" onclick="openAdminUsersModal(); hideSettingsMenu();">👥 用户与配额管理</button>
-              <button class="dropdown-item" onclick="restartKeeper(); hideSettingsMenu();">🔄 重启保活</button>
-              <button class="dropdown-item" onclick="openBackupModal(); hideSettingsMenu();">📦 备份与还原 (JSON)</button>
-            </div>
-          </div>
-
-          <!-- 用户头像与收拢下拉菜单 (所有用户通用：个人通知、修改密码、退出登录) -->
-          <div class="user-dropdown" id="user-dropdown-container">
-            <div class="avatar-btn" id="header-avatar" onclick="toggleUserMenu()" title="个人中心">U</div>
-            <div class="dropdown-menu hidden" id="user-dropdown-menu">
-              <div style="padding: 8px 16px; font-size: 12px; color: var(--text-muted); border-bottom: 1px solid var(--border);">
-                登录身份: <span id="dropdown-username" style="font-weight: 700; color: #0f172a;">admin</span>
-              </div>
-              <button class="dropdown-item" onclick="openUserNotifyModal(); hideUserMenu();">🔔 个人消息通知设置</button>
-              <button class="dropdown-item" id="menu-change-pwd" onclick="openChangePwdModal(); hideUserMenu();">🔒 修改密码</button>
-              <div class="dropdown-divider"></div>
-              <button class="dropdown-item" onclick="logoutUser(); hideUserMenu();" style="color: var(--danger);">🚪 退出登录</button>
-            </div>
-          </div>
         </div>
       </div>
     </header>
 
+    <!-- 会员状态横幅（全局） -->
+    <!-- 会员状态横幅（到期 / 临期 / 等级不足时显示） -->
+    <div class="membership-banner hidden" id="membership-banner"></div>
+
+    <!-- ================= 独立页面：总览 ================= -->
+    <div class="page-view" id="page-dashboard">
     <!-- 统计卡片 (未登录时不渲染显示) -->
     <div class="stats-grid hidden" id="main-stats-grid">
       <div class="stat-card">
@@ -79,24 +127,108 @@
       <div class="stat-card" style="cursor: pointer;" onclick="openPointsDetailModal()" title="点击查看各云电脑今日积分明细">
         <div class="stat-icon">🎁</div>
         <div class="stat-info">
-          <div class="stat-value" id="stat-points" style="color: #16a34a;">0</div>
+          <div class="stat-value" id="stat-points" style="color: var(--success);">0</div>
           <div class="stat-label">每日已获得积分 (查看明细 ↗)</div>
         </div>
       </div>
     </div>
+    <!-- 登录后总览：平台矩阵 / 异常 / 任务 / 快捷操作 / 动态 -->
+    <div class="ov-dashboard" id="overview-dashboard">
+      <div class="ov-grid">
+        <section class="ov-card">
+          <div class="ov-head">
+            <div class="ov-title">🛰️ 平台健康矩阵</div>
+            <div class="ov-sub">在线 / 总数 · 异常一目了然</div>
+          </div>
+          <div class="ov-body" id="ov-platform-list">
+            <div class="ov-empty">正在加载平台状态...</div>
+          </div>
+        </section>
+        <section class="ov-card">
+          <div class="ov-head">
+            <div class="ov-title">🚨 需要处理</div>
+            <div class="ov-sub">按严重程度排序</div>
+          </div>
+          <div class="ov-body">
+            <div id="ov-alert-list"><div class="ov-empty">正在检查...</div></div>
+            <div class="ov-hint" id="ov-alert-hint">建议先处理登录态失效，再处理画面卡死；离线设备可进入账号管理查看最近探针。</div>
+          </div>
+        </section>
+      </div>
 
+      <div class="ov-grid">
+        <section class="ov-card">
+          <div class="ov-head">
+            <div class="ov-title">✅ 今日任务进度</div>
+            <div class="ov-sub" id="ov-task-time">今日实时统计</div>
+          </div>
+          <div class="ov-body" id="ov-task-list">
+            <div class="ov-empty">正在加载任务进度...</div>
+          </div>
+        </section>
+        <section class="ov-card">
+          <div class="ov-head">
+            <div class="ov-title">⚡ 快捷操作与服务状态</div>
+          </div>
+          <div class="ov-body">
+            <div class="ov-quick">
+              <button type="button" onclick="openAddAccountModal()"><span class="qi">＋</span>添加云电脑</button>
+              <button type="button" onclick="loadAccounts()"><span class="qi">⟳</span>刷新全部状态</button>
+              <button type="button" onclick="navigateToPage('logs')"><span class="qi">≡</span>查看运行日志</button>
+              <button type="button" onclick="navigateToPage('profile')"><span class="qi">♙</span>个人中心</button>
+              <button type="button" class="admin-only" onclick="restartKeeper()"><span class="qi">⟳</span>重启保活</button>
+              <button type="button" class="admin-only" onclick="openBackupModal()"><span class="qi">⛁</span>备份与还原</button>
+            </div>
+            <div class="ov-service">
+              <div class="ov-srow"><span>运行状态</span><b class="ov-green">● 服务在线</b></div>
+              <div class="ov-srow"><span>累计运行</span><b id="ov-uptime">-</b></div>
+              <div class="ov-srow"><span>今日更新</span><b id="ov-updates">-</b></div>
+              <div class="ov-srow"><span>当前版本</span><b>V3.6.1</b></div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section class="ov-card">
+        <div class="ov-head">
+          <div class="ov-title">🕒 最近重要动态</div>
+          <div class="ov-sub">仅展示关键事件</div>
+        </div>
+        <div class="ov-body ov-activity" id="ov-activity-list">
+          <div class="ov-empty">暂无重要动态</div>
+        </div>
+      </section>
+    </div>
+
+    <!-- 游客引导 -->
+    <div class="guest-landing" id="guest-landing">
+      <div class="guest-landing-icon">🔒</div>
+      <h3>请登录后查看与管理云电脑</h3>
+      <p>为保障账号隐私安全与多用户隔离，未登录访客无法查看或添加云电脑。请登录已有账号，或免费注册新账号开启独立后台。</p>
+      <div class="guest-landing-actions">
+        <button class="btn btn-primary" onclick="location.href = '/login'">🔑 立即登录</button>
+        <button class="btn" onclick="location.href = '/login?mode=register'">✨ 免费注册新用户</button>
+      </div>
+    </div>
+    </div>
+
+    <!-- ================= 独立页面：账号管理 ================= -->
+    <div class="page-view hidden" id="page-accounts">
     <!-- 账号列表区域 -->
     <div class="section-header hidden" id="main-section-header">
       <div class="section-title">
         <span>📋</span> 账号管理与自动化配置
       </div>
-      <div style="display: flex; gap: 8px; align-items: center;">
+      <div class="section-actions" style="display: flex; gap: 8px; align-items: center;">
         <!-- 平台视图切换 Tab (双云平台并存时自动智能呈现) -->
-        <div id="account-view-tabs-group" style="display: none; gap: 4px; background: #f1f5f9; padding: 2px 4px; border-radius: var(--radius-sm); border: 1px solid var(--border);">
+        <div id="account-view-tabs-group" style="display: none; gap: 4px; background: var(--bg-muted); padding: 2px 4px; border-radius: var(--radius-sm); border: 1px solid var(--border);">
           <button class="btn btn-sm btn-primary" id="view-tab-all" onclick="switchAccountViewTab('all')">🌐 全部设备</button>
           <button class="btn btn-sm" id="view-tab-ctyun" onclick="switchAccountViewTab('ctyun')">☁️ 天翼云电脑</button>
           <button class="btn btn-sm" id="view-tab-ydpc" onclick="switchAccountViewTab('ydpc')">🏠 移动爱家</button>
           <button class="btn btn-sm" id="view-tab-ecloud" onclick="switchAccountViewTab('ecloud')">📡 移动公众</button>
+          <button class="btn btn-sm" id="view-tab-cloudphone" onclick="switchAccountViewTab('cloudphone')">📱 移动云手机</button>
+          <button class="btn btn-sm" id="view-tab-migu" onclick="switchAccountViewTab('migu')">🎮 咪咕云电脑</button>
+          <button class="btn btn-sm" id="view-tab-teleagent" onclick="switchAccountViewTab('teleagent')">🤖 TeleAgent</button>
         </div>
         <button class="btn-refresh" onclick="loadAccounts()">🔄 刷新列表</button>
       </div>
@@ -105,7 +237,10 @@
     <div class="accounts-grid" id="accounts-container">
       <!-- 动态加载账号卡片 -->
     </div>
+    </div>
 
+    <!-- ================= 独立页面：运行日志 ================= -->
+    <div class="page-view hidden" id="page-logs">
     <!-- 实时控制台日志 (全双工智能防刷屏折叠与高质感终端视窗) -->
     <div class="log-panel hidden" id="main-log-panel">
       <div class="log-header">
@@ -126,6 +261,9 @@
             <button class="btn btn-sm" id="tab-platform-ctyun" onclick="switchPlatformFilter('ctyun')">☁️ 天翼云</button>
             <button class="btn btn-sm" id="tab-platform-ydpc" onclick="switchPlatformFilter('ydpc')">🏠 移动爱家</button>
             <button class="btn btn-sm" id="tab-platform-ecloud" onclick="switchPlatformFilter('ecloud')">📡 移动公众</button>
+            <button class="btn btn-sm" id="tab-platform-cloudphone" onclick="switchPlatformFilter('cloudphone')">📱 移动云手机</button>
+            <button class="btn btn-sm" id="tab-platform-migu" onclick="switchPlatformFilter('migu')">🎮 咪咕云电脑</button>
+            <button class="btn btn-sm" id="tab-platform-teleagent" onclick="switchPlatformFilter('teleagent')">🤖 TeleAgent</button>
           </div>
 
           <!-- 业务事件子按钮（【2026-09-24 用户要求·第三轮】顺序 = 全部 → 心跳保活 → 任务，且默认选中「全部」） -->
@@ -136,6 +274,7 @@
           </div>
 
           <div class="log-action-group">
+            <button class="btn btn-sm" id="btn-load-history" onclick="loadEarlierLogs()" title="从磁盘加载当前平台更早的日志（保留昨天与今天）">⏪ 加载更早</button>
             <button class="btn btn-sm" onclick="clearLogs()">清屏</button>
             <button class="btn btn-sm" id="btn-autoscroll" onclick="toggleAutoScroll()">自动滚动: 开</button>
           </div>
@@ -144,6 +283,297 @@
       <div class="log-content" id="log-content">
         <div class="log-line"><span class="log-time">[系统]</span> 等待日志流就绪...</div>
       </div>
+    </div>
+    </div>
+
+    <!-- ================= 独立页面：全局系统与平台调度 (仅超级管理员) ================= -->
+    <div class="page-view hidden" id="page-settings">
+      <div class="page-head">
+        <div class="page-head-main">
+          <button class="btn btn-sm" onclick="navigateToPage('dashboard')">← 返回控制台</button>
+          <div>
+            <h2 class="page-title">⚙️ 全局系统与平台调度</h2>
+            <p class="page-desc">配置每日任务触发时间、分项 Cron、平台品牌与普通用户默认配额，保存后即时热重载。</p>
+          </div>
+        </div>
+        <div class="page-head-actions">
+          <button class="btn" onclick="navigateToPage('dashboard')">取消</button>
+          <button class="btn btn-primary" onclick="saveSettings()">保存系统配置</button>
+        </div>
+      </div>
+
+      <div class="page-grid">
+        <div class="page-stack">
+        <section class="page-card">
+          <h3 class="page-card-title">⏰ 精准时间点自动化调度</h3>
+          <p class="page-card-desc">北京时间，零空转超低功耗模式；支持重启补跑兜底。</p>
+          <div class="form-group">
+            <label>每日任务准时触发时间点 (主调度中心)</label>
+            <input type="text" class="form-control" id="cron-task-time" value="01:20" placeholder="01:20">
+            <div class="form-text">【主调度兜底规则】支持设定单个或多个时间点（如 <code>01:20</code> 或 <code>01:20, 12:00</code>）。到达设定时间触发所有账号中<b>未配置分项 Cron 的任务分项</b>；已配置分项 Cron 的分项由其自身规则精准管辖，主时间点自动跳过，绝不重复执行。</div>
+          </div>
+          <details class="page-details" id="details-sub-cron">
+            <summary>高级：分项 Cron 表达式自定义 (精准管辖规则)</summary>
+            <div class="page-details-body">
+              <div class="page-switch-row">
+                <span class="page-switch-label">启用分项 Cron 独立管辖规则</span>
+                <label class="switch">
+                  <input type="checkbox" id="cron-enable-sub" onchange="toggleSubCronInputs(this.checked)">
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div class="form-text" style="margin-bottom: 10px; line-height: 1.6;">
+                优先级说明：未启动本开关，或启动但未填写任何具体规则时，<b>所有分项一律以上方主调度中心的时间节点为准</b>；一旦某分项填写了 Cron 表达式，<b>该分项即完全由自己的 Cron 精准管辖</b>，主调度时间点到点时自动跳过该分项，仅在 Cron 匹配的时间点独立触发，互不干扰、绝不重复执行。开机补跑同样遵循此管辖规则。
+              </div>
+              <div id="sub-cron-inputs-container">
+                <div class="form-group">
+                  <label>每日签到打卡 Cron</label>
+                  <input type="text" class="form-control" id="cron-sign" placeholder="0 2 * * *">
+                </div>
+                <div class="form-group">
+                  <label>AI 智能对话积分 Cron</label>
+                  <input type="text" class="form-control" id="cron-aichat" placeholder="0 3,20 * * *">
+                </div>
+                <div class="form-group">
+                  <label>云电脑挂机守护 Cron</label>
+                  <input type="text" class="form-control" id="cron-hang" placeholder="0 4,6 * * *">
+                </div>
+                <div class="form-group">
+                  <label>自动兑换与抽奖检查 Cron</label>
+                  <input type="text" class="form-control" id="cron-redeem" placeholder="0 7 * * *">
+                </div>
+              </div>
+            </div>
+          </details>
+        </section>
+
+          <section class="page-card">
+            <h3 class="page-card-title">📦 配置导出与备份还原</h3>
+            <p class="page-card-desc">完整导出/恢复用户、账号、系统设置与设备文件；日志和登录会话不参与备份。</p>
+            <div class="form-text" style="line-height: 1.7; margin-bottom: 12px;">
+              备份文件包含账号凭据与用户密码哈希，请妥善保管。恢复会覆盖当前用户、账号与系统设置，完成后自动落盘并重启保活。
+            </div>
+            <div style="display: flex; gap: 10px; flex-wrap: wrap; align-items: center;">
+              <button class="btn btn-primary" onclick="openBackupModal()">📦 打开配置导出与备份还原</button>
+              <button class="btn" onclick="restartKeeper()" title="重启后台保活守护进程">🔄 重启保活</button>
+            </div>
+          </section>
+        </div>
+
+        <div class="page-stack">
+          <section class="page-card">
+            <h3 class="page-card-title">🏷️ 平台与品牌个性化</h3>
+            <p class="page-card-desc">管理员修改后全局即时同步生效。</p>
+            <div class="form-group">
+              <label>控制台主标题名称</label>
+              <input type="text" class="form-control" id="set-system-title" placeholder="天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750">
+              <div class="form-text">自定义顶部主标题。</div>
+            </div>
+            <div class="form-group">
+              <label>控制台副标题名称</label>
+              <input type="text" class="form-control" id="set-system-subtitle" placeholder="多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机">
+              <div class="form-text">自定义主标题下方的功能特性副标题。</div>
+            </div>
+          </section>
+
+          <section class="page-card">
+            <h3 class="page-card-title">👥 多用户开放注册与默认配额</h3>
+            <div class="page-switch-row">
+              <span class="page-switch-label">开放新用户自行注册 (默认关闭)</span>
+              <label class="switch">
+                <input type="checkbox" id="set-allow-reg">
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="form-group">
+              <label>新用户注册说明</label>
+              <div class="form-text" style="line-height: 1.7;">
+                新注册用户固定为<b>普通用户</b>：云电脑 / 移动云手机 / 咪咕云电脑三项配额均为 <b>0</b>，且默认为<b>无会员</b>。
+                请注册后在「用户与配额管理」中为其开通会员等级与对应配额，否则无法添加或运行任何账号。
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      </div>
+
+    <!-- ================= 独立页面：个人中心 (登录用户) ================= -->
+    <div class="page-view hidden" id="page-profile">
+      <div class="page-head">
+        <div class="page-head-main">
+          <button class="btn btn-sm" onclick="navigateToPage('dashboard')">← 返回控制台</button>
+          <div>
+            <h2 class="page-title">👤 个人中心</h2>
+            <p class="page-desc">查看登录身份与会员状态，管理个人通知、密码和登录会话。</p>
+          </div>
+        </div>
+      </div>
+
+      <section class="page-card pc-identity-card">
+        <h3 class="page-card-title">登录身份</h3>
+        <div class="pc-identity">
+          <div class="pc-avatar" id="pc-avatar">U</div>
+          <div style="min-width: 0;">
+            <div class="pc-name" id="pc-username">-</div>
+            <div class="pc-role" id="pc-role">-</div>
+          </div>
+          <button type="button" class="btn btn-danger pc-logout-btn" onclick="openLogoutConfirm()" title="退出当前账号">🚪 退出登录</button>
+        </div>
+        <div id="pc-membership-badge" class="membership-badge hidden" style="margin-top: 10px;"></div>
+      </section>
+
+      <div class="pc-profile-grid">
+      <section class="page-card" id="pc-security-section" style="min-width: 0;">
+        <h3 class="page-card-title">🔒 账号与安全</h3>
+<div id="admin-change-username-group" class="hidden" style="background: var(--bg-card); padding: 12px 14px; border-radius: 8px; margin-bottom: 8px; border: 1px solid var(--border);">
+          <label style="font-weight: 700; color: var(--text-main); font-size: 13px;">修改管理员用户名</label>
+          <div style="display: flex; gap: 8px; margin-top: 6px;">
+            <input type="text" class="form-control" id="new-admin-username" placeholder="输入新管理员用户名">
+            <button class="btn btn-sm btn-primary" onclick="submitChangeUsername()" style="white-space: nowrap;">保存用户名</button>
+          </div>
+        </div>
+
+        <!-- 个性化头像修改 -->
+        <div class="form-group" style="background: var(--bg-muted); padding: 14px; border-radius: var(--radius); border: 1px solid var(--border); margin-bottom: 8px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
+            <label style="font-weight: 700; color: var(--text-main); font-size: 13px; margin-bottom: 0;">个性化头像设置</label>
+            <div id="current-avatar-preview" style="width: 36px; height: 36px; border-radius: 50%; background: var(--text-main); color: var(--bg-surface); display: inline-flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 700; box-shadow: 0 2px 6px rgba(0,0,0,0.15);">A</div>
+          </div>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;" id="avatar-presets-container">
+            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('👨‍💻')">👨‍💻</button>
+            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🤖')">🤖</button>
+            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('👑')">👑</button>
+            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🚀')">🚀</button>
+            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('⚡')">⚡</button>
+            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🐱')">🐱</button>
+            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🦊')">🦊</button>
+            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🛡️')">🛡️</button>
+            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🌟')">🌟</button>
+          </div>
+          <div style="display: flex; gap: 8px;">
+            <input type="text" class="form-control" id="custom-user-avatar" placeholder="自定义文字或 Emoji (例如 🌟 或 鹏)" maxlength="6" style="flex: 1;" oninput="updateAvatarPreview(this.value)">
+            <button type="button" class="btn btn-sm btn-primary" onclick="submitChangeAvatar()" style="white-space: nowrap;">保存头像</button>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>修改密码</label>
+          <input type="password" class="form-control" id="new-user-pwd" placeholder="请输入至少5位的新密码">
+        </div>
+        <div class="form-group">
+          <label>确认新密码</label>
+          <input type="password" class="form-control" id="confirm-user-pwd" placeholder="请再次输入新密码">
+        </div>
+        <div class="pc-form-actions">
+          <button class="btn btn-primary" onclick="submitChangePassword()">确认修改密码</button>
+        </div>
+      </section>
+
+      <section class="page-card" id="pc-notify-section" style="min-width: 0;">
+        <h3 class="page-card-title">🔔 个人消息通知设置</h3>
+<p style="font-size: 13px; color: var(--text-muted); margin-bottom: 12px; line-height: 1.5;">
+          配置仅推送给您个人的专属通知通道。系统将仅向此通道推送<b>属于您名下云主机</b>的每日任务达成、积分变动、登录失效告警等信息。
+        </p>
+        <div class="form-group">
+          <div style="display: flex; align-items: center; gap: 10px;">
+            <label class="switch">
+              <input type="checkbox" id="user-notify-enabled">
+              <span class="slider"></span>
+            </label>
+            <span style="font-size: 13px; font-weight: 600;">开启个人消息推送</span>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>推送渠道</label>
+          <select class="form-control" id="user-notify-channel" onchange="onUserNotifyChannelChange(true)">
+            <option value="webhook">通用 Webhook (JSON)</option>
+            <option value="qywx">企业微信机器人 (WeChat Work)</option>
+            <option value="dingtalk">钉钉机器人 (DingTalk Webhook)</option>
+            <option value="feishu">飞书机器人 (Feishu / Lark Webhook)</option>
+            <option value="serverchan">Server 酱 (Turbo)</option>
+            <option value="pushplus">PushPlus (推送加)</option>
+            <option value="bark">Bark (iOS)</option>
+            <option value="telegram">Telegram 机器人</option>
+          </select>
+        </div>
+        <div class="form-group" id="group-user-notify-token">
+          <label id="user-notify-token-label">Webhook URL</label>
+          <input type="text" class="form-control" id="user-notify-token" placeholder="请输入对应 Key 或 URL">
+        </div>
+        <div class="form-group hidden" id="group-user-notify-secret">
+          <label id="user-notify-secret-label">加签密钥 (Secret / 选填)</label>
+          <input type="text" class="form-control" id="user-notify-secret" placeholder="例如钉钉 SEC... 或飞书签名密钥 (如未开启加签请留空)">
+          <div class="form-text" id="user-notify-secret-hint">若机器人在钉钉中开启了【加签】安全设置，请在此填写以 SEC 开头的密钥（或直接拼在 Webhook 地址后）；若仅使用关键词或无安全设置请留空。</div>
+        </div>
+        <div class="form-group">
+          <label>自定义通知标题模板 (留空默认)</label>
+          <input type="text" class="form-control" id="user-notify-title-tpl" placeholder="{title} - {account}">
+        </div>
+        <div class="form-group">
+          <label>自定义通知内容模板 (留空默认)</label>
+          <textarea class="form-control" id="user-notify-content-tpl" rows="2" placeholder="{content}"></textarea>
+          <div class="form-text">支持插值变量：<code>{title}</code>、<code>{content}</code>、<code>{account}</code>、<code>{task}</code>、<code>{status}</code>、<code>{time}</code></div>
+        </div>
+        <div style="display:flex; justify-content:flex-end; margin-top:4px;">
+          <button class="btn btn-sm btn-success" type="button" onclick="testUserNotify()">📨 立即测试推送</button>
+        </div>
+        <div class="pc-form-actions">
+          <button class="btn btn-primary" onclick="saveUserNotify()">保存个人推送设置</button>
+        </div>
+      </section>
+      </div>
+    </div>
+
+    <!-- ================= 独立页面：平台用户与配额管理 (仅超级管理员) ================= -->
+    <div class="page-view hidden" id="page-users">
+      <div class="page-head">
+        <div class="page-head-main">
+          <button class="btn btn-sm" onclick="navigateToPage('dashboard')">← 返回控制台</button>
+          <div>
+            <h2 class="page-title">👥 平台用户与配额管理</h2>
+            <p class="page-desc">查看所有已注册用户，设置 VIP / SVIP 会员等级与到期时间，并分别调整云电脑、移动云手机、咪咕云电脑三项独立配额。</p>
+          </div>
+        </div>
+        <div class="page-head-actions">
+          <button class="btn" onclick="loadAdminUsers()">🔄 刷新列表</button>
+        </div>
+      </div>
+
+      <section class="page-card">
+        <div class="page-toolbar">
+          <input type="text" class="form-control" id="admin-users-search" placeholder="🔍 搜索用户名…"
+                 autocomplete="off" oninput="filterAdminUsers()">
+          <select class="form-control admin-level-filter" id="admin-users-level-filter"
+                  onchange="filterAdminUsers()" title="按当前生效的会员等级筛选">
+            <option value="all">全部会员</option>
+            <option value="vip">VIP</option>
+            <option value="svip">SVIP</option>
+            <option value="none">无会员</option>
+          </select>
+          <span id="admin-users-count" class="page-count"></span>
+          <button type="button" class="btn btn-sm" onclick="clearAdminUsersSearch()">清空</button>
+        </div>
+        <div class="page-table-scroll">
+          <table class="responsive-table page-table admin-users-table">
+            <thead>
+              <tr>
+                <th>用户名</th>
+                <th>角色</th>
+                <th>会员等级</th>
+                <th>到期时间</th>
+                <th>云电脑<br><span class="admin-th-sub">已加 / 配额</span></th>
+                <th>云手机<br><span class="admin-th-sub">已加 / 配额</span></th>
+                <th>咪咕<br><span class="admin-th-sub">已加 / 配额</span></th>
+                <th style="text-align: center;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="admin-users-tbody">
+              <!-- 动态加载用户列表 -->
+            </tbody>
+          </table>
+        </div>
+      </section>
     </div>
   </div>
 
@@ -158,10 +588,13 @@
         <input type="hidden" id="acc-id">
         
         <!-- 平台选择 Tab (三平台并行：天翼云 / 移动爱家 / 移动公众) -->
-        <div id="platform-tabs-container" style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; background: #f1f5f9; padding: 4px; border-radius: var(--radius); border: 1px solid var(--border);">
+        <div id="platform-tabs-container" style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; background: var(--bg-muted); padding: 4px; border-radius: var(--radius); border: 1px solid var(--border);">
           <button type="button" class="btn btn-sm btn-primary" id="platform-tab-ctyun" style="flex: 1 1 30%; min-width: 96px; padding: 8px 0; font-weight: 700;" onclick="switchAddAccountPlatform('ctyun')">☁️ 天翼云电脑</button>
           <button type="button" class="btn btn-sm" id="platform-tab-ydpc" style="flex: 1 1 30%; min-width: 96px; padding: 8px 0; font-weight: 700;" onclick="switchAddAccountPlatform('ydpc')">🏠 移动爱家</button>
           <button type="button" class="btn btn-sm" id="platform-tab-ecloud" style="flex: 1 1 30%; min-width: 96px; padding: 8px 0; font-weight: 700;" onclick="switchAddAccountPlatform('ecloud')">📡 移动公众</button>
+          <button type="button" class="btn btn-sm" id="platform-tab-cloudphone" style="flex: 1 1 30%; min-width: 96px; padding: 8px 0; font-weight: 700;" onclick="switchAddAccountPlatform('cloudphone')">📱 移动云手机</button>
+          <button type="button" class="btn btn-sm" id="platform-tab-migu" style="flex: 1 1 30%; min-width: 96px; padding: 8px 0; font-weight: 700;" onclick="switchAddAccountPlatform('migu')">🎮 咪咕云电脑</button>
+          <button type="button" class="btn btn-sm" id="platform-tab-teleagent" style="flex: 1 1 30%; min-width: 96px; padding: 8px 0; font-weight: 700;" onclick="switchAddAccountPlatform('teleagent')">🤖 TeleAgent</button>
         </div>
 
         <!-- ================= 1. 天翼云面板 ================= -->
@@ -181,13 +614,13 @@
             <div style="font-size: 13px; color: var(--text-muted); margin-bottom: 8px;">
               请使用手机 <b>天翼云电脑 App</b> 或 <b>天翼账号</b> 扫一扫授权登录，免输验证码与短信！
             </div>
-            <div id="qrcode-wrapper" style="display: inline-block; padding: 10px; background: #ffffff; border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.05); min-width: 170px; min-height: 170px;">
+            <div id="qrcode-wrapper" style="display: inline-block; padding: 10px; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.05); min-width: 170px; min-height: 170px;">
               <img id="acc-qrcode-img" src="" style="width: 160px; height: 160px; display: none;">
               <div id="acc-qrcode-loading" style="width: 160px; height: 160px; display: flex; align-items: center; justify-content: center; font-size: 13px; color: var(--text-muted);">
                 正在生成官方二维码...
               </div>
             </div>
-            <div id="acc-qrcode-hint" style="margin-top: 6px; font-size: 12px; color: #2563eb; font-weight: 600;">
+            <div id="acc-qrcode-hint" style="margin-top: 6px; font-size: 12px; color: var(--accent); font-weight: 600;">
               等待扫码确认中...
             </div>
           </div>
@@ -210,7 +643,7 @@
               <label>图形验证码 <span style="color:red">*</span></label>
               <div style="display: flex; gap: 10px; align-items: center;">
                 <input type="text" class="form-control" id="acc-captcha-code" placeholder="输入4位验证码" maxlength="6" style="flex: 1; text-transform: uppercase;">
-                <div style="cursor: pointer; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; height: 38px; display: flex; align-items: center; background: #f8fafc;" onclick="refreshModalCaptcha()" title="点击换一张验证码">
+                <div style="cursor: pointer; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; height: 38px; display: flex; align-items: center; background: var(--bg-muted);" onclick="refreshModalCaptcha()" title="点击换一张验证码">
                   <img id="acc-captcha-img" src="" alt="点击刷新" style="height: 38px; min-width: 85px; display: none;">
                   <span id="acc-captcha-loading" style="font-size: 12px; color: var(--text-muted); padding: 0 10px;">点击获取验证码</span>
                 </div>
@@ -254,7 +687,7 @@
             <label>图形验证码 (若登录触发移动爱家风控时输入)</label>
             <div style="display: flex; gap: 10px; align-items: center;">
               <input type="text" class="form-control" id="ydpc-captcha-code" placeholder="输入4位图形验证码 (选填)" maxlength="6" style="flex: 1; text-transform: uppercase;">
-              <div style="cursor: pointer; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; height: 38px; display: flex; align-items: center; background: #f8fafc;" onclick="refreshYdpcModalCaptcha()" title="点击换一张验证码">
+              <div style="cursor: pointer; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; height: 38px; display: flex; align-items: center; background: var(--bg-muted);" onclick="refreshYdpcModalCaptcha()" title="点击换一张验证码">
                 <img id="ydpc-captcha-img" src="" alt="点击刷新" style="height: 38px; min-width: 85px; display: none;">
                 <span id="ydpc-captcha-loading" style="font-size: 12px; color: var(--text-muted); padding: 0 10px;">点击获取验证码</span>
               </div>
@@ -277,10 +710,10 @@
 
         <!-- ================= 3. 移动公众面板（独立登录 UI，区别于天翼云扫码 / 移动爱家图形验证码） ================= -->
         <div id="panel-add-ecloud" class="hidden">
-          <!-- 【2026-09-24 用户要求】色调由紫色统一到与天翼云/移动爱家一致的冷色系（取移动爱家蓝 #0369a1） -->
-          <div style="display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px; margin-bottom: 10px; background: #e0f2fe; border: 1px solid #bae6fd; border-left: 3px solid #0369a1; border-radius: 7px;">
+          <!-- 【2026-09-24 用户要求】色调由紫色统一到与天翼云/移动爱家一致的冷色系（取移动爱家蓝 var(--accent)） -->
+          <div style="display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px; margin-bottom: 10px; background: #e0f2fe; border: 1px solid #bae6fd; border-left: 3px solid var(--accent); border-radius: 7px;">
             <span style="font-size: 15px; line-height: 1.2;">📡</span>
-            <div style="font-size: 12px; color: #0369a1; line-height: 1.6;">
+            <div style="font-size: 12px; color: var(--accent); line-height: 1.6;">
               <b>移动公众云电脑 workspace.cmecloud.cn</b><br>
               使用<b>账号 + 密码</b>登录，走后端<b>独立协议侧车</b>，登录若触发设备信任/双因素，将<b>就地进入短信验证</b>步骤。
             </div>
@@ -311,7 +744,7 @@
 
           <!-- 第二段：短信验证码（仅在登录要求设备信任/双因素时出现） -->
           <div class="form-group hidden" id="ecloud-sms-group" style="background: #fffbeb; border: 1px solid #fde68a; border-radius: 8px; padding: 10px 12px;">
-            <label style="color: #b45309;">📲 短信验证码 <span style="color:red">*</span></label>
+            <label style="color: var(--warning);">📲 短信验证码 <span style="color:red">*</span></label>
             <div style="display: flex; gap: 8px; align-items: center;">
               <input type="text" class="form-control" id="ecloud-sms-code" placeholder="输入收到的短信验证码" maxlength="8" style="flex: 1; letter-spacing: 2px;">
               <button type="button" class="btn btn-sm btn-primary" id="btn-ecloud-sms-submit" onclick="submitEcloudSmsCode()">提交验证</button>
@@ -320,12 +753,354 @@
             <div class="form-text" id="ecloud-sms-hint">该账号登录需要短信验证，验证码有效期有限，请尽快输入。</div>
           </div>
         </div>
+
+        <!-- TeleAgent：默认账号密码登录，服务端自动过滑块并换取 operationToken -->
+        <div id="panel-add-teleagent" class="hidden">
+          <div style="display: flex; align-items: flex-start; gap: 8px; padding: 9px 11px; margin-bottom: 10px; background: #ecfeff; border: 1px solid #a5f3fc; border-left: 3px solid #0891b2; border-radius: 7px;">
+            <span style="font-size: 15px; line-height: 1.2;">🤖</span>
+            <div style="font-size: 12px; color: #0e7490; line-height: 1.6;">
+              <b>TeleAgent 云电脑</b><br>
+              用<b>手机号 + 密码</b>登录，服务端会自动完成滑块验证并换取 <code>operationToken</code>；
+              保存的密码只用于到期前自动续期，AES-256-GCM 加密落盘。
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label>账号备注名</label>
+            <input type="text" class="form-control" id="teleagent-name" placeholder="例如：TeleAgent 主号 / 免费实例">
+          </div>
+
+          <div class="form-group">
+            <label>登录方式</label>
+            <select class="form-control" id="teleagent-auth-mode" onchange="switchTeleAgentAuthMode(this.value)">
+              <option value="password">账号密码登录（自动获取 Token，推荐）</option>
+              <option value="token">手动粘贴 operationToken</option>
+            </select>
+          </div>
+
+          <div id="teleagent-pwd-group">
+            <div class="form-group">
+              <label>手机号 / 登录账号 <span style="color:red">*</span></label>
+              <input type="text" class="form-control" id="teleagent-user" placeholder="TeleAgent 登录手机号或账号名">
+            </div>
+            <div class="form-group">
+              <label>密码 <span style="color:red">*</span></label>
+              <input type="password" class="form-control" id="teleagent-password" placeholder="TeleAgent 登录密码（编辑时留空表示不修改）">
+              <div class="form-text">滑块由服务端自动识别；密码仅用于自动续期，不会回传到浏览器。</div>
+            </div>
+          </div>
+
+          <div id="teleagent-token-group" class="hidden">
+            <div class="form-group">
+              <label>operationToken / Cookie</label>
+              <textarea class="form-control" id="teleagent-token" rows="3" placeholder="粘贴 operationToken=eyJ... 或整段 Cookie" style="font-family: monospace; font-size: 12px; resize: vertical;"></textarea>
+              <div class="form-text">约 29 天有效；只用于换取实例与云电脑连接票据，加密存储，不会回传到浏览器。</div>
+            </div>
+          </div>
+          <div class="form-group">
+            <label>保活模式</label>
+            <select class="form-control" id="teleagent-mode">
+              <option value="session">会话保活（三通道 + 输入心跳，推荐）</option>
+              <option value="pulse">脉冲保活（每轮短会话，省资源）</option>
+              <option value="http">仅管理面心跳（最省资源）</option>
+            </select>
+            <div class="form-text">会话保活才会让云电脑认为“有人在用”；仅管理面心跳只防实例被回收。</div>
+          </div>
+          <div class="form-group">
+            <label>保活巡检周期</label>
+            <select class="form-control" id="teleagent-interval">
+              <option value="300">5 分钟 (标准推荐)</option>
+              <option value="600">10 分钟</option>
+              <option value="900">15 分钟</option>
+              <option value="1800">30 分钟 (极低功耗)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>被踢让位时长</label>
+            <select class="form-control" id="teleagent-kickwait">
+              <option value="1800">30 分钟 (推荐，避免顶掉手动使用)</option>
+              <option value="600">10 分钟</option>
+              <option value="3600">60 分钟</option>
+              <option value="0">0 秒 (立即抢回)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>模拟输入间隔</label>
+            <select class="form-control" id="teleagent-move">
+              <option value="30">30 秒 (推荐)</option>
+              <option value="10">10 秒</option>
+              <option value="60">60 秒</option>
+            </select>
+            <div class="form-text">会话保活时每轮发送 4 个 1px 级鼠标位移，用于维持“在席”信号。</div>
+          </div>
+        </div>
+
+        <div id="panel-add-cloudphone" class="hidden">
+          <div class="form-group">
+            <label>账号备注名 <span style="color:red">*</span></label>
+            <input type="text" class="form-control" id="cloudphone-name" placeholder="例如：我的云手机">
+          </div>
+          <div class="form-group">
+            <label>手机号 <span style="color:red">*</span></label>
+            <input type="text" class="form-control" id="cloudphone-phone" placeholder="请输入移动云手机绑定的手机号" maxlength="11" autocomplete="tel" inputmode="numeric">
+          </div>
+          <div class="form-group">
+            <label>短信验证码 <span style="color:red">*</span></label>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <input type="text" class="form-control" id="cloudphone-sms-code" placeholder="请输入收到的验证码" maxlength="8" inputmode="numeric" style="flex:1;">
+              <button type="button" class="btn btn-sm" id="cloudphone-sms-send" onclick="sendCloudphoneAddSmsCode()">获取验证码</button>
+            </div>
+          </div>
+          <div id="cloudphone-sms-status" style="font-size:12px; color:var(--text-muted); margin-top:8px; line-height:1.6;"></div>
+          <div style="font-size:12px; line-height:1.65; color:#7c2d12; background:#fff7ed; border:1px solid #fed7aa; border-radius:6px; padding:9px 11px; margin-top:8px;">
+            登录在面板内完成，不会跳转浏览器；出现安全验证滑块时会自动完成，随后输入短信验证码即可登录。
+          </div>
+          <div class="form-text" style="margin-top:8px;">登录成功后自动加密保存登录态并进入云手机保活。</div>
+        </div>
+
+        <div id="panel-add-migu" class="hidden">
+          <div id="migu-add-login-tabs" style="display: flex; gap: 8px; margin-bottom: 10px; border-bottom: 1px solid var(--border); padding-bottom: 8px; flex-wrap: wrap;">
+            <button type="button" class="btn btn-sm btn-primary" id="migu-add-tab-qr" onclick="switchMiguAddLoginTab('qr')">💬 微信扫码登录 (推荐)</button>
+            <button type="button" class="btn btn-sm" id="migu-add-tab-sms" onclick="switchMiguAddLoginTab('sms')">📱 短信验证码登录</button>
+            <button type="button" class="btn btn-sm" id="migu-add-tab-pwd" onclick="switchMiguAddLoginTab('pwd')">🔑 手机密码登录</button>
+          </div>
+
+          <div id="migu-add-panel-qr">
+            <div class="form-group">
+              <label>账号备注名 (选填)</label>
+              <input type="text" class="form-control" id="migu-name" placeholder="例如：咪咕主号 / 小号1">
+            </div>
+            <div style="font-size: 13px; color: var(--text-muted); margin-bottom: 8px;">
+              请使用 <b>微信</b> 扫一扫登录「咪咕用户中心」，免输密码。
+            </div>
+            <div id="migu-add-qr-wrapper" style="display: inline-block; padding: 10px; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 2px 6px rgba(0,0,0,0.05); min-width: 170px; min-height: 170px;">
+              <img id="migu-add-qr-img" src="" style="width: 160px; height: 160px; display: none;">
+              <div id="migu-add-qr-loading" style="width: 160px; height: 160px; display: flex; align-items: center; justify-content: center; text-align:center; font-size: 12px; color: var(--text-muted);">
+                点击下方「保存并生成二维码」
+              </div>
+            </div>
+            <div id="migu-add-qr-status" style="margin-top: 6px; font-size: 12px; color: var(--accent); font-weight: 600;">
+              等待生成二维码…
+            </div>
+            <div style="margin-top: 6px;">
+              <button type="button" class="btn btn-sm" id="migu-add-qr-refresh" onclick="refreshMiguAddQr()" style="display:none;">刷新二维码</button>
+            </div>
+          </div>
+
+          <div id="migu-add-panel-sms" class="hidden">
+            <div class="form-group">
+              <label>账号备注名</label>
+              <input type="text" class="form-control" id="migu-name-sms" placeholder="例如：咪咕主号 / 小号1">
+            </div>
+            <div class="form-group">
+              <label>手机号 <span style="color:red">*</span></label>
+              <input type="text" class="form-control" id="migu-user-sms" placeholder="请输入咪咕绑定的手机号" maxlength="11" autocomplete="tel">
+            </div>
+            <div class="form-group">
+              <label>短信验证码 <span style="color:red">*</span></label>
+              <div style="display:flex; gap:8px; align-items:center;">
+                <input type="text" class="form-control" id="migu-add-sms-code" placeholder="请输入6位验证码" maxlength="6" inputmode="numeric" style="flex:1;">
+                <button type="button" class="btn btn-sm" id="migu-add-sms-send" onclick="sendMiguAddSmsCode()">获取验证码</button>
+              </div>
+            </div>
+            <div class="form-group hidden" id="migu-add-sms-captcha-group">
+              <label>图形验证码</label>
+              <div style="display: flex; gap: 10px; align-items: center;">
+                <input type="text" class="form-control" id="migu-add-sms-captcha" placeholder="请输入图中字符" maxlength="8" style="flex:1;">
+                <img id="migu-add-sms-captcha-img" alt="验证码" style="height: 38px; max-width: 140px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-surface);">
+              </div>
+              <div class="form-text">触发风控时需先输入图形验证码，再点「获取验证码」。</div>
+            </div>
+            <div id="migu-add-sms-status" style="font-size:12px; color:var(--text-muted); margin-top:8px; line-height:1.6;"></div>
+          </div>
+
+          <div id="migu-add-panel-pwd" class="hidden">
+            <div class="form-group">
+              <label>账号备注名</label>
+              <input type="text" class="form-control" id="migu-name-pwd" placeholder="例如：咪咕主号 / 小号1">
+            </div>
+            <div class="form-group">
+              <label>手机号 / 咪咕账号 <span style="color:red">*</span></label>
+              <input type="text" class="form-control" id="migu-user" placeholder="请输入咪咕绑定的手机号或账号">
+            </div>
+            <div class="form-group">
+              <label>密码 <span style="color:red">*</span></label>
+              <input type="password" class="form-control" id="migu-password" placeholder="请输入咪咕登录密码">
+            </div>
+            <div class="form-group hidden" id="migu-add-captcha-group">
+              <label>图形验证码</label>
+              <div style="display: flex; gap: 10px; align-items: center;">
+                <input type="text" class="form-control" id="migu-add-captcha" placeholder="请输入图中字符" maxlength="8" style="flex:1;">
+                <img id="migu-add-captcha-img" alt="验证码" style="height: 38px; max-width: 140px; border: 1px solid var(--border); border-radius: 6px; background: var(--bg-surface);">
+              </div>
+              <div class="form-text">若登录触发风控，请按提示输入验证码后再次登录。</div>
+            </div>
+            <div id="migu-add-pwd-status" style="font-size:12px; color:var(--text-muted); margin-top:8px; line-height:1.6;"></div>
+          </div>
+
+          <div style="font-size:12px; line-height:1.65; color:#7c2d12; background:#fff7ed; border:1px solid #fed7aa; border-radius:6px; padding:9px 11px; margin-top:8px;">
+            登录在面板内完成，不会跳转浏览器；登录成功后自动加密保存登录态并打开云电脑画面。
+          </div>
+          <div class="form-text" style="margin-top:8px;">需要 Python 3、Playwright 和 Chromium；扫码/密码登录由后台隐藏浏览器完成。</div>
+        </div>
       </div>
       <div class="modal-footer">
         <button class="btn" onclick="closeModal('account-modal')">取消</button>
         <button class="btn btn-primary" id="btn-save-account-pwd" onclick="saveAccount()" style="display: none;">保存天翼云账号</button>
         <button class="btn btn-primary" id="btn-save-account-ydpc" onclick="saveYdpcAccount()" style="display: none;">保存移动爱家账号</button>
         <button class="btn btn-primary" id="btn-save-account-ecloud" onclick="saveEcloudAccount()" style="display: none;">保存移动公众账号</button>
+        <button class="btn btn-primary" id="btn-save-account-cloudphone" onclick="saveCloudphoneAccount()" style="display: none;">保存并发送验证码</button>
+        <button class="btn btn-primary" id="btn-save-account-migu" onclick="saveMiguAccount()" style="display: none;">保存并生成二维码</button>
+        <button class="btn btn-primary" id="btn-save-account-teleagent" onclick="saveTeleAgentAccount()" style="display: none;">保存 TeleAgent 账号</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 移动云手机实时画面 -->
+  <div class="modal-backdrop hidden" id="cloudphone-viewer-modal">
+    <div class="modal" style="max-width: 1040px; width: 94vw;">
+      <div class="modal-header">
+        <h3 id="cloudphone-viewer-title">云手机画面</h3>
+        <button class="modal-close" onclick="closeCloudphoneViewer()">&times;</button>
+      </div>
+      <div class="modal-body" style="padding: 10px; background: #0b0f14; max-height: 78vh; overflow: auto;">
+        <div id="cloudphone-viewer-status" style="color:var(--text-muted); font-size:12px; padding:4px 6px 8px;">正在连接云手机画面…</div>
+        <img id="cloudphone-viewer-img" alt="云手机画面" draggable="false" style="display:block; max-width:100%; max-height:72vh; margin:0 auto; cursor:grab; background:#000; border-radius:6px; touch-action:none; user-select:none;" />
+        <div id="cloudphone-viewer-keyboard" style="display:none; gap:6px; flex-wrap:wrap; align-items:center; padding:8px 6px 2px;">
+          <input type="text" id="cloudphone-viewer-text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false"
+                 placeholder="点击画面里的输入框后，在这里输入手机号 / 验证码"
+                 style="flex:1 1 240px; min-width:160px; height:32px; padding:4px 8px; font-size:13px;"
+                 onkeydown="handleCloudphoneViewerTextKey(event)">
+          <button class="btn btn-sm" onclick="sendCloudphoneViewerText()" title="把输入框里的文本发送到登录页面当前聚焦的输入框">发送文本</button>
+          <button class="btn btn-sm" onclick="sendCloudphoneViewerKey('Enter')" title="向登录页面发送回车">回车</button>
+          <button class="btn btn-sm" onclick="sendCloudphoneViewerKey('Backspace')" title="向登录页面发送退格">退格</button>
+          <button class="btn btn-sm" onclick="sendCloudphoneViewerKey('Tab')" title="向登录页面发送 Tab">Tab</button>
+          <button class="btn btn-sm" onclick="solveCloudphoneSlider()" title="自动识别拼图缺口并用触摸轨迹完成「安全验证」滑块">🧩 自动滑块</button>
+        </div>
+      </div>
+      <div class="modal-footer" style="justify-content:space-between; align-items:center;">
+        <span id="cloudphone-viewer-hint" style="font-size:12px; color:var(--text-muted);">实时刷新（约 2 帧/秒）；点击可操作，按住拖动可左右翻页 / 上下滚动</span>
+        <button class="btn" onclick="closeCloudphoneViewer()">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 咪咕面板内登录（扫码 / 短信验证码 / 手机密码） -->
+  <div class="modal-backdrop hidden" id="migu-login-modal">
+    <div class="modal" style="max-width: 560px; width: 92vw;">
+      <div class="modal-header">
+        <h3>登录咪咕云电脑</h3>
+        <button class="modal-close" onclick="closeMiguLogin()">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div style="display:flex; gap:8px; margin-bottom:12px; border-bottom:1px solid var(--border); padding-bottom:8px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-sm btn-primary" id="migu-login-tab-qr" onclick="switchMiguLoginTab('qr')">💬 微信扫码登录</button>
+          <button type="button" class="btn btn-sm" id="migu-login-tab-sms" onclick="switchMiguLoginTab('sms')">📱 短信验证码登录</button>
+          <button type="button" class="btn btn-sm" id="migu-login-tab-pwd" onclick="switchMiguLoginTab('pwd')">🔑 手机密码登录</button>
+        </div>
+
+        <div id="migu-login-panel-qr" style="text-align:center; padding:4px 0;">
+          <img id="migu-login-qr-img" alt="咪咕登录二维码" style="width:240px; height:240px; object-fit:contain; background:var(--bg-surface); border-radius:8px; border:1px solid var(--border);" />
+          <div id="migu-login-qr-status" style="font-size:12px; color:var(--text-muted); margin-top:8px;">正在生成二维码…</div>
+          <div style="font-size:12px; color:var(--text-muted); margin-top:4px;">请使用微信扫一扫登录「咪咕用户中心」并确认</div>
+          <button type="button" class="btn btn-sm" style="margin-top:8px;" onclick="refreshMiguLoginQr(true)">刷新二维码</button>
+        </div>
+
+        <div id="migu-login-panel-sms" class="hidden">
+          <div class="form-group">
+            <label>手机号</label>
+            <input type="text" class="form-control" id="migu-login-sms-phone" placeholder="请输入咪咕绑定的手机号" maxlength="11" autocomplete="tel">
+          </div>
+          <div class="form-group">
+            <label>短信验证码</label>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <input type="text" class="form-control" id="migu-login-sms-code" placeholder="请输入6位验证码" maxlength="6" inputmode="numeric" style="flex:1;" onkeydown="handleMiguSmsKey(event)">
+              <button type="button" class="btn btn-sm" id="migu-login-sms-send" onclick="sendMiguSmsCode()">获取验证码</button>
+            </div>
+          </div>
+          <div class="form-group hidden" id="migu-login-sms-captcha-group">
+            <label>图形验证码</label>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <input type="text" class="form-control" id="migu-login-sms-captcha" placeholder="请输入图中字符" maxlength="8" style="flex:1;">
+              <img id="migu-login-sms-captcha-img" alt="验证码" style="height:40px; max-width:140px; border-radius:6px; border:1px solid var(--border); background:var(--bg-surface);" />
+            </div>
+            <div class="form-text">触发风控时需先输入图形验证码，再点「获取验证码」。</div>
+          </div>
+          <button type="button" class="btn btn-primary" id="migu-login-sms-submit" style="width:100%;" onclick="submitMiguSmsLogin()">登录</button>
+          <div id="migu-login-sms-status" style="font-size:12px; color:var(--text-muted); margin-top:8px; line-height:1.6;"></div>
+        </div>
+
+        <div id="migu-login-panel-pwd" class="hidden">
+          <div class="form-group">
+            <label>手机号 / 咪咕账号</label>
+            <input type="text" class="form-control" id="migu-login-phone" placeholder="请输入手机号或账号" autocomplete="username">
+          </div>
+          <div class="form-group">
+            <label>密码</label>
+            <input type="password" class="form-control" id="migu-login-password" placeholder="请输入登录密码" autocomplete="current-password" onkeydown="handleMiguLoginPasswordKey(event)">
+          </div>
+          <div class="form-group hidden" id="migu-login-captcha-group">
+            <label>图形验证码</label>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <input type="text" class="form-control" id="migu-login-captcha" placeholder="请输入图中字符" maxlength="8" style="flex:1;">
+              <img id="migu-login-captcha-img" alt="验证码" style="height:40px; max-width:140px; border-radius:6px; border:1px solid var(--border); background:var(--bg-surface);" />
+            </div>
+          </div>
+          <button type="button" class="btn btn-primary" id="migu-login-pwd-submit" style="width:100%;" onclick="submitMiguPasswordLogin()">登录</button>
+          <div id="migu-login-pwd-status" style="font-size:12px; color:var(--text-muted); margin-top:8px; line-height:1.6;"></div>
+        </div>
+
+        <div id="migu-login-global-status" style="font-size:12px; color:var(--text-muted); margin-top:10px; line-height:1.6;"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeMiguLogin()">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 咪咕云电脑实时画面（内置查看器） -->
+  <div class="modal-backdrop hidden" id="migu-start-confirm-modal">
+    <div class="modal" style="max-width: 520px; width: 92vw;">
+      <div class="modal-header">
+        <h3 id="migu-start-confirm-title">启动咪咕画面</h3>
+        <button class="modal-close" onclick="closeModal('migu-start-confirm-modal')">&times;</button>
+      </div>
+      <div class="modal-body" style="padding: 16px;">
+        <p id="migu-start-confirm-text" style="line-height:1.8; font-size:13.5px; color:var(--text-secondary); margin:0;"></p>
+      </div>
+      <div class="modal-footer" style="display:flex; justify-content:flex-end; gap:8px;">
+        <button class="btn" onclick="closeModal('migu-start-confirm-modal')">取消</button>
+        <button class="btn btn-primary" id="migu-start-confirm-ok">确定启动</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="migu-viewer-modal">
+    <div class="modal" style="max-width: 1040px; width: 94vw;">
+      <div class="modal-header">
+        <h3 id="migu-viewer-title">咪咕云电脑画面</h3>
+        <button class="modal-close" onclick="closeMiguViewer()">&times;</button>
+      </div>
+      <div class="modal-body" style="padding: 10px; background: #0b0f14; max-height: 78vh; overflow: auto;">
+        <div id="migu-viewer-status" style="color:var(--text-muted); font-size:12px; padding:4px 6px 8px;">正在连接咪咕云电脑画面…</div>
+        <img id="migu-viewer-img" alt="咪咕云电脑画面" draggable="false" style="display:block; max-width:100%; max-height:72vh; margin:0 auto; cursor:grab; background:#000; border-radius:6px; touch-action:none; user-select:none;" />
+        <div id="migu-viewer-keyboard" style="display:flex; gap:6px; flex-wrap:wrap; align-items:center; padding:8px 6px 2px;">
+          <input type="text" id="migu-viewer-text" class="form-control" autocomplete="off" autocapitalize="off" spellcheck="false"
+                 placeholder="先点击画面里的输入框，再在这里输入手机号 / 验证码 / 远程序文本"
+                 style="flex:1 1 240px; min-width:160px; height:32px; padding:4px 8px; font-size:13px;"
+                 onkeydown="handleMiguViewerTextKey(event)">
+          <button class="btn btn-sm" onclick="sendMiguViewerText()" title="把文本发送到画面当前聚焦的输入框">发送文本</button>
+          <button class="btn btn-sm" onclick="sendMiguViewerKey('Enter')" title="向画面发送回车">回车</button>
+          <button class="btn btn-sm" onclick="sendMiguViewerKey('Backspace')" title="向画面发送退格">退格</button>
+          <button class="btn btn-sm" onclick="sendMiguViewerKey('Tab')" title="向画面发送 Tab">Tab</button>
+        </div>
+      </div>
+      <div class="modal-footer" style="justify-content:space-between; align-items:center;">
+        <span id="migu-viewer-hint" style="font-size:12px; color:var(--text-muted);">实时刷新（约 2 帧/秒）；点击可操作，按住拖动可滑动</span>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <a class="btn btn-sm hidden" id="migu-viewer-vnc" target="_blank" rel="noopener" title="Docker 内用 noVNC 打开同一个浏览器">🖥️ noVNC</a>
+          <button class="btn" onclick="closeMiguViewer()">关闭</button>
+        </div>
       </div>
     </div>
   </div>
@@ -359,8 +1134,8 @@
           <label>图形验证码 (获取短信前必填)</label>
           <div style="display: flex; gap: 10px; align-items: center;">
             <input type="text" class="form-control" id="sms-captcha-code" placeholder="请输入图中字符" maxlength="6" style="flex: 1;">
-            <img id="sms-captcha-img" src="" alt="图形验证码" title="点击刷新图形验证码" onclick="refreshSmsCaptcha()" style="height: 40px; width: 120px; border-radius: 6px; border: 1px solid var(--border); cursor: pointer; background: #f8fafc; object-fit: cover; display: none;">
-            <div id="sms-captcha-loading" style="height: 40px; width: 120px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--text-muted); background: #f8fafc; border-radius: 6px; border: 1px solid var(--border);">加载中...</div>
+            <img id="sms-captcha-img" src="" alt="图形验证码" title="点击刷新图形验证码" onclick="refreshSmsCaptcha()" style="height: 40px; width: 120px; border-radius: 6px; border: 1px solid var(--border); cursor: pointer; background: var(--bg-muted); object-fit: cover; display: none;">
+            <div id="sms-captcha-loading" style="height: 40px; width: 120px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: var(--text-muted); background: var(--bg-muted); border-radius: 6px; border: 1px solid var(--border);">加载中...</div>
           </div>
         </div>
         <div class="form-group">
@@ -444,7 +1219,11 @@
         <div class="form-group">
           <label>每次最大执行次数</label>
           <input type="number" class="form-control" id="redeem-max-times" value="0" min="0">
-          <div class="form-text">0 表示按账户积分余额尽量兑换到底，非0则限制单次最多兑换几次。</div>
+          <div class="form-text">0 表示按账户积分余额尽量兑换到底，非0则限制单次最多兑换几次；系统下单前会刷新真实积分并自动裁剪到可支付次数。</div>
+        </div>
+        <div class="form-group">
+          <label>最近执行结果</label>
+          <div class="form-text" id="redeem-last-result" style="line-height:1.7; word-break:break-all;">尚未执行自动兑换</div>
         </div>
       </div>
       <div class="modal-footer">
@@ -463,8 +1242,8 @@
       </div>
       <div class="modal-body">
         <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(22,163,74,0.08); padding: 12px 18px; border-radius: 8px; border: 1px solid rgba(22,163,74,0.2);">
-          <span style="font-size: 13.5px; color: #1e293b;">今日名下天翼云已获总积分:</span>
-          <span style="font-size: 20px; font-weight: 700; color: #16a34a;"><b id="modal-points-sum">0</b> 分</span>
+          <span style="font-size: 13.5px; color: var(--text-main);">今日名下天翼云已获总积分:</span>
+          <span style="font-size: 20px; font-weight: 700; color: var(--success);"><b id="modal-points-sum">0</b> 分</span>
         </div>
         <div id="points-detail-list" style="display: flex; flex-direction: column; gap: 12px; margin-top: 6px;">
           <!-- 动态加载各云电脑今日明细 -->
@@ -490,7 +1269,7 @@
         </p>
 
         <div class="form-group" style="margin-top: 4px;">
-          <label style="font-size: 13px; font-weight: 600; color: #334155;">🖥️ 选择操作目标云电脑</label>
+          <label style="font-size: 13px; font-weight: 600; color: var(--text-secondary);">🖥️ 选择操作目标云电脑</label>
           <select class="form-control" id="power-desktop-select" onchange="onPowerDesktopChange()">
             <!-- 动态填充名下云主机列表 -->
           </select>
@@ -498,7 +1277,7 @@
 
         <div id="power-status-box" style="background: var(--bg-card); padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border); font-size: 13px; display: flex; justify-content: space-between; align-items: center;">
           <span>当前运行状态:</span>
-          <span id="power-desktop-status" style="font-weight: 700; color: #16a34a;">🟢 运行中</span>
+          <span id="power-desktop-status" style="font-weight: 700; color: var(--success);">🟢 运行中</span>
         </div>
 
         <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; margin-top: 6px;">
@@ -523,8 +1302,8 @@
       <div class="modal-body">
         <input type="hidden" id="manual-acc-id">
         <div style="background: rgba(37,99,235,0.06); padding: 12px 16px; border-radius: 8px; border: 1px solid rgba(37,99,235,0.2); display: flex; justify-content: space-between; align-items: center;">
-          <span style="font-size: 13px; color: #1e293b;">目标云电脑: <b id="manual-acc-name">--</b></span>
-          <span style="font-size: 13px; color: #16a34a; font-weight: 700;">可用积分: <b id="manual-user-points" style="font-size: 16px;">0</b></span>
+          <span style="font-size: 13px; color: var(--text-main);">目标云电脑: <b id="manual-acc-name">--</b></span>
+          <span style="font-size: 13px; color: var(--success); font-weight: 700;">可用积分: <b id="manual-user-points" style="font-size: 16px;">0</b></span>
         </div>
 
         <div class="form-group">
@@ -545,7 +1324,7 @@
         <div class="form-group">
           <label>兑换数量 / 抽奖次数</label>
           <input type="number" class="form-control" id="manual-order-times" value="1" min="1" max="100" oninput="updateManualTotalCost()">
-          <div class="form-text" id="manual-cost-tip" style="font-weight: 600; color: #d97706; margin-top: 4px;">预计消耗: 500 积分</div>
+          <div class="form-text" id="manual-cost-tip" style="font-weight: 600; color: var(--warning); margin-top: 4px;">预计消耗: 500 积分</div>
         </div>
       </div>
       <div class="modal-footer">
@@ -555,150 +1334,6 @@
     </div>
   </div>
 
-  <!-- 全局系统与平台调度设置模态框 (仅超级管理员) -->
-  <div class="modal-backdrop hidden" id="settings-modal">
-    <div class="modal">
-      <div class="modal-header">
-        <h3>⚙️ 全局系统与平台调度设置</h3>
-        <button class="modal-close" onclick="closeModal('settings-modal')">&times;</button>
-      </div>
-      <div class="modal-body">
-        <h4 style="font-size: 14px; margin-top: 4px; color: var(--accent);">⏰ 精准时间点自动化调度 (北京时间，零空转超低功耗模式)</h4>
-        <div class="form-group">
-          <label>每日任务准时触发时间点 (主调度中心)</label>
-          <input type="text" class="form-control" id="cron-task-time" value="01:20" placeholder="01:20">
-          <div class="form-text">【主调度兜底规则】支持设定单个或多个时间点（如 <code>01:20</code> 或 <code>01:20, 12:00</code>）。到达设定时间触发所有账号中<b>未配置分项 Cron 的任务分项</b>；已配置分项 Cron 的分项由其自身规则精准管辖，主时间点自动跳过，绝不重复执行。支持重启补跑兜底！</div>
-        </div>
-        <details style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px; cursor: pointer;" id="details-sub-cron">
-          <summary style="font-weight: 500; color: var(--text);">高级：分项 Cron 表达式自定义 (精准管辖规则)</summary>
-          <div style="margin-top: 6px; padding: 12px; background: #f8fafc; border-radius: 6px; border: 1px solid var(--border);">
-            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px dashed var(--border);">
-              <span style="font-size: 13px; font-weight: 600; color: #0f172a;">启用分项 Cron 独立管辖规则</span>
-              <label class="switch">
-                <input type="checkbox" id="cron-enable-sub" onchange="toggleSubCronInputs(this.checked)">
-                <span class="slider"></span>
-              </label>
-            </div>
-            <div style="color: #475569; margin-bottom: 8px; line-height: 1.5;">
-              优先级说明：未启动本开关，或启动但未填写任何具体规则时，<b>所有分项一律以上方主调度中心的时间节点为准</b>；一旦某分项填写了 Cron 表达式，<b>该分项即完全由自己的 Cron 精准管辖</b>，主调度时间点到点时自动跳过该分项，仅在 Cron 匹配的时间点独立触发，互不干扰、绝不重复执行。开机补跑同样遵循此管辖规则。
-            </div>
-            <div id="sub-cron-inputs-container">
-              <div class="form-group">
-                <label>每日签到打卡 Cron</label>
-                <input type="text" class="form-control" id="cron-sign" placeholder="0 2 * * *">
-              </div>
-              <div class="form-group">
-                <label>AI 智能对话积分 Cron</label>
-                <input type="text" class="form-control" id="cron-aichat" placeholder="0 3,20 * * *">
-              </div>
-              <div class="form-group">
-                <label>云电脑挂机守护 Cron</label>
-                <input type="text" class="form-control" id="cron-hang" placeholder="0 4,6 * * *">
-              </div>
-              <div class="form-group">
-                <label>自动兑换与抽奖检查 Cron</label>
-                <input type="text" class="form-control" id="cron-redeem" placeholder="0 7 * * *">
-              </div>
-            </div>
-          </div>
-        </details>
-
-        <h4 style="font-size: 14px; margin-top: 14px; color: var(--accent);">🏷️ 平台与品牌个性化</h4>
-        <div class="form-group">
-          <label>控制台主标题名称</label>
-          <input type="text" class="form-control" id="set-system-title" placeholder="天翼云 / 移动爱家 保活签到中心">
-          <div class="form-text">自定义顶部主标题，管理员修改后全局即时同步生效。</div>
-        </div>
-        <div class="form-group">
-          <label>控制台副标题名称</label>
-          <input type="text" class="form-control" id="set-system-subtitle" placeholder="多账号长连接保活守护 · 多运营商支持 · 每日签到打卡 · 智能挂机">
-          <div class="form-text">自定义主标题下方的功能特性副标题，管理员修改后全局即时同步生效。</div>
-        </div>
-
-        <h4 style="font-size: 14px; margin-top: 14px; color: var(--accent);">👥 多用户开放注册与默认配额</h4>
-        <div class="form-group">
-          <div style="display: flex; align-items: center; gap: 10px;">
-            <label class="switch">
-              <input type="checkbox" id="set-allow-reg">
-              <span class="slider"></span>
-            </label>
-            <span style="font-size: 13px;">开放新用户自行注册 (默认关闭)</span>
-          </div>
-        </div>
-        <div class="form-group">
-          <label>普通用户默认添加云电脑配额上限 (台)</label>
-          <input type="number" class="form-control" id="set-default-quota" value="2" min="1">
-          <div class="form-text">新用户注册后默认允许添加的云电脑最大数量，管理员可在“用户与配额管理”随时提高或降低。</div>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button class="btn" onclick="closeModal('settings-modal')">取消</button>
-        <button class="btn btn-primary" onclick="saveSettings()">保存系统配置</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- 个人消息通知推送模态框 (所有用户通用，包含管理员作为机主) -->
-  <div class="modal-backdrop hidden" id="user-notify-modal">
-    <div class="modal">
-      <div class="modal-header">
-        <h3>🔔 个人消息通知推送设置</h3>
-        <button class="modal-close" onclick="closeModal('user-notify-modal')">&times;</button>
-      </div>
-      <div class="modal-body">
-        <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 12px; line-height: 1.5;">
-          配置仅推送给您个人的专属通知通道。系统将仅向此通道推送<b>属于您名下云主机</b>的每日任务达成、积分变动、登录失效告警等信息。
-        </p>
-        <div class="form-group">
-          <div style="display: flex; align-items: center; gap: 10px;">
-            <label class="switch">
-              <input type="checkbox" id="user-notify-enabled">
-              <span class="slider"></span>
-            </label>
-            <span style="font-size: 13px; font-weight: 600;">开启个人消息推送</span>
-          </div>
-        </div>
-        <div class="form-group">
-          <label>推送渠道</label>
-          <select class="form-control" id="user-notify-channel" onchange="onUserNotifyChannelChange(true)">
-            <option value="webhook">通用 Webhook (JSON)</option>
-            <option value="qywx">企业微信机器人 (WeChat Work)</option>
-            <option value="dingtalk">钉钉机器人 (DingTalk Webhook)</option>
-            <option value="feishu">飞书机器人 (Feishu / Lark Webhook)</option>
-            <option value="serverchan">Server 酱 (Turbo)</option>
-            <option value="pushplus">PushPlus (推送加)</option>
-            <option value="bark">Bark (iOS)</option>
-            <option value="telegram">Telegram 机器人</option>
-          </select>
-        </div>
-        <div class="form-group" id="group-user-notify-token">
-          <label id="user-notify-token-label">Webhook URL</label>
-          <input type="text" class="form-control" id="user-notify-token" placeholder="请输入对应 Key 或 URL">
-        </div>
-        <div class="form-group hidden" id="group-user-notify-secret">
-          <label id="user-notify-secret-label">加签密钥 (Secret / 选填)</label>
-          <input type="text" class="form-control" id="user-notify-secret" placeholder="例如钉钉 SEC... 或飞书签名密钥 (如未开启加签请留空)">
-          <div class="form-text" id="user-notify-secret-hint">若机器人在钉钉中开启了【加签】安全设置，请在此填写以 SEC 开头的密钥（或直接拼在 Webhook 地址后）；若仅使用关键词或无安全设置请留空。</div>
-        </div>
-        <div class="form-group">
-          <label>自定义通知标题模板 (留空默认)</label>
-          <input type="text" class="form-control" id="user-notify-title-tpl" placeholder="{title} - {account}">
-        </div>
-        <div class="form-group">
-          <label>自定义通知内容模板 (留空默认)</label>
-          <textarea class="form-control" id="user-notify-content-tpl" rows="2" placeholder="{content}"></textarea>
-          <div class="form-text">支持插值变量：<code>{title}</code>、<code>{content}</code>、<code>{account}</code>、<code>{task}</code>、<code>{status}</code>、<code>{time}</code></div>
-        </div>
-        <div style="display:flex; justify-content:flex-end; margin-top:4px;">
-          <button class="btn btn-sm btn-success" type="button" onclick="testUserNotify()">📨 立即测试推送</button>
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button class="btn" onclick="closeModal('user-notify-modal')">取消</button>
-        <button class="btn btn-primary" onclick="saveUserNotify()">保存个人推送设置</button>
-      </div>
-    </div>
-  </div>
 
   <!-- 配置备份与还原模态框 -->
   <div class="modal-backdrop hidden" id="backup-modal">
@@ -708,129 +1343,27 @@
         <button class="modal-close" onclick="closeModal('backup-modal')">&times;</button>
       </div>
       <div class="modal-body">
-        <div style="background: #ffffff; padding: 14px; border-radius: 8px; border: 1px solid var(--border); box-shadow: 0 1px 3px rgba(0,0,0,0.02);">
-          <h4 style="font-size: 14px; font-weight: 700; color: #0f172a; margin-bottom: 6px;">📥 导出配置备份 (JSON)</h4>
-          <p style="font-size: 12.5px; color: var(--text-muted); margin-bottom: 12px;">
-            一键下载当前名下所有天翼云账号、分辨率、自动兑换与系统设置的完整 JSON 备份文件。
+        <!-- 超级管理员：完整数据备份与还原（不含日志） -->
+        <div id="admin-full-backup-section" class="hidden"
+             style="background: #fff7ed; padding: 14px; border-radius: 8px; border: 1px solid #fed7aa; box-shadow: 0 1px 3px rgba(0,0,0,0.02); margin-top: 10px;">
+          <h4 style="font-size: 14px; font-weight: 700; color: #9a3412; margin-bottom: 6px;">🛡️ 超级管理员完整数据备份与还原</h4>
+          <p style="font-size: 12.5px; color: #9a3412; margin-bottom: 10px; line-height: 1.6;">
+            导出 <code>data/</code> 目录下的全部用户、全部平台账号（含天翼云分辨率、自动兑换配置）与系统设置；
+            同时恢复设备数据文件。<b>日志 log 不导出、不恢复</b>，登录会话也不参与备份（恢复后需重新登录）。
           </p>
-          <button class="btn btn-primary" onclick="exportConfigJson()">⬇️ 导出并下载配置文件</button>
-        </div>
-
-        <div style="background: #ffffff; padding: 14px; border-radius: 8px; border: 1px solid var(--border); box-shadow: 0 1px 3px rgba(0,0,0,0.02); margin-top: 10px;">
-          <h4 style="font-size: 14px; font-weight: 700; color: #0f172a; margin-bottom: 6px;">📤 导入还原配置 (JSON)</h4>
-          <p style="font-size: 12.5px; color: var(--text-muted); margin-bottom: 10px;">
-            上传之前备份的 JSON 文件即可一键批量导入所有账号，系统将自动唤醒所有云电脑长连接保活！
+          <p style="font-size: 12px; color: var(--warning); margin-bottom: 10px;">
+            ⚠️ 备份文件包含账号凭据与用户密码哈希，请妥善保管；恢复会覆盖当前用户、账号与系统设置。
           </p>
-          <div class="form-group" style="margin-bottom: 10px;">
-            <label>导入模式</label>
-            <select class="form-control" id="import-mode-select">
-              <option value="merge">增量合并导入 (保留当前已有，同手机号则更新)</option>
-              <option value="overwrite">完全覆盖导入 (清空当前账号列表，以此文件为准)</option>
-            </select>
-          </div>
-          <input type="file" id="import-file-input" accept=".json" style="display: none;" onchange="handleFileSelected(this)">
-          <div style="display: flex; gap: 10px; align-items: center;">
-            <button class="btn btn-success" onclick="document.getElementById('import-file-input').click()">📂 选择并上传 JSON 文件</button>
-            <span id="import-file-name" style="font-size: 12.5px; color: var(--text-muted);">未选择文件</span>
+          <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
+            <button class="btn btn-primary" onclick="exportFullBackup()">⬇️ 导出完整数据备份</button>
+            <input type="file" id="full-backup-file-input" accept=".json" style="display: none;" onchange="handleFullBackupSelected(this)">
+            <button class="btn btn-danger" onclick="document.getElementById('full-backup-file-input').click()">♻️ 选择完整备份并恢复</button>
+            <span id="full-backup-file-name" style="font-size: 12.5px; color: var(--text-muted);">未选择文件</span>
           </div>
         </div>
       </div>
       <div class="modal-footer">
         <button class="btn" onclick="closeModal('backup-modal')">关闭</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- 用户登录/注册模态框 (使用 form 表单天然支持所有浏览器和手机端回车提交) -->
-  <div class="modal-backdrop hidden" id="auth-modal">
-    <div class="modal">
-      <div class="modal-header">
-        <h3 id="auth-modal-title">用户登录</h3>
-        <button class="modal-close" type="button" onclick="closeModal('auth-modal')">&times;</button>
-      </div>
-      <form onsubmit="event.preventDefault(); submitAuth();">
-        <div class="modal-body" style="gap: 18px; padding-top: 24px;">
-          <div style="display: flex; gap: 10px; border-bottom: 1px solid var(--border); padding-bottom: 12px; margin-bottom: 8px;">
-            <button type="button" class="btn btn-sm btn-primary" id="btn-auth-tab-login" onclick="switchAuthMode('login')">用户登录</button>
-            <button type="button" class="btn btn-sm" id="btn-auth-tab-reg" onclick="switchAuthMode('register')">新用户注册</button>
-          </div>
-          <div class="form-group">
-            <label>用户名</label>
-            <input type="text" class="form-control" id="auth-username" placeholder="请输入用户名" required autocomplete="username">
-          </div>
-          <div class="form-group">
-            <label>密码</label>
-            <input type="password" class="form-control" id="auth-password" placeholder="请输入密码" required autocomplete="current-password">
-          </div>
-          <!-- 【2026-09-28】30 天免登录：勾选后会话落盘（容器重启 / 关闭页面均保持），
-               仅点「退出登录」才需重新登录；不勾选则仅本次浏览器会话有效（关闭浏览器即失效）。 -->
-          <div class="form-group" id="auth-remember-group">
-            <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; font-weight: normal; font-size: 13px;">
-              <input type="checkbox" id="auth-remember" checked style="width: auto; margin: 0;">
-              <span>30 天内免登录<span style="color: var(--text-muted); font-size: 12px;">（容器重启、关闭页面均保持登录，仅「退出登录」才失效）</span></span>
-            </label>
-          </div>
-          <div id="auth-tip" class="form-text" style="display: none;"></div>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn" onclick="closeModal('auth-modal')">取消</button>
-          <button type="submit" class="btn btn-primary" id="btn-auth-submit">登录</button>
-        </div>
-      </form>
-    </div>
-  </div>
-
-  <!-- 修改个人密码/用户名模态框 -->
-  <div class="modal-backdrop hidden" id="change-pwd-modal">
-    <div class="modal">
-      <div class="modal-header">
-        <h3>🔒 个人账号与安全设置</h3>
-        <button class="modal-close" onclick="closeModal('change-pwd-modal')">&times;</button>
-      </div>
-      <div class="modal-body">
-        <div id="admin-change-username-group" class="hidden" style="background: var(--bg-card); padding: 12px 14px; border-radius: 8px; margin-bottom: 8px; border: 1px solid var(--border);">
-          <label style="font-weight: 700; color: #0f172a; font-size: 13px;">修改管理员用户名</label>
-          <div style="display: flex; gap: 8px; margin-top: 6px;">
-            <input type="text" class="form-control" id="new-admin-username" placeholder="输入新管理员用户名">
-            <button class="btn btn-sm btn-primary" onclick="submitChangeUsername()" style="white-space: nowrap;">保存用户名</button>
-          </div>
-        </div>
-
-        <!-- 个性化头像修改 -->
-        <div class="form-group" style="background: #f8fafc; padding: 14px; border-radius: var(--radius); border: 1px solid var(--border); margin-bottom: 8px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px;">
-            <label style="font-weight: 700; color: #0f172a; font-size: 13px; margin-bottom: 0;">个性化头像设置</label>
-            <div id="current-avatar-preview" style="width: 36px; height: 36px; border-radius: 50%; background: #0f172a; color: #ffffff; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 700; box-shadow: 0 2px 6px rgba(0,0,0,0.15);">A</div>
-          </div>
-          <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;" id="avatar-presets-container">
-            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('👨‍💻')">👨‍💻</button>
-            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🤖')">🤖</button>
-            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('👑')">👑</button>
-            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🚀')">🚀</button>
-            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('⚡')">⚡</button>
-            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🐱')">🐱</button>
-            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🦊')">🦊</button>
-            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🛡️')">🛡️</button>
-            <button type="button" class="avatar-preset-btn" onclick="selectPresetAvatar('🌟')">🌟</button>
-          </div>
-          <div style="display: flex; gap: 8px;">
-            <input type="text" class="form-control" id="custom-user-avatar" placeholder="自定义文字或 Emoji (例如 🌟 或 鹏)" maxlength="6" style="flex: 1;" oninput="updateAvatarPreview(this.value)">
-            <button type="button" class="btn btn-sm btn-primary" onclick="submitChangeAvatar()" style="white-space: nowrap;">保存头像</button>
-          </div>
-        </div>
-
-        <div class="form-group">
-          <label>修改密码</label>
-          <input type="password" class="form-control" id="new-user-pwd" placeholder="请输入至少5位的新密码">
-        </div>
-        <div class="form-group">
-          <label>确认新密码</label>
-          <input type="password" class="form-control" id="confirm-user-pwd" placeholder="请再次输入新密码">
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button class="btn" onclick="closeModal('change-pwd-modal')">取消</button>
-        <button class="btn btn-primary" onclick="submitChangePassword()">确认修改密码</button>
       </div>
     </div>
   </div>
@@ -860,70 +1393,165 @@
     </div>
   </div>
 
-  <!-- 管理员：用户配额管理模态框 -->
-  <div class="modal-backdrop hidden" id="admin-users-modal">
-    <div class="modal" style="max-width: 720px;">
-      <div class="modal-header">
-        <h3>👥 平台用户与云电脑配额管理</h3>
-        <button class="modal-close" onclick="closeModal('admin-users-modal')">&times;</button>
+
+    <!-- 底部版权与版本号 -->
+    <footer style="margin-top: 32px; padding: 20px 0 10px 0; text-align: center; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 12.5px;">
+      <div>天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750</div>
+      <div style="margin-top: 6px;" id="footer-version-container">
+        <span id="footer-version-badge" style="color: var(--text-muted); cursor: default;">
+          📌 当前版本: <b>V3.6.1</b>
+        </span>
       </div>
-      <div class="modal-body">
-        <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 6px;">
-          管理员可以查看所有已注册用户，修改任何用户的云电脑添加配额（调高或调低数量限制）。
-        </p>
-        <div style="overflow-x: auto; width: 100%; -webkit-overflow-scrolling: touch;">
-          <table class="responsive-table" style="width: 100%; min-width: 580px; border-collapse: collapse; font-size: 13px; text-align: left;">
-            <thead>
-              <tr style="border-bottom: 1px solid var(--border); color: var(--accent); white-space: nowrap;">
-                <th style="padding: 10px 8px; white-space: nowrap;">用户名</th>
-                <th style="padding: 10px 8px; white-space: nowrap;">角色</th>
-                <th style="padding: 10px 8px; white-space: nowrap;">已添加云电脑</th>
-                <th style="padding: 10px 8px; white-space: nowrap;">允许添加上限(配额)</th>
-                <th style="padding: 10px 8px; white-space: nowrap; text-align: right; pr-2">操作</th>
-              </tr>
-            </thead>
-            <tbody id="admin-users-tbody">
-              <!-- 动态加载用户列表 -->
-            </tbody>
-          </table>
-        </div>
+      </footer>
+
+  <!-- 免责声明模态框（游客也可查看） -->
+  <div class="modal-backdrop hidden" id="disclaimer-modal">
+    <div class="modal" style="max-width: 620px;">
+      <div class="modal-header">
+        <h3>⚠️ 免责声明</h3>
+        <button class="modal-close" onclick="closeModal('disclaimer-modal')">&times;</button>
+      </div>
+      <div class="modal-body" style="font-size: 13px; line-height: 1.8; color: var(--text-secondary); display: flex; flex-direction: column; gap: 10px;">
+        <p style="margin: 0;">本项目为个人技术学习、网络协议研究演示项目，仅允许用于测试本人名下合法持有的云实例。</p>
+        <p style="margin: 0;">本项目不提供账号托管、自动操控、代运维等服务，不对观测结果、网络连通性做任何稳定性承诺。</p>
+        <p style="margin: 0;">使用本项目请严格遵守各云服务商用户协议与相关法律法规，禁止用于非本人账号、违规批量访问等场景。</p>
+        <p style="margin: 0; color: var(--warning); font-weight: 700;">所有操作风险由使用者自行承担。</p>
       </div>
       <div class="modal-footer">
-        <button class="btn" onclick="closeModal('admin-users-modal')">关闭</button>
+        <button class="btn btn-primary" onclick="closeModal('disclaimer-modal')">我已知晓</button>
       </div>
     </div>
   </div>
 
-    <!-- 底部版权与版本号 -->
-    <footer style="margin-top: 32px; padding: 20px 0 10px 0; text-align: center; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 12.5px;">
-      <div>云电脑可视化全功能多账号管理平台 · 纯协议超轻量架构</div>
-      <div style="margin-top: 6px;" id="footer-version-container">
-        <span id="footer-version-badge" style="color: var(--text-muted); cursor: default;">
-          📌 当前版本: v2.3.1
-        </span>
+    <!-- 退出登录确认 -->
+  <div class="modal-backdrop hidden" id="logout-confirm-modal">
+    <div class="modal" style="max-width: 400px;">
+      <div class="modal-header">
+        <h3>🚪 确认退出登录</h3>
+        <button class="modal-close" onclick="closeModal('logout-confirm-modal')">&times;</button>
       </div>
-    </footer>
+      <div class="modal-body">
+        <p style="font-size: 13.5px; color: var(--text-secondary); line-height: 1.7; margin: 0;">
+          退出后需要重新登录才能继续使用自动化控制台，确定要退出当前账号吗？
+        </p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn" onclick="closeModal('logout-confirm-modal')">取消</button>
+        <button class="btn btn-danger" onclick="confirmLogout()">确认退出</button>
+      </div>
+    </div>
   </div>
 
   <!-- 版本更新介绍模态框 -->
   <div class="modal-backdrop hidden" id="release-notes-modal">
     <div class="modal" style="max-width: 650px; max-height: 85vh; display: flex; flex-direction: column;">
       <div class="modal-header">
-        <h3>🚀 版本更新说明 (v2.3.1)</h3>
+        <h3>🚀 版本更新说明 (V3.6.1)</h3>
         <button class="modal-close" onclick="closeModal('release-notes-modal')">&times;</button>
       </div>
-      <div class="modal-body" style="font-size: 13px; line-height: 1.7; color: #334155; overflow-y: auto; max-height: calc(85vh - 120px); display: flex; flex-direction: column; gap: 16px;">
-        
+      <div class="modal-body" style="font-size: 13px; line-height: 1.7; color: var(--text-secondary); overflow-y: auto; max-height: calc(85vh - 120px); display: flex; flex-direction: column; gap: 16px;">
+
+        <!-- V3.6.1 移动端与云手机保活增强版 -->
+        <div style="background: #ecfeff; border: 1px solid #a5f3fc; border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #cffafe; padding-bottom: 6px;">
+            <div style="font-weight: 700; color: #0e7490; font-size: 14.5px;">✨ V3.6.1 移动端体验与云手机保活增强版：抽屉侧栏 · 累计运行 · IP 修正 · 原生保活解耦 (最新)</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-11-26</div>
+          </div>
+          <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
+            <li><b>📱 移动端界面</b>：≤860px 启用左侧抽屉导航，保留账号管理 / 运行日志 / 系统设置 / 用户与配额等全部入口；主标题与副标题完整换行展开，不再截断；游客态顶部只保留靠右的主题切换，移除「立即登录」按钮。</li>
+            <li><b>📊 左下角统计与版本</b>：新增今日活跃、本站累计访问、今日访问、访客 IP 与今日更新；「今日更新」改为按代码指纹统计，只有代码实际变化并重启才 +1；版本号改为灰色卡片，游客不可查看说明，登录后可点击打开版本说明。</li>
+            <li><b>⏱️ 累计运行时长</b>：新增持久化累计运行时长（<code>data/service_uptime.json</code>），跨容器重启、代码更新持续累加，不再每次重启清零；后端与前端口径统一为「累计运行」。</li>
+            <li><b>🌐 访客 IP 修正</b>：优先查询公网 IPv4，手机流量拿到 IPv6 时回退为完整 IPv6 展示，不再被单行省略号截断；frp 隧道下仍以浏览器侧真实公网 IP 为准。</li>
+            <li><b>☁️ 移动云手机保活</b>：原生 API 按账号设置的 5 分钟独立续期，H5 画面确认降频至 6 小时且失败不再拖住原生保活；平台显示「云机更新中」时按 10 分钟复查；原生查看器实际出画面作为健康证据，避免 H5 网页卡加载时误判离线；画面/更新连续异常会告警并提示人工处理，<b>绝不自动重启云手机</b>，设备卡片仅保留需二次确认的「🔄 重启」人工入口。</li>
+            <li><b>🧭 系统管理入口整理</b>：移除顶栏「⚙️ 系统管理」下拉菜单；「配置导出与备份还原」与「🔄 重启保活」统一迁入左侧「系统设置」页面；登录页「30 天免登录」提示精简为「关闭页面均保持登录，仅退出登录才失效」。</li>
+            <li><b>⚠️ 免责声明</b>：左下角版本号下方新增免责声明入口，游客无需登录即可点击查看完整声明。</li>
+            <li><b>🧩 侧边栏</b>：品牌精简为「40086.CN / 数字云运维」；新增桌面端收起/展开按钮并本地持久化；运行状态与「服务在线」同排显示，统计文案调整为「今日已有」。</li>
+            <li><b>👤 个人中心</b>：侧边栏新增个人中心独立页面（<code>/profile</code>，登录后可见），展示登录身份与会员状态；个人消息通知、头像/密码修改和退出登录均直接内联在页面中，不再使用弹窗；退出登录增加确认/取消提示；顶栏头像下拉菜单已移除，统一从侧栏个人中心进入。</li>
+            <li><b>🗂️ 页面拆分</b>：总览、账号管理、运行日志拆分为独立页面与 <code>/accounts</code>、<code>/logs</code> 路由，侧栏直达，支持刷新与浏览器前进后退。</li>
+            <li><b>📊 总览增强</b>：新增平台健康矩阵、需要处理的异常、今日任务进度、快捷操作与服务状态、最近重要动态；账号与日志实时刷新，异常可一键进入账号管理。</li>
+            <li><b>🔐 注册凭据规则</b>：注册用户名与密码改为仅允许大写字母、小写字母、数字，必须同时包含字母和数字；禁止特殊符号、中文和空格。不合规时对应输入框会红色高亮并自动定位，底部显示明确的红色错误提示；用户名已被注册时提示更换用户名或直接登录。</li>
+            <li><b>🧩 滑动拼图验证码</b>：注册验证码由字符识别改为滑动拼图，目标偏移仅保存在服务端；拖动结束即时校验，失败自动换一张、成功显示绿色提示，提交注册时再一次性消费；支持鼠标与触摸拖动。</li>
+            <li><b>🔐 登录/注册页重构</b>：登录与注册页升级为「首页同款左侧导航侧栏 + 品牌舱 + 右侧表单卡」布局，侧栏复用首页的站点统计、运行状态、版本、免责声明与收起/展开；页面颜色完全跟随首页主题开关，登录页不再单独提供颜色切换按钮。保留密码显示、滑动拼图、字段级错误提示、账号规则说明与 30 天免登录，手机端通过左侧抽屉打开侧栏。</li>
+            <li><b>🔗 侧栏友情链接</b>：在首页与登录页侧栏的活跃统计上方新增「数字社区」友情链接，点击新标签页打开 <code>hub.40086.cn</code>，跟随深浅色主题。</li>
+            <li><b>🎁 天翼云自动兑换修复</b>：修复兑换成功后首页进度仍不更新（现在同步写入 <code>stats.lastRedeemDate</code>）；<code>maxRedeemTimes=0</code> 真正按积分余额兑换到底；下单前刷新真实积分并自动裁剪到可支付次数；积分不足本地跳过、不再空发下单请求；绑定机器类型不支持时只尝试一次并提示更换绑定机器；首页进度按每日/间隔/月末策略日统计，非到期日显示「今日无需执行」。</li>
+            <li><b>🛠️ 移动爱家 / 移动云手机异常治理</b>：SOHO 账号、密码或验证码错误触发 6 小时熔断，停止无效重登；数据面短命切片从 60 秒逐步退避到 30 分钟，避免重拨风暴；云手机登录失效持久阻断自动重进，直到用户重新登录；画面连续失败的单机隔离 6 小时且不自动重启；在线状态改为按最近成功时间的新鲜度判定，修复假在线。自动开机守护不再被「单机保活关闭」或「保活通道全关」拦截；移动爱家平台提示云算粒耗尽、移动公众提示云电脑冻结时，都会显示明确原因并暂停 30 分钟，避免无效重试。</li>
+            <li><b>🧪 质量护栏</b>：新增移动端抽屉、累计运行、IP 修正、云手机原生/H5 解耦、查看器健康证据、自动兑换次数裁剪与失败原因、SOHO 登录熔断与云手机隔离等回归用例，全量 <b>450 项通过</b>；两台服务器已完成部署验证。</li>
+          </ul>
+        </div>
+
+        <!-- V3.6 平台能力闸门版 -->
+        <div style="background: #f5f3ff; border: 1px solid #ddd6fe; border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #ede9fe; padding-bottom: 6px;">
+            <div style="font-weight: 700; color: #6d28d9; font-size: 14.5px;">✨ V3.6 平台能力闸门版：品牌全新升级 · 登录打卡/AI对话仅限天翼云账号 · 调度与部署链路加固</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-11-14</div>
+          </div>
+          <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
+            <li><b>🏷️ 品牌升级</b>：产品名统一为<b>「天翼云｜移动云｜云电脑多账号自动化控制平台｜QQ交流群：140807750」</b>，页面标题 / 首页大标题 / 设置占位符 / 页脚 / 启动脚本全量更新，页脚移除 QQ 群信息；管理员自定义系统标题的存储值同步清理。</li>
+            <li><b>🛡️ 任务平台能力闸门</b>：登录打卡 / AI 对话是天翼云官方任务中心专属能力，调度分项守卫由「只排除 cloudphone」改为<b>仅放行 ctyun 账号</b>（与自动兑换口径一致）；任务函数顶部增加客户端能力检查，非天翼客户端（ydpc / ecloud / migu，含未连接的 undefined）记录一条 info 日志后<b>优雅跳过</b>。修复此前每个触发分钟抛「登录打卡异常: client.refreshOfficialTasks is not a function」TypeError 刷屏、AI 对话被 <code>.catch(() => {})</code> 静默吞掉的问题。</li>
+            <li><b>🧪 质量护栏</b>：回归测试网新增 3 条行为用例 + 1 条静态守卫用例，全量 <b>396 项通过</b>（覆盖非天翼客户端跳过、undefined 客户端与守卫静态规则）。</li>
+            <li><b>🌐 部署链路加固</b>：compose 落地 bridge 网络 <b>MTU 1450</b>（对齐 OpenStack/VXLAN 宿主机，消除大包静默丢弃导致的 fetch failed）、<code>dns</code> 直连公共 DNS（223.5.5.5 / 119.29.29.29）绕过 systemd-resolved、<code>NODE_OPTIONS=--dns-result-order=ipv4first</code> 强制 IPv4 优先；取消容器 4G 内存上限，改为随主机内存总量。</li>
+            <li><b>📄 产品文档</b>：新增《产品功能说明.md》（V3.6）—— 五平台全景、核心功能 10 节、安全规范 / 部署形态 / 已知限制与模块边界约定；<code>package.json</code> 版本对齐 3.6.0。</li>
+          </ul>
+        </div>
+
+        <!-- V3.5 四平台已部署版本 -->
+        <div style="background: #eef2ff; border: 1px solid #c7d2fe; border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #e0e7ff; padding-bottom: 6px;">
+            <div style="font-weight: 700; color: #4338ca; font-size: 14.5px;">✨ V3.5 四平台已部署版本：咪咕 noVNC 按需查看 · 移动云手机画面精简 · 移动云电脑链路加固 · 天翼云挂机互斥</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-10-30</div>
+          </div>
+          <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
+            <li><b>☁️ 移动云电脑（移动爱家 / 移动公众）</b>：数据面重拨加入指数退避 —— TLS / raw 切片被对端提前中断时按 <b>3 → 6 → 12 → 24 → 48 → 60 秒</b>退避，跑满时长的正常切片不受影响，消除数秒一轮的重拨风暴（线上实测 TLS 失败 120/min → 13/min）。移动公众桌面列表刷新失败也会推进刷新时间戳并改为 10 分钟重试；登录被限流按 <code>unlockInSec</code>、需要人工验证按 30 分钟进入封禁窗口，窗口内一次登录接口都不打（实测限流 3/min → 0、桌面刷新失败 3/min → 0）。会员体系覆盖两个版本：到期或降级后保活、挂机、签到、AI 对话、自动兑换、自动开机全部停止，续费 30 秒内自动恢复。</li>
+            <li><b>🎮 咪咕云电脑 · 画面查看</b>：查看画面统一走每账号独立 <b>noVNC</b>，按需启动 x11vnc，只连接已经存在的有头浏览器窗口，<b>绝不调用 startViewer()</b>，不会新建会话；登录 / 添加账号成功后不再自动弹出内置查看器。「🛑 关闭画面（保留原生链）」只关闭 viewer 并释放 Chromium / Xvfb / x11vnc，原生链继续保活；由于重新打开会重新进入云电脑并重启桌面，启动前改为面板内确认弹窗明确提示。保活流默认降质到 <b>640×360@12fps</b>（<code>MIGU_STREAM_WIDTH / HEIGHT / FPS</code> 可调），只影响 WebRTC 编码，不改变远端桌面分辨率，显著降低 Chromium 解码 CPU；viewer 空闲自动关闭默认关闭（<code>MIGU_VIEWER_IDLE_SEC=0</code>），避免「下次查看」变成一次重启。</li>
+            <li><b>🎮 咪咕云电脑 · 长链与会话</b>：长链改为<b>无限重连</b> —— 断网、NAT 超时、进程抖动只退避不判死（上限 60 秒并带抖动），会话生命周期以服务端 command 8 / 38 / 4000 为准，并按 command 38 返回 TTL 的一半自适应续期。2007 / 99999 默认改为<b>保数据策略</b>：<code>MIGU_AUTO_RESTART=0</code> 时只告警不自动重启，「继续游戏」提示自动关闭；同时修复查看器在线时与原生链同设备顶号导致游戏会话中断。</li>
+            <li><b>🖥️ 天翼云电脑</b>：挂机任务增加<b>账号级互斥</b>，Cron、补跑、手动、重试不再并发挂机互踢，避免把对方计时误判为真实客户端；重试预算按北京日期归零，官方不可读 / 避让类续跑单独计数；进程重启后错峰恢复未达成的挂机任务，不再等下一个 Cron；中断鉴别改为<b>连续两次采样增长才让位</b>，过滤单次延迟落账。会员到期或降级后该用户全部自动化停止，续费后自动恢复。</li>
+            <li><b>📱 移动云手机</b>：查看画面<b>只保留画面</b>，移除底部文本 / 回车 / 退格 / Home / 返回工具条，操作交给画面本身；独立重进的异常判定同时识别<b>白屏、黑屏与加载态</b>，连续两次异常后退出侧车，由 Node 按已保存登录态无头重连（等同「重连」，无需重新登录），轮换 / 巡检模式不受影响；查看器复用存活租约、及时清理残留租约与死 worker，原生巡检不再争抢全局浏览器锁。移动云手机仍为 SVIP 专属，会员到期或降级后自动化停止。</li>
+            <li><b>🧩 平台与用户管理（四平台共用）</b>：全局系统与平台调度、用户与配额管理改为<b>独立页面</b>；用户表重整列宽与操作列，配额为 0 时输入框完全留空，修改密码 / 删除独立成列，表格操作更清晰。有头显示改为按需分配、会话结束即释放 Xvfb / x11vnc 与 token 映射，新增 600 秒空闲回收与残留进程回捞；镜像改用 <b>tini</b> 回收僵尸进程（线上 load 36 → 7.8，容器 CPU 611% → 210%，僵尸进程 161 → 0）。</li>
+          </ul>
+        </div>
+
+        <!-- v3.1 会员制 -->
+        <div style="background: #fefce8; border: 1px solid #fde68a; border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #fef08a; padding-bottom: 6px;">
+            <div style="font-weight: 700; color: #a16207; font-size: 14.5px;">✨ v3.1 VIP / SVIP 会员月卡 · 到期自动停机 · 注册默认空账号</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-10-30</div>
+          </div>
+          <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
+            <li><b>🎫 会员等级</b>：<b>VIP</b> 可用天翼云电脑、移动爱家、移动公众；<b>SVIP</b> 在 VIP 基础上增加移动云手机、咪咕云电脑。管理员账号永久 SVIP，不受会员限制。</li>
+            <li><b>⏳ 到期停机</b>：会员到期或等级降级后，该用户所有账号的保活、挂机、签到、AI 对话、自动兑换、自动开机<b>全部停止</b>，账号转为只读（可查看 / 删除 / 重新登录，不能执行平台操作）。续费后 30 秒内自动恢复。</li>
+            <li><b>👥 用户与配额管理</b>：新增「会员等级」「到期时间」两列，可设置 VIP / SVIP、到期日与一键 +30 天；账号卡片会标注「需 SVIP」并冻结超出等级的账号，数据与凭据完整保留。</li>
+            <li><b>🧾 注册默认值</b>：新注册用户固定为普通用户，云电脑 / 移动云手机 / 咪咕云电脑三项配额均为 <b>0</b>，且默认为无会员；需管理员在「用户与配额管理」中开通会员与配额后才能使用。三项配额规则本身保持不变。</li>
+            <li><b>🗂️ 存量迁移</b>：升级时现有用户统一补为 <b>SVIP + 永久</b>，上线瞬间行为不变；管理员再逐个调整为 VIP 或设置到期时间。</li>
+          </ul>
+        </div>
+
+        <!-- v3 -->
+        <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #dcfce7; padding-bottom: 6px;">
+            <div style="font-weight: 700; color: #15803d; font-size: 14.5px;">✨ v3 移动云手机独立配额 · 用户搜索 · 完整数据备份/还原 · AI 对话网络修复</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-10-23</div>
+          </div>
+          <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
+            <li><b>📱 移动云手机独立配额</b>：云手机配额从云电脑配额中独立出来，超级管理员可在「用户与配额管理」中单独设置每个用户的云手机添加上限；该配额对<b>所有角色生效（含超级管理员）</b>，设置为 0 时任何人（包括 admin）都不能再添加云手机；新用户默认配额为 0；配置导入同样执行独立配额校验。</li>
+            <li><b>👥 用户与配额管理增强</b>：新增用户名搜索框，支持不区分大小写的实时过滤、匹配数量提示、清空按钮与无结果提示；用户表分别显示“已添加云电脑 / 云手机”和两套独立配额，方便单独调整。</li>
+            <li><b>🛡️ 超级管理员完整数据备份与还原</b>：新增完整 JSON 备份，包含全部用户、系统设置、全部平台账号（含天翼云分辨率 <code>displayConfig</code>、自动兑换 <code>redeemConfig</code>、功能开关、归属 <code>ownerId</code>、运行统计）与设备数据文件；恢复时保留账号原有归属，自动落盘并重启保活，并内置防锁死保护。<b>日志 log 不导出、不恢复</b>，登录会话不参与备份（恢复后需重新登录）。旧的“导出配置备份 / 导入还原配置”入口已移除。</li>
+            <li><b>🔄 云手机生命周期回归轮换保活</b>：实测 24h 串行巡检与单账号灰度无法稳定维持平台连接，已停用；云手机统一回到 <code>continuous</code> 常驻模式，多台云手机继续按“轮换停留”逐台切换。旧部署保留的 probe 环境变量不会再激活巡检。</li>
+            <li><b>⚡ 云手机定时重进（2026-10-29）</b>：移动云手机 24 小时未被拉起会被平台关机。新增显式 <code>hourly</code> 生命周期：每台云手机按自己的上次重进时间独立计时，账号卡片可将「重进间隔」设为 <b>1 / 5 / 10 / 30 / 60 分钟</b>（默认继承 60 分钟）；到点临时拉起无头 worker，用该机真实 <code>lockStatus</code>/<code>platformType</code> 的实例链接进入，<b>画面完全进入</b>（连续两次非白屏/黑屏且无加载中文案）才记成功，并记录该机独立的 auth token（加密保存，UI 只显示记录时间）；只有打开「👁️ 查看画面」时才临时唤醒浏览器，关闭或空闲 10 分钟自动回收。常驻内存接近 0；默认仍为 <code>continuous</code>，旧 <code>probe</code> 配置不会自动激活。</li>
+            <li><b>🔌 云手机原生 API 保活（2026-10-29）</b>：账号卡片新增「⚡ 原生 API 保活」开关。开启后由 Node 直接按站点签名调用 <code>bookRecord</code> / <code>instancePrepareV2</code> / <code>user/instance/auth</code> / <code>queryLastStreamInfo</code> 完成日常重进，<b>不常驻 Chromium</b>；浏览器只负责短信登录、登录态/Token 刷新和查看画面。平台规则是“24 小时循环内拉起过即进入下一循环”，因此以 <code>prepareProgress</code> 轮询到 <code>0</code> 作为拉起成功（0=就绪、1=已关机、2/3=过渡中，关机中调用 prepare 会被忽略，驱动会先等落定）；auth 只负责刷新每机 token，50008 不影响已完成的拉起。<code>validStatus</code>/<code>lastStreamTime</code> 仅作诊断；默认每小时一次，账号卡片可选 <b>1 / 3 / 5 / 10 / 30 / 60 分钟</b>重进间隔。实测两个账号关机后仅用原生 prepare 即可在 11–30 秒内回到就绪。列表级 401 才要求重新登录。</li>
+            <li><b>🌐 AI 对话网络修复</b>：针对天翼云电脑公版等环境“IPv6 有解析但无路由”导致的 <code>gwyilian.ctyun.cn:443</code> 10 秒连接超时，增加进程级 IPv4 优先与 IPv4 → IPv6 指定 IP 直连回退，保留 SNI 与 TLS 证书校验；真机实测 AI 对话 4 个步骤全部 HTTP 200，3 秒完成并获取 100 积分。</li>
+          </ul>
+        </div>
+
         <!-- v2.3 -->
         <div style="background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 8px; padding: 12px 16px;">
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #dbeafe; padding-bottom: 6px;">
-            <div style="font-weight: 700; color: #1d4ed8; font-size: 14.5px;">✨ v2.3 移动公众全量融合 · 移动爱家 SCG 底座打通与开机能力恢复 · 自动开机守护默认开启 (最新)</div>
-            <div style="color: #64748b; font-size: 12px;">发布时间：2026-09-28</div>
+            <div style="font-weight: 700; color: #1d4ed8; font-size: 14.5px;">✨ v2.3 移动公众全量融合 · 移动爱家 SCG 底座打通与开机能力恢复 · 自动开机守护默认开启</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-09-28</div>
           </div>
           <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
-            <li><b>📡 移动公众（中国移动云电脑 · 公众版）全量融合，三平台同台管理</b>：新增独立登录通道（账号密码）与分层保活 —— L1 账号态探针 + L2 桌面登记，配套官方协议侧车；提供云电脑<b>开机 / 关机 / 重启</b>能力；新增<b>静默会话信号</b>（<code>updateSessionStatus</code> + <code>pushConnectEventData</code>，默认执行、界面与日志均不显示）与 <b>accessToken 25 分钟主动续期</b>（平台 TTL 约 30 分钟，消除周期性 401）。开关机状态改用<b>合成判定</b>（探测证据 &gt; 平台操作能力表 &gt; 平台状态字段），平台字段滞后或失真时界面不再跟着错。<br><span style="color:#b45309;font-weight:600;">⚠️ 依赖说明：移动公众协议侧车需 Python 3（Docker 镜像已内置 python3 + requests + pycryptodome；本机直跑需自备）。天翼云与移动爱家仍为零 Python 依赖。</span></li>
-            <li><b>🖥️ 移动爱家「深信服 SCG」底座打通（含开机能力恢复）</b>：定位到 SCG「零应答」根因是缺少官方 CEM 控制面（firm-auth 的 scAuthCode 只是 OAuth 扩展授权令牌，必须经 CEM 换取会话材料）。现已实现 CEM 官方链路（<code>OAuth 扩展授权 → getConnectInfo 触发开机 → getVmReadyStatus 就绪轮询</code>），并打通 SCG 保活数据面（同 socket TLS 升级 + trunk/SPICE），真机验证：鉴权通过、会话建立并收到首帧 SPICE 数据。「名下云主机」恢复<b>『开机』与『🛡️守护』</b>控件。<br><span style="color:#b45309;font-weight:600;">⚠️ 开机全程走账号自有凭据的官方通道</span>：ZTE 走 CAG HTTPS（RSA 公钥动态获取 + 保留 TLS 证书校验），SCG 走 CEM 官方接口；不伪造客户端身份、不关闭证书校验。保活有效性仍按诚实口径标注（未被证明有效），以真机长期观察为准。</li>
-            <li><b>🛡️ 「自动开机守护」默认开启（移动公众 + 移动爱家 SCG）</b>：账号级 + 单机双开关、同机 10 分钟冷却、只对「确定关机」下发（绝不盲开）、时长耗尽熔断。移动公众一刀切默认开；移动爱家按底座分叉 —— 含 SCG 的账号默认开（CEM 通道，无额外代价），纯 ZTE 账号保持默认关（ZTE 开机走 CAG 会真实消耗限时套餐时长，需显式开启）。开关默认口径由单一判定入口驱动，界面与后端同源不漂移。<br><span style="color:#b45309;font-weight:600;">⚠️ 如实说明：平台约 48 小时强制关机无法被 HTTP 层保活阻止，守护的职责是关机后自动恢复。</span></li>
+            <li><b>📡 移动公众（中国移动云电脑 · 公众版）全量融合，三平台同台管理</b>：新增独立登录通道（账号密码）与分层保活 —— L1 账号态探针 + L2 桌面登记，配套官方协议侧车；提供云电脑<b>开机 / 关机 / 重启</b>能力；新增<b>静默会话信号</b>（<code>updateSessionStatus</code> + <code>pushConnectEventData</code>，默认执行、界面与日志均不显示）与 <b>accessToken 25 分钟主动续期</b>（平台 TTL 约 30 分钟，消除周期性 401）。开关机状态改用<b>合成判定</b>（探测证据 &gt; 平台操作能力表 &gt; 平台状态字段），平台字段滞后或失真时界面不再跟着错。<br><span style="color:var(--warning);font-weight:600;">⚠️ 依赖说明：移动公众协议侧车需 Python 3（Docker 镜像已内置 python3 + requests + pycryptodome；本机直跑需自备）。天翼云与移动爱家仍为零 Python 依赖。</span></li>
+            <li><b>🖥️ 移动爱家「深信服 SCG」底座打通（含开机能力恢复）</b>：定位到 SCG「零应答」根因是缺少官方 CEM 控制面（firm-auth 的 scAuthCode 只是 OAuth 扩展授权令牌，必须经 CEM 换取会话材料）。现已实现 CEM 官方链路（<code>OAuth 扩展授权 → getConnectInfo 触发开机 → getVmReadyStatus 就绪轮询</code>），并打通 SCG 保活数据面（同 socket TLS 升级 + trunk/SPICE），真机验证：鉴权通过、会话建立并收到首帧 SPICE 数据。「名下云主机」恢复<b>『开机』与『🛡️守护』</b>控件。<br><span style="color:var(--warning);font-weight:600;">⚠️ 开机全程走账号自有凭据的官方通道</span>：ZTE 走 CAG HTTPS（RSA 公钥动态获取 + 保留 TLS 证书校验），SCG 走 CEM 官方接口；不伪造客户端身份、不关闭证书校验。保活有效性仍按诚实口径标注（未被证明有效），以真机长期观察为准。</li>
+            <li><b>🛡️ 「自动开机守护」默认开启（移动公众 + 移动爱家 SCG）</b>：账号级 + 单机双开关、同机 10 分钟冷却、只对「确定关机」下发（绝不盲开）、时长耗尽熔断。移动公众一刀切默认开；移动爱家按底座分叉 —— 含 SCG 的账号默认开（CEM 通道，无额外代价），纯 ZTE 账号保持默认关（ZTE 开机走 CAG 会真实消耗限时套餐时长，需显式开启）。开关默认口径由单一判定入口驱动，界面与后端同源不漂移。<br><span style="color:var(--warning);font-weight:600;">⚠️ 如实说明：平台约 48 小时强制关机无法被 HTTP 层保活阻止，守护的职责是关机后自动恢复。</span></li>
             <li><b>🔑 30 天免登录</b>：登录新增「30 天内免登录」勾选（默认勾选）。勾选后无论容器重启还是关闭页面都保持登录，只有点「退出」才吊销；服务端仅持久化勾选会话（原子写、权限 0600），未勾选绝不落盘，登出即吊销、重启不复活。</li>
             <li><b>🧹 L3 层整层删除 + 日志降噪</b>：未实现的 L3 占位层按要求从界面到底层整层删除；<code>progress slow=</code> 与 SCG 材料探测等重复日志合并折叠；token 主动续期不再输出「重登成功」误导性日志；关机提示按机去重，不再刷屏。</li>
             <li><b>🩺 稳定性与自愈</b>：新增 Python 解释器真伪探测（拒绝 Windows 商店假 Python 的 9009 报错）与 10 分钟熔断退避；修复协议侧车并发启动竞态（重复拉起双进程）；面板进程新增退出取证（exit/SIGINT/SIGTERM 与未捕获异常持久化落日志），配合守护循环实现异常自动重启。</li>
@@ -932,10 +1560,10 @@
         </div>
 
         <!-- v2.2.5 -->
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px;">
-            <div style="font-weight: 700; color: #334155; font-size: 14.5px;">✨ v2.2.5 挂机中断鉴别观察窗延长至 5 分钟</div>
-            <div style="color: #64748b; font-size: 12px;">发布时间：2026-09-23</div>
+        <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px;">
+            <div style="font-weight: 700; color: var(--text-secondary); font-size: 14.5px;">✨ v2.2.5 挂机中断鉴别观察窗延长至 5 分钟</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-09-23</div>
           </div>
           <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
             <li><b>🔍 挂机中断鉴别的观察窗由 90 秒延长至 5 分钟</b>：当挂机长连接被断开时，系统需要判断"是不是有真人在使用云电脑"。原实现只观察 90 秒，实测该窗口内官方挂机计时可能尚未落账变化，导致误判为"无人在用"而重新认领，从而把正在使用的用户顶下线。<br>现改为 <b>5 次采样 × 60 秒 = 总计 5 分钟</b>：<br>· 采样间隔保留 60 秒，以覆盖官方"按分钟粒度落账"的跳变边界（若只睡 5 分钟取一次，可能落在两次跳变之间而看不到增量）；<br>· 每轮采样都会记录日志（<code>🔎 鉴别采样 N/5</code>），可据此判断官方计时究竟需要多久才会变化；<br>· 判定阈值仍为 30 秒增量：<b>计时增长 → 判定有真人在用，立即让位避让；计时冻结 → 判定无人在用，允许重连续挂</b>。</li>
@@ -945,10 +1573,10 @@
         </div>
 
         <!-- v2.2.4 -->
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px;">
-            <div style="font-weight: 700; color: #334155; font-size: 14.5px;">✨ v2.2.4 结构性修复与移动云开机能力调整</div>
-            <div style="color: #64748b; font-size: 12px;">发布时间：2026-09-22</div>
+        <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px;">
+            <div style="font-weight: 700; color: var(--text-secondary); font-size: 14.5px;">✨ v2.2.4 结构性修复与移动云开机能力调整</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-09-22</div>
           </div>
           <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
             <li><b>🗑️ 移动云侧开机能力下线（按用户要求）</b>：相关实现已从代码库整体移除，移动云侧当时不再提供任何「开机 / 唤醒」入口（前端按钮、后端接口、调度器自动拉起、保活看门狗均一并移除）；如需开机请在移动云官方 App 连接一次。移动云仍保留账号登录、SOHO 心跳、ZTEC CAG 握手、官方 MQTT 长连接、状态监控与官方<b>关机 / 重启</b>。<b>天翼云功能完全不受影响。</b>（后续版本已通过官方通道恢复开机能力，见 v2.3 说明）</li>
@@ -959,10 +1587,10 @@
         </div>
 
         <!-- v2.2.3 -->
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px;">
-            <div style="font-weight: 700; color: #334155; font-size: 14.5px;">✨ v2.2.3 纯积分任务模式与保活解耦加固</div>
-            <div style="color: #64748b; font-size: 12px;">发布时间：2026-09-21</div>
+        <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px;">
+            <div style="font-weight: 700; color: var(--text-secondary); font-size: 14.5px;">✨ v2.2.3 纯积分任务模式与保活解耦加固</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-09-21</div>
           </div>
           <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
             <li><b>🎯 彻底解决关闭保活后仅做积分任务导致挂机失败与重试死循环 (Closes #23)</b>：彻底解耦常态长连接保活（<code>keepaliveEnabled</code> / <code>features.keepAlive</code>）与定时积分挂机任务（<code>taskEnabled</code> / <code>features.cloudHang</code>）。此前当用户关闭单机独立保活仅希望做打卡/挂机积分任务时，挂机循环误将关闭保活判定为终止意图，导致挂机会话立即退出并触发 24 次自动重试死循环；修复后挂机任务严格由单机【🎯任务】和全局【⏱️挂机1小时】开关管辖，纯任务模式下云电脑定时唤醒累加 60 分钟后安然关机，完美实现“只赚积分不上线”。</li>
@@ -972,10 +1600,10 @@
         </div>
 
         <!-- v2.2.2 -->
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px;">
-            <div style="font-weight: 700; color: #334155; font-size: 14.5px;">✨ v2.2.2 任务链路加固与真实达成严校验</div>
-            <div style="color: #64748b; font-size: 12px;">发布时间：2026-09-21</div>
+        <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px;">
+            <div style="font-weight: 700; color: var(--text-secondary); font-size: 14.5px;">✨ v2.2.2 任务链路加固与真实达成严校验</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-09-21</div>
           </div>
           <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
             <li><b>🎉 彻底解决天翼云登录打卡 40050 报错与假成功漏洞 (Closes #17 & #22)</b>：重构打卡认证链路，与易触发官方风控拦截的自产自销 <code>tokenLogin</code> 彻底解耦；打卡直连视讯网关建立桌面认领会话（Type 118/112/104 握手），并引入最长 300 秒观察窗口持续保持会话与实时轮询官方任务中心，一旦官方确认达成即刻主动释放；全程以官方实时确认状态为唯一成功判定标准，彻底杜绝虚报成功日志与误发达标通知。</li>
@@ -985,10 +1613,10 @@
         </div>
 
         <!-- v2.2.1 -->
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px;">
-            <div style="font-weight: 700; color: #334155; font-size: 14.5px;">✨ v2.2.1 稳定性、链路加固与体验优化</div>
-            <div style="color: #64748b; font-size: 12px;">发布时间：2026-09-20</div>
+        <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px;">
+            <div style="font-weight: 700; color: var(--text-secondary); font-size: 14.5px;">✨ v2.2.1 稳定性、链路加固与体验优化</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-09-20</div>
           </div>
           <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
             <li><b>📡 移动云官方 MQTT 字段完整适配与 8883 端口纠偏</b>：精准适配官方 <code>/system/mqttConnect/v1</code> 真实数据结构（<code>jwt</code> 鉴权令牌、<code>url</code> 协议地址与 <code>mqttKeepAlive: 30</code> 参数）；全面纠偏并锁定官方开放的标准 MQTTS 8883 端口，彻底避免误连 443 端口被防火墙丢包导致 10 秒超时。</li>
@@ -1000,10 +1628,10 @@
         </div>
 
         <!-- v2.2 -->
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px;">
-            <div style="font-weight: 700; color: #0f172a; font-size: 14px;">✨ v2.2 重点特性与架构重构</div>
-            <div style="color: #64748b; font-size: 12px;">发布时间：2026-09-14</div>
+        <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px;">
+            <div style="font-weight: 700; color: var(--text-main); font-size: 14px;">✨ v2.2 重点特性与架构重构</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-09-14</div>
           </div>
           <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
             <li><b>🖥️ 单账号多主机精细化独立纳管（Per-VM Governance）</b>：彻底打破账号级“一刀切”控制模式，支持对名下每台云主机进行独立控制。天翼云支持单机独立「⚡保活」与「🎯任务」调度；移动云支持单机独立「⚡保活」与「🛡️守护」，彻底消除限时机（如 20h 套餐）被误开机消耗时长的痛点。</li>
@@ -1015,10 +1643,10 @@
         </div>
 
         <!-- v2.1.1 -->
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px;">
-            <div style="font-weight: 700; color: #0f172a; font-size: 14px;">✨ v2.1.1 重点特性与优化</div>
-            <div style="color: #64748b; font-size: 12px;">发布时间：2026-09-12</div>
+        <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px;">
+            <div style="font-weight: 700; color: var(--text-main); font-size: 14px;">✨ v2.1.1 重点特性与优化</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-09-12</div>
           </div>
           <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
             <li><b>⏰ 分项 Cron 独立调度解耦</b>：分项 Cron 规则与主调度时间点彻底解耦，配置分项 Cron 后主时间点自动跳过对应分项，开机补跑按分项精准执行，绝不抢跑重复执行。</li>
@@ -1030,13 +1658,13 @@
         </div>
 
         <!-- v2.1 -->
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px;">
-            <div style="font-weight: 700; color: #0f172a; font-size: 14px;">✨ v2.1 重点特性概览</div>
-            <div style="color: #64748b; font-size: 12px;">发布时间：2026-09-11</div>
+        <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px;">
+            <div style="font-weight: 700; color: var(--text-main); font-size: 14px;">✨ v2.1 重点特性概览</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-09-11</div>
           </div>
           <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
-            <li><b>📱 移动云电脑全量融合</b>：中国移动云电脑保活（SOHO REST 签名加密 + ZTEC CAG TCP 三阶段握手），零 Python 依赖，与天翼云同台统一管理、统一配额。<br><span style="color:#b45309;font-weight:600;">⚠️ 修订（2026-09-22）：原「SC/ZTE 自适应开机」能力已按用户要求移除；如需开机请在移动云官方 App 连接一次。（后续版本已通过官方通道恢复开机，见 v2.3 说明）</span></li>
+            <li><b>📱 移动云电脑全量融合</b>：中国移动云电脑保活（SOHO REST 签名加密 + ZTEC CAG TCP 三阶段握手），零 Python 依赖，与天翼云同台统一管理、统一配额。<br><span style="color:var(--warning);font-weight:600;">⚠️ 修订（2026-09-22）：原「SC/ZTE 自适应开机」能力已按用户要求移除；如需开机请在移动云官方 App 连接一次。（后续版本已通过官方通道恢复开机，见 v2.3 说明）</span></li>
             <li><b>🛡️ 多账号多机全量保活</b>：单账号名下多台云主机全部纳管保活。</li>
             <li><b>🧩 网格自由排版</b>：账号卡片支持拖拽排序与行内留白放置（允许空位、不产生多余空行），布局状态按用户与平台视图持久化，刷新不走样。</li>
             <li><b>🚫 无感刷新与滚动锁定</b>：全面重构为原地增量数据更新（In-Place Update），后台轮询不再整页重绘，彻底消除"刷着刷着跳回顶部"与操作被打断的问题。</li>
@@ -1046,10 +1674,10 @@
         </div>
 
         <!-- v2.0.2 -->
-        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px;">
-            <div style="font-weight: 700; color: #0f172a; font-size: 14px;">✨ v2.0.2 重点特性概览</div>
-            <div style="color: #64748b; font-size: 12px;">发布时间：2026-09-09</div>
+        <div style="background: var(--bg-muted); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; border-bottom: 1px solid var(--border); padding-bottom: 6px;">
+            <div style="font-weight: 700; color: var(--text-main); font-size: 14px;">✨ v2.0.2 重点特性概览</div>
+            <div style="color: var(--text-muted); font-size: 12px;">发布时间：2026-09-09</div>
           </div>
           <ul style="padding-left: 18px; display: flex; flex-direction: column; gap: 6px; margin: 0;">
             <li><b>🛡️ 三位一体防冲突引擎</b>：全面升级握手前置拦截与 Type 119/120 信令监听。当你在 PC 或手机 App 打开云电脑时，后台 10ms 内极速主动避让，绝不互踢！</li>
@@ -1070,6 +1698,35 @@
   <!-- Toast 浮动提示容器 -->
   <div class="toast-container" id="toast-container"></div>
 
-  <script src="/static/app.js"></script>
+  </div><!-- /app-main -->
+  </div><!-- /app-shell -->
+
+  <script>
+    function toggleUiTheme(){
+      var html=document.documentElement;
+      var next=html.getAttribute('data-theme')==='light'?'dark':'light';
+      html.setAttribute('data-theme',next);
+      try{localStorage.setItem('ui-theme-v4',next);}catch(e){}
+      var btn=document.getElementById('theme-toggle');
+      if(btn)btn.textContent=next==='light'?'☀':'☾';
+    }
+    (function(){
+      var btn=document.getElementById('theme-toggle');
+      var light=document.documentElement.getAttribute('data-theme')==='light';
+      if(btn)btn.textContent=light?'☀':'☾';
+      window.setSideNavActive=function(page){
+        document.querySelectorAll('.side-nav button[data-page]').forEach(function(el){
+          el.classList.toggle('on',el.dataset.page===page);
+        });
+      };
+      window.syncSidebarPage=function(page){
+        var map={dashboard:'dashboard',accounts:'accounts',logs:'logs',settings:'settings',users:'users',profile:'profile'};
+        window.setSideNavActive(map[page]||'dashboard');
+      };
+      var p=location.pathname.replace(/\/+$/,'');
+      window.syncSidebarPage(p==='/accounts'?'accounts':(p==='/logs'?'logs':(p==='/settings'?'settings':(p==='/users'?'users':(p==='/profile'?'profile':'dashboard')))));
+    })();
+  </script>
+  <script src="/static/app.js?v=3.6.1"></script>
 </body>
 </html>

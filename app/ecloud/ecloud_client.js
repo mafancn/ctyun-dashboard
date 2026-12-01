@@ -31,8 +31,18 @@ const { EcloudEngine, EngineState } = require('./ecloud_engine');
 const LOG_SOURCE = 'ECLOUD';
 /** 侧车保活 tick：20s 一片，真正的"到点"判定靠各目标自己的时间戳 */
 const TICK_INTERVAL_MS = 20000;
-/** 桌面列表静默刷新间隔 */
+/** 桌面列表静默刷新间隔（失败也按这个间隔重试，不再跟随 20s tick 打登录接口） */
 const DESKTOP_REFRESH_MS = 10 * 60 * 1000;
+/**
+ * 需要交互登录（短信/设备授信）时的后台退避。
+ *
+ * 后台永远无法代替用户完成短信验证，继续按 tick 反复调 login.begin 只会
+ * 撞限流并刷屏（线上单账号一天 2381 次「交互登录被限流拦截」）。
+ */
+const INTERACTIVE_LOGIN_BACKOFF_MS = (() => {
+  const sec = parseInt(process.env.ECLOUD_INTERACTIVE_BACKOFF_SEC, 10);
+  return Math.max(60000, (Number.isFinite(sec) ? sec : 1800) * 1000);
+})();
 /** L1/L2 缺省周期（秒）——可由账号/单机字段覆盖 */
 const DEFAULT_L1_INTERVAL_SEC = 300;
 /**
@@ -160,6 +170,9 @@ class EcloudClient {
     this.workerRunning = false;
     this.loopTimer = null;
     this._sessionReady = false;
+    // 登录被限流/需要人工验证时的封禁窗口：窗口内不再打 login.begin，避免撞限流刷屏。
+    this._loginBlockedUntil = 0;
+    this._loginBlockedReason = '';
     this._lastDesktopRefreshAt = 0;
     this._lastEngineStderr = '';
     this._suspendedNotified = false;
@@ -239,12 +252,24 @@ class EcloudClient {
     };
   }
 
+  /** 登录成功后解除封禁窗口（会话恢复/重登成功都必须走这里）。 */
+  _clearLoginBlock() {
+    this._loginBlockedUntil = 0;
+    this._loginBlockedReason = '';
+  }
+
   /**
    * 确保可用会话：优先用本地保存的 token 恢复（免重复登录），
    * 不行再走一次密码登录。交互式短信分支无法在后台完成，必须如实上报。
    */
   async ensureSession() {
     if (this._sessionReady) return true;
+    // 封禁窗口内直接拒绝，一次登录接口都不打：后台无法完成短信验证，
+    // 每 tick 重试只会撞平台限流（10 分钟 / 3 次），并把同一段错误刷进日志。
+    if (this._loginBlockedUntil && Date.now() < this._loginBlockedUntil) {
+      const waitSec = Math.ceil((this._loginBlockedUntil - Date.now()) / 1000);
+      throw new Error(`${this._loginBlockedReason || '登录受限'}（${waitSec}s 后再试）`);
+    }
     await this.startEngine();
 
     // 1) 尝试恢复（不含密码，避免 Node 每次重启都打一次登录接口）
@@ -253,6 +278,7 @@ class EcloudClient {
         { username: this.account.user, deviceUid: this.ensureDeviceUid() }, this.sessionId);
       if (r && r.restored) {
         this._sessionReady = true;
+        this._clearLoginBlock();
         this._lastTokenRefreshAt = Date.now(); // 恢复即视为新鲜（真实年龄未知，401 路径兜底）
         this.metrics.sessionSource = 'restored';
         this.metrics.needsInteractiveLogin = false;
@@ -268,6 +294,7 @@ class EcloudClient {
     const status = r && r.status;
     if (status === 'success') {
       this._sessionReady = true;
+      this._clearLoginBlock();
       this._lastTokenRefreshAt = Date.now(); // 新 token 签发
       this.metrics.sessionSource = 'login';
       this.metrics.needsInteractiveLogin = false;
@@ -276,14 +303,25 @@ class EcloudClient {
     }
     if (status === 'locked') {
       this.metrics.needsInteractiveLogin = true;
-      this._log(`⛔ 登录被限流拦截：${r.error || ''}`, 'warning');
+      // 侧车会带回 unlockInSec（平台 10 分钟 / 3 次限流的剩余时间），按它封禁
+      const waitSec = Math.max(60, Number(r.unlockInSec) || 600);
+      this._loginBlockedUntil = Date.now() + waitSec * 1000;
+      this._loginBlockedReason = '登录被平台限流';
+      this._log(`⛔ 登录被限流拦截：${r.error || ''}（${waitSec}s 内不再重试登录）`, 'warning');
       throw new Error(`登录被限流：${r.error || ''}`);
     }
     if (INTERACTIVE_BRANCHES.has(status)) {
-      // 后台无法代替用户完成短信验证 —— 必须如实告诉用户去面板登录
+      // 后台无法代替用户完成短信验证 —— 必须如实告诉用户去面板登录。
+      // 同时封禁一段时间：否则每个 tick 都会再打一次 login.begin 去撞限流。
       this.metrics.needsInteractiveLogin = true;
       this.metrics.lastHeartbeatResult = '需要短信验证码，请在「移动公众」面板完成登录';
-      this._log(`⚠️ 服务端要求短信验证（分支: ${status}），后台无法自动完成，请在界面上完成登录`, 'warning');
+      this._loginBlockedUntil = Date.now() + INTERACTIVE_LOGIN_BACKOFF_MS;
+      this._loginBlockedReason = `需要人工登录（${status}）`;
+      this._log(
+        `⚠️ 服务端要求短信验证（分支: ${status}），后台无法自动完成，请在界面上完成登录` +
+        `（${Math.round(INTERACTIVE_LOGIN_BACKOFF_MS / 60000)} 分钟内不再自动重试登录）`,
+        'warning'
+      );
       this._notifyOnce('⚠️ 移动公众需要短信验证', `账号 [${this.account.name || this.account.user}] 登录需要短信验证码，请打开面板完成一次登录，之后可长期自动保活。`);
       throw new Error(`需要交互式短信验证: ${status}`);
     }
@@ -299,6 +337,7 @@ class EcloudClient {
       const r = await this.engine.loginBegin(this.sessionId, this._loginParams());
       if (r && r.status === 'success') {
         this._sessionReady = true;
+        this._clearLoginBlock();
         this.metrics.sessionSource = 'login';
         this.metrics.needsInteractiveLogin = false;
         this._log('✅ 面板登录成功', 'success');
@@ -312,6 +351,7 @@ class EcloudClient {
     });
     if (r && r.status === 'success') {
       this._sessionReady = true;
+      this._clearLoginBlock();
       this.metrics.sessionSource = 'login';
       this.metrics.needsInteractiveLogin = false;
       this._log('✅ 短信验证通过，登录成功', 'success');
@@ -399,7 +439,12 @@ class EcloudClient {
       this._log(`已同步桌面列表（${list.length} 台）`, 'info');
       return list;
     } catch (e) {
-      this._log(`刷新桌面列表失败: ${e.message}`, 'error');
+      // 【2026-10-29】失败也必须推进刷新时间戳：此前只在成功时写，而 tick 每 20s
+      // 检查一次「距上次刷新超过 10 分钟」，于是失败账号每个 tick 都重试一次
+      // → ensureSession → login.begin → 撞限流 → 再刷一条错误。线上单账号一天
+      // 累积 2381 次限流拦截，日志被同一行灌满。
+      this._lastDesktopRefreshAt = Date.now();
+      this._log(`刷新桌面列表失败: ${e.message}（${Math.round(DESKTOP_REFRESH_MS / 60000)} 分钟后重试）`, 'error');
       this.metrics.errorCount += 1;
       return this.account.desktops || [];
     }
@@ -668,14 +713,25 @@ class EcloudClient {
             if (d.autoBootEnabled === false) continue; // 单机默认开启，显式关闭才跳过
             const st = this._effectivePowerState(d);
             if (st.state !== 'off') continue;
+            if (Date.now() < (Number(d._autoBootBlockedUntil) || 0)) continue;
             if (Date.now() - (d._lastAutoBootAt || 0) < ECLOUD_AUTOBOOT_COOLDOWN_MS) continue;
             if (!this.engine.isReady()) continue; // 引擎不在线时不空跑（下轮再试）
             d._lastAutoBootAt = Date.now();
             this._log(`[${d.machineName || d.instanceId}] 🛡️ 自动开机守护：检测到关机（依据：${st.evidence}），正在下发开机指令...`, 'info');
             try {
               await this.powerDesktop(d.instanceId, 'available');
+              d._lastAutoBootError = '';
+              d._autoBootBlockedUntil = 0;
             } catch (e) {
-              this._log(`[${d.machineName || d.instanceId}] 🛡️ 自动开机失败: ${e.message}`, 'warning');
+              const msg = String(e && e.message ? e.message : '未知错误');
+              d._lastAutoBootError = msg;
+              // 冻结/欠费/到期等平台侧硬限制：30 分钟内不再重复下发，避免刷接口。
+              const terminal = /冻结|欠费|到期|不可用|无权限|不存在|余额/.test(msg);
+              if (terminal) d._autoBootBlockedUntil = Date.now() + 30 * 60 * 1000;
+              this._log(
+                `[${d.machineName || d.instanceId}] 🛡️ 自动开机失败: ${msg}${terminal ? '（已暂停 30 分钟，请处理账户/套餐后重试）' : ''}`,
+                'warning'
+              );
             }
           }
         }
@@ -825,6 +881,8 @@ class EcloudClient {
       platformPowerState: platformPower,            // 平台原始口径（排查用）
       canBoot: desktop.powerOnEnable === true || powerState === 'off',
       powerOnHint: desktop.powerOnHint || '',
+      autoBootError: String(desktop._lastAutoBootError || ''),
+      autoBootBlockedUntil: Number(desktop._autoBootBlockedUntil) || 0,
       // 诚实性标注：本视图不构成"保活成功"的证明
       claim: 'none',
     };

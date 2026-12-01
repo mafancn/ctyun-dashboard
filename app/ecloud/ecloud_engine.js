@@ -190,7 +190,12 @@ class EcloudEngine extends (require('events').EventEmitter) {
       const child = spawn(this._spawnTarget.path, [...this._spawnTarget.args, SIDECAR], {
         cwd: ENGINE_DIR,
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, ...this.extraEnv },
+        env: {
+          ...process.env,
+          ...this.extraEnv,
+          PYTHONUTF8: process.env.PYTHONUTF8 || '1',
+          PYTHONIOENCODING: 'utf-8'
+        },
       });
       this._proc = child;
 

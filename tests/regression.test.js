@@ -27,6 +27,36 @@
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
+const membership = require('../app/membership');
+const { AuthManager } = require('../app/auth_manager');
+const { CloudPhoneClient, isCloudphoneSessionUrl, shouldAutoRestart, computeViewerExpiry, WINDOWS_DLL_INIT_FAILED } = require('../app/cloudphone/web_keepalive_client');
+const nativeClient = require('../app/cloudphone/native_client');
+const miguProtocol = require('../app/migu/migu_protocol');
+const miguConstants = require('../app/migu/migu_constants');
+const miguNativeControl = require('../app/migu/migu_native_control');
+const { executeNativeSign, executeNativeAiChat } = require('../app/tasks/native_tasks');
+const captchaManager = require('../app/captcha');
+const teleagentApi = require('../app/teleagent/teleagent_api');
+const { spiceTicket } = require('../app/teleagent/clink_channel');
+const { buildLoginInfo } = require('../app/teleagent/clink_session');
+const { decodeJwtExp } = require('../app/teleagent/keepalive_worker');
+const teleagentLogin = require('../app/teleagent/login');
+const { TeleAgentClient } = require('../app/teleagent/teleagent_client');
+const {
+  parseProbeConfig,
+  isProbeLifecycle,
+  isHourlyLifecycle,
+  sanitizeProbeText,
+  normalizeProbeRecord,
+  nextRetryDelayMs,
+  mergeKnownPhones,
+  computeDuePhones,
+  computeNextDueAt,
+  reconcileProbeState,
+  resolveCloudphonePowerState,
+  ProbeMutex,
+  CloudphoneProbeCoordinator
+} = require('../app/tasks/cloudphone_probe');
 
 const ROOT = process.env.CTYUN_TEST_ROOT
   ? path.resolve(process.env.CTYUN_TEST_ROOT)
@@ -231,6 +261,76 @@ test('server.js 存在重连预算上限字段（防止无限重连顶人）', (
 });
 
 // ============================================================================
+// 组 2.1 · 挂机并发互踢 / 重试预算 / 重启恢复（2026-10-27 线上排障）
+// ----------------------------------------------------------------------------
+// 线上现象：大量天翼云账号的「使用1小时」任务耗时 0.5~3.5 小时仍完不成。
+// 根因：
+//   ① 定时主流程 / 分项 Cron / 新账号补跑 / 手动触发 / 重试定时器可同时为同一
+//      账号启动挂机；两个会话互相顶掉，并把对方会话的计时误判为"真实客户端在用"，
+//      双方反复让位 → 整天空转。
+//   ② hangRetryCount 只在达成时清零，不按天归零；前一天用满 24 次后，第二天首次
+//      尝试就报"已达上限"，日志却声称明日会执行。
+//   ③ 重试定时器只在内存，重启后丢失；所有分项由 Cron 管辖时开机补跑引擎休眠，
+//      未完成账号要等到下一个 04:00/06:00。
+//   ④ 中断鉴别把单次延迟落账当成"真实客户端在用"，造成误让位。
+// ============================================================================
+group('组 2.1 · 挂机必须单账号串行、重试预算按天归零、重启可恢复');
+
+test('runHangTask 必须有账号级互斥入口（并发触发不得重复执行）', () => {
+  assert.ok(/hangTaskPromise/.test(serverCode), '缺少 hangTaskPromise 账号级互斥锁');
+  assert.ok(
+    /async runHangTask\(onLog = console\.log\)[\s\S]{0,900}?hangTaskPromise[\s\S]{0,500}?_runHangTaskInternal/.test(serverCode),
+    'runHangTask 必须先检查并持有互斥锁，再转入内部执行体'
+  );
+  assert.ok(/_runHangTaskInternal\s*\(/.test(serverCode), '内部执行体必须与入口分离');
+  assert.ok(/isHangTaskRunning\(\)\s*\{/.test(serverCode), '必须提供 isHangTaskRunning 供调度层复用');
+});
+
+test('调度 Cron 触发挂机前必须复用账号级互斥状态', () => {
+  const hits = schedulerCode.match(/isHangTaskRunning/g) || [];
+  assert.ok(hits.length >= 2, `Cron 的两条触发路径都必须先检查 isHangTaskRunning（实际 ${hits.length} 处）`);
+});
+
+test('挂机重试预算必须按北京日期归零，且"未执行"不占用 24 次动作预算', () => {
+  assert.ok(/hangRetryDate/.test(serverCode), '缺少 hangRetryDate 记录预算所属日期');
+  assert.ok(/_resetHangRetryBudgetIfNewDay/.test(serverCode), '缺少跨日归零方法');
+  assert.ok(
+    /_resetHangRetryBudgetIfNewDay\(\)/.test(serverCode),
+    '跨日归零方法必须被真正调用'
+  );
+  assert.ok(/hangIdleRetryCount/.test(serverCode), '缺少"未执行续跑"独立计数');
+  assert.ok(/countAction\s*!==\s*false/.test(serverCode), 'scheduleHangRetry 必须支持 countAction 选项');
+  const idleCalls = serverCode.match(/scheduleHangRetry\(onLog,\s*\{\s*countAction:\s*false\s*\}\)/g) || [];
+  assert.ok(
+    idleCalls.length >= 4,
+    `官方不可读 / 打卡让位 / 网页操作 / 客户端冷却 四类"未执行"续跑不得占用动作预算（实际 ${idleCalls.length} 处）`
+  );
+});
+
+test('重启后必须为未达成的天翼云账号安排挂机恢复（不能等到下一个 Cron）', () => {
+  assert.ok(/function scheduleStartupHangRecovery\(/.test(serverCode), '缺少启动挂机恢复函数');
+  assert.ok(
+    /scheduleStartupHangRecovery[\s\S]{0,200}?setTimeout|setTimeout\(scheduleStartupHangRecovery/.test(serverCode),
+    '启动挂机恢复必须被定时调用'
+  );
+  assert.ok(/platform === 'ctyun'/.test(serverCode), '启动恢复必须限定天翼云账号');
+  assert.ok(
+    /resolveTaskEnabled\(acc, null, 'cloudHang'\)/.test(serverCode),
+    '启动恢复必须走权威开关入口，而不是直读 features'
+  );
+  assert.ok(/client\.runHangTask\(/.test(serverCode), '启动恢复必须真正触发挂机执行体');
+});
+
+test('中断鉴别必须连续两次增长才判定真实客户端（单次延迟落账不算）', () => {
+  assert.ok(/maxRiseStreak/.test(serverCode), '缺少连续增长计数');
+  assert.ok(/maxRiseStreak\s*>=\s*2/.test(serverCode), '必须连续两次采样增长才让位');
+  assert.ok(
+    !/const verdict = delta >= 30/.test(serverCode),
+    '不得继续用单次增量阈值作为"真实客户端在用"的唯一判据'
+  );
+});
+
+// ============================================================================
 // 组 3 · 暗线 C：打卡不得用固定窗口"猜"成功
 // ============================================================================
 group('组 3 · 打卡判定必须以官方确认（暗线 C）');
@@ -323,17 +423,578 @@ test('scheduler.js 不得存在 "已达成/已达成" 死代码虚报', () => {
 });
 
 // ============================================================================
+// 组 5b · 调度器空转等待（2026-10-27 性能修复）
+//
+// 现象：分项 Cron 全部接管后，主时间点对每个账号只做只读的 refreshOfficialTasks，
+//       却仍串行等待 5~15s 防风控退避 → 64 个账号整轮 25 分钟。
+// 约束：只读巡检账号不得等待；真的发过动作的账号必须保留退避。
+// ============================================================================
+group('组 5b · 调度器空转等待（只读账号不得防抖空等）');
+
+const { TaskScheduler, lastCronMinuteToday, lastExecuteMinuteToday, toBeijingWall } = require('../app/tasks/scheduler');
+
+const ALL_GOVERNED = { sign: true, aiChat: true, cloudHang: true, redeem: true };
+
+function makeCtyunAccount(name, overrides = {}) {
+  const calls = { refresh: 0, startWorker: 0 };
+  const account = {
+    name,
+    enabled: true,
+    platform: 'ctyun',
+    features: {},
+    stats: {},
+    vms: [],
+    _client: {
+      wsAlive: true,
+      metrics: {},
+      resolveTask: () => ({ enabled: true }),
+      refreshOfficialTasks: async () => { calls.refresh++; return { ok: true }; },
+      startKeepAliveWorker() { calls.startWorker++; this.wsAlive = true; },
+      ...overrides
+    }
+  };
+  account._calls = calls;
+  return account;
+}
+
+function makeScheduler(accounts, opts = {}) {
+  const logs = [];
+  const scheduler = new TaskScheduler({
+    getAccounts: () => accounts,
+    getSettings: () => ({ cron: { enableSubCron: true, signCron: '0 2 * * *', aiChatCron: '0 3,20 * * *', cloudHangCron: '0 4,6 * * *', redeemCron: '0 7 * * *' } }),
+    getClient: (acc) => acc._client,
+    appendLog: (src, msg, lvl) => logs.push({ src, msg, lvl }),
+    sendNotification: opts.sendNotification || (() => {}),
+    saveConfig: () => {},
+    probeCoordinator: {},
+    nowProvider: opts.nowProvider
+  });
+  return { scheduler, logs };
+}
+
+testAsync('只读巡检账号（分项全部由 Cron 管辖）不得触发账号间防抖等待', async () => {
+  const accounts = [makeCtyunAccount('acc-1'), makeCtyunAccount('acc-2'), makeCtyunAccount('acc-3')];
+  const { scheduler, logs } = makeScheduler(accounts);
+
+  const originalSetTimeout = global.setTimeout;
+  const delays = [];
+  global.setTimeout = (fn, ms, ...args) => {
+    delays.push(ms);
+    return originalSetTimeout(fn, 0, ...args);
+  };
+  try {
+    await scheduler.runAllAccounts('point_in_time', ALL_GOVERNED);
+  } finally {
+    global.setTimeout = originalSetTimeout;
+  }
+
+  assert.strictEqual(accounts.reduce((n, a) => n + a._calls.refresh, 0), 3, '每个账号仍必须执行一次只读刷新');
+  const longWaits = delays.filter((ms) => ms >= 3000);
+  assert.deepStrictEqual(longWaits, [], `只读账号不应产生防风控退避等待，实际等待: ${longWaits.join(',')}ms`);
+  assert.ok(logs.some((l) => l.msg.includes('跳过账号间防抖等待')), '必须如实记录本轮跳过的空转账号数');
+});
+
+testAsync('拉起保活 worker 属于本地调度，不得触发账号间防抖等待', async () => {
+  // 脉冲保活：wsAlive 在间隙天然为 false，每轮都会 startKeepAliveWorker。
+  // 若把它当"任务动作"，所有账号每轮都要空等 5~15s —— 这正是 2026-10-27 慢的根因。
+  const accounts = [makeCtyunAccount('pulse-1', { wsAlive: false }), makeCtyunAccount('pulse-2', { wsAlive: false })];
+  const { scheduler } = makeScheduler(accounts);
+
+  const originalSetTimeout = global.setTimeout;
+  const delays = [];
+  global.setTimeout = (fn, ms, ...args) => {
+    delays.push(ms);
+    return originalSetTimeout(fn, 0, ...args);
+  };
+  try {
+    await scheduler.runAllAccounts('point_in_time', ALL_GOVERNED);
+  } finally {
+    global.setTimeout = originalSetTimeout;
+  }
+
+  assert.strictEqual(accounts[0]._calls.startWorker, 1, '保活未运行的账号仍必须真的拉起保活 worker');
+  const longWaits = delays.filter((ms) => ms >= 3000);
+  assert.deepStrictEqual(longWaits, [], `拉起保活 worker 不应产生防风控退避，实际等待: ${longWaits.join(',')}ms`);
+});
+
+testAsync('真的发过任务动作的账号必须保留账号间防风控退避', async () => {
+  const accounts = [makeCtyunAccount('act-1'), makeCtyunAccount('act-2')];
+  for (const acc of accounts) {
+    acc.features.autoRedeem = true;
+    acc.redeemConfig = { lastRedeemDate: '', prodId: 17000000, prodType: 'points', costPoints: 1, maxRedeemTimes: 1, scheduleType: 'daily' };
+    acc._client.getSignedHeaders = () => ({});
+  }
+  const { scheduler } = makeScheduler(accounts);
+
+  const originalSetTimeout = global.setTimeout;
+  const originalFetch = global.fetch;
+  const delays = [];
+  global.setTimeout = (fn, ms, ...args) => {
+    delays.push(ms);
+    return originalSetTimeout(fn, 0, ...args);
+  };
+  global.fetch = async () => ({ json: async () => ({ code: 0 }) });
+  try {
+    await scheduler.runAllAccounts('point_in_time', { sign: true, aiChat: true, cloudHang: true, redeem: false });
+  } finally {
+    global.setTimeout = originalSetTimeout;
+    global.fetch = originalFetch;
+  }
+
+  const jitters = delays.filter((ms) => ms >= 5000 && ms <= 15000);
+  assert.ok(jitters.length >= 1, `动作账号必须保留 5~15s 防风控退避，实际等待: ${delays.join(',')}ms`);
+});
+
+// ============================================================================
+// 组 5d · 个人消息通知必须按账号归属定向推送（多用户禁止串推）
+//
+// 现象：每日汇总曾以 `this.sendNotification(this.getSettings(), ...)` 走 server.js 的
+//       “全局汇总”分支，该分支遍历全部账号并按 owner 逐个发送同一份汇总 ——
+//       每个用户都会收到包含其他用户账号明细的通知。
+// 约束：汇总明细先按 ownerId 分组，每个用户只收到自己名下账号；无归属的系统级通知
+//       只走管理员/全局通道，绝不遍历全部账号群发。
+// ============================================================================
+group('组 5b-1 · 个人消息通知按账号归属定向推送（禁止多用户串推）');
+
+const { groupSummaryByOwner } = require('../app/tasks/scheduler');
+
+test('groupSummaryByOwner 必须按 ownerId 分组，缺失归属归 u_admin', () => {
+  const grouped = groupSummaryByOwner([
+    { name: 'a1', ownerId: 'u1' },
+    { name: 'b1', ownerId: 'u2' },
+    { name: 'legacy' },
+    { name: 'a2', ownerId: 'u1' }
+  ]);
+  assert.deepStrictEqual(grouped.get('u1').map(r => r.name), ['a1', 'a2'], '同一 owner 的账号必须归入同组');
+  assert.deepStrictEqual(grouped.get('u2').map(r => r.name), ['b1']);
+  assert.deepStrictEqual(grouped.get('u_admin').map(r => r.name), ['legacy'], '缺失 ownerId 的历史账号按管理员口径');
+  assert.strictEqual(grouped.size, 3, '不同归属不得合并到同一组');
+});
+
+test('每日汇总不得再以 getSettings() 作为通知 target（会触发全局群发）', () => {
+  const code = stripLineComments(scheduler);
+  assert.ok(
+    !/this\.sendNotification\(\s*this\.getSettings\(\)/.test(code),
+    '汇总通知仍以 getSettings() 作为 target：会进入全局群发分支，把所有账号明细推给每个用户'
+  );
+  assert.ok(
+    /\{\s*ownerId\s*,\s*name:\s*'每日任务汇总'\s*\}/.test(code),
+    '汇总通知必须传入 { ownerId, name } 定向目标'
+  );
+  assert.ok(
+    /groupSummaryByOwner\(summaryResults\)/.test(code),
+    '汇总明细必须先按 ownerId 分组再发送'
+  );
+});
+
+test('server.js 调度器通知兜底不得遍历全部账号群发', () => {
+  const code = stripLineComments(server);
+  assert.ok(!/const userMap = new Map\(\)/.test(code), '调度器通知兜底仍在遍历全部账号群发（userMap 分支）');
+  assert.ok(
+    /const adminNotify = appConfig\.settings\?\.notify;/.test(code),
+    '无归属的系统级通知只能走管理员/全局通道'
+  );
+});
+
+testAsync('每日汇总只把本用户名下账号的明细推给该用户', async () => {
+  const a1 = makeCtyunAccount('甲-云电脑');
+  a1.ownerId = 'u1';
+  const b1 = makeCtyunAccount('乙-云电脑');
+  b1.ownerId = 'u2';
+  const sent = [];
+  const { scheduler: s } = makeScheduler([a1, b1], {
+    sendNotification: (target, title, content, extraVars) => { sent.push({ target, title, content, extraVars }); }
+  });
+
+  // 分项全部排除：只做只读 refreshOfficialTasks，避免测试真的访问天翼云接口。
+  const originalSetTimeout = global.setTimeout;
+  global.setTimeout = (fn, ms, ...args) => originalSetTimeout(fn, 0, ...args);
+  try {
+    await s.runAllAccounts('manual', ALL_GOVERNED);
+  } finally {
+    global.setTimeout = originalSetTimeout;
+  }
+
+  assert.strictEqual(sent.length, 2, '两个归属必须各收到且仅收到一条汇总');
+  const byOwner = new Map(sent.map(item => [item.target.ownerId, item]));
+  assert.deepStrictEqual([...byOwner.keys()].sort(), ['u1', 'u2'], '通知目标必须是账号所有者');
+  assert.ok(byOwner.get('u1').content.includes('甲-云电脑'), 'u1 必须收到自己的账号明细');
+  assert.ok(!byOwner.get('u1').content.includes('乙-云电脑'), 'u1 的通知不得出现其他用户的账号');
+  assert.ok(byOwner.get('u2').content.includes('乙-云电脑'), 'u2 必须收到自己的账号明细');
+  assert.ok(!byOwner.get('u2').content.includes('甲-云电脑'), 'u2 的通知不得出现其他用户的账号');
+});
+
+// ============================================================================
+// 组 5c · 新账号任务补跑
+//
+// 需求：签到/AI 对话/挂机/兑换都在固定时间点触发。若账号在这些时间点**之后**才添加，
+//       不能等到第二天 —— 必须当天检测并自动补做已过点且尚未执行的分项。
+// ============================================================================
+group('组 5c · 新账号任务补跑（晚于任务时间添加的账号必须当天补做）');
+
+test('补跑判定：cron 表达式今日最近一次触发的分钟数', () => {
+  const at = (h, m) => new Date(2026, 9, 27, h, m, 0);
+  assert.strictEqual(lastCronMinuteToday('0 3,20 * * *', at(10, 0)), 180, '10:00 时最近一次应为 03:00');
+  assert.strictEqual(lastCronMinuteToday('0 3,20 * * *', at(21, 0)), 1200, '21:00 时最近一次应为 20:00');
+  assert.strictEqual(lastCronMinuteToday('0 4,6 * * *', at(5, 0)), 240, '05:00 时最近一次应为 04:00');
+  assert.strictEqual(lastCronMinuteToday('0 4,6 * * *', at(3, 59)), null, '首触发之前不得视为已触发');
+  assert.strictEqual(lastCronMinuteToday('', at(10, 0)), null, '空表达式必须返回 null');
+});
+
+test('补跑判定：HH:MM 列表今日最近一次触发的分钟数', () => {
+  const at = (h, m) => new Date(2026, 9, 27, h, m, 0);
+  assert.strictEqual(lastExecuteMinuteToday('00:40, 02:00', at(1, 0)), 40);
+  assert.strictEqual(lastExecuteMinuteToday('00:40, 02:00', at(3, 0)), 120);
+  assert.strictEqual(lastExecuteMinuteToday('00:40, 02:00', at(0, 10)), null);
+});
+
+test('补跑判定：账号创建时间必须按北京时间墙钟比较', () => {
+  const bj = toBeijingWall('2026-10-26T21:00:00.000Z'); // 北京时间 2026-10-27 05:00
+  assert.strictEqual(bj.getFullYear(), 2026);
+  assert.strictEqual(bj.getMonth(), 9);
+  assert.strictEqual(bj.getDate(), 27);
+  assert.strictEqual(bj.getHours(), 5);
+  assert.strictEqual(toBeijingWall('not-a-date'), null);
+});
+
+function makeCatchupScheduler(accounts, now) {
+  const { scheduler, logs } = makeScheduler(accounts, { nowProvider: () => new Date(now.getTime()) });
+  const calls = [];
+  // 替换为纯记录：补跑调度本身的正确性不应依赖真实网络。
+  scheduler.runCatchupTask = async (acc, client, task) => { calls.push(`${acc.name}:${task}`); };
+  return { scheduler, logs, calls };
+}
+
+testAsync('晚于任务时间添加的账号：只补做今日已过点且未做的分项', async () => {
+  const now = new Date(2026, 9, 27, 10, 0, 0);
+  const accLate = makeCtyunAccount('late-0500');
+  accLate.createdAt = '2026-10-26T21:00:00.000Z'; // 北京 05:00：签到 02:00 / AI 03:00 已过，挂机 06:00 未到
+  const accEarly = makeCtyunAccount('early-0100');
+  accEarly.createdAt = '2026-10-26T17:00:00.000Z'; // 北京 01:00：所有分项都还没触发
+  const accOld = makeCtyunAccount('old-yesterday');
+  accOld.createdAt = '2026-10-25T02:00:00.000Z';
+
+  const { scheduler, calls, logs } = makeCatchupScheduler([accLate, accEarly, accOld], now);
+  const originalSetTimeout = global.setTimeout;
+  global.setTimeout = (fn, ms, ...args) => originalSetTimeout(fn, 0, ...args);
+  try {
+    await scheduler.scanNewAccountCatchup();
+  } finally {
+    global.setTimeout = originalSetTimeout;
+  }
+
+  assert.deepStrictEqual(calls, ['late-0500:sign', 'late-0500:aiChat'], `补跑分项不符合预期: ${calls.join(',')}`);
+  assert.ok(
+    logs.some((l) => l.msg.includes('自动补跑') && l.msg.includes('每日签到') && l.msg.includes('AI 对话')),
+    '必须如实记录本轮补跑的分项'
+  );
+  assert.strictEqual(accEarly.stats.catchup, undefined, '任务时间未到的账号不应补跑');
+  assert.strictEqual(accOld.stats.catchup, undefined, '非今日新增账号不应补跑');
+});
+
+testAsync('补跑每天每分项最多一次：重复扫描不重复执行', async () => {
+  const now = new Date(2026, 9, 27, 10, 0, 0);
+  const acc = makeCtyunAccount('late-0500');
+  acc.createdAt = '2026-10-26T21:00:00.000Z';
+  const { scheduler, calls } = makeCatchupScheduler([acc], now);
+
+  const originalSetTimeout = global.setTimeout;
+  global.setTimeout = (fn, ms, ...args) => originalSetTimeout(fn, 0, ...args);
+  try {
+    await scheduler.scanNewAccountCatchup();
+    scheduler.lastCatchupScanMinute = ''; // 模拟下一分钟的心跳
+    await scheduler.scanNewAccountCatchup();
+  } finally {
+    global.setTimeout = originalSetTimeout;
+  }
+
+  assert.deepStrictEqual(calls, ['late-0500:sign', 'late-0500:aiChat'], `补跑被重复执行: ${calls.join(',')}`);
+  assert.strictEqual(acc.stats.catchup.date, '2026-10-27');
+  assert.strictEqual(acc.stats.catchup.tasks.sign, true);
+  assert.strictEqual(acc.stats.catchup.tasks.aiChat, true);
+});
+
+testAsync('补跑遵守任务开关：被关闭的分项不得执行', async () => {
+  const now = new Date(2026, 9, 27, 10, 0, 0);
+  const acc = makeCtyunAccount('gate-off');
+  acc.createdAt = '2026-10-26T21:00:00.000Z';
+  acc._client.resolveTask = (task) => ({ enabled: task !== 'sign' });
+  const { scheduler, calls } = makeCatchupScheduler([acc], now);
+
+  const originalSetTimeout = global.setTimeout;
+  global.setTimeout = (fn, ms, ...args) => originalSetTimeout(fn, 0, ...args);
+  try {
+    await scheduler.scanNewAccountCatchup();
+  } finally {
+    global.setTimeout = originalSetTimeout;
+  }
+
+  assert.deepStrictEqual(calls, ['gate-off:aiChat'], `关闭的分项仍被执行: ${calls.join(',')}`);
+});
+
+// ============================================================================
+// 组 5d · 兑换分项 Cron 必须真正下单（2026-11-08 修复）
+//
+// 现象：heartbeatTick 第 2.4 节自初始提交起就是桩代码 —— Cron 触发后只调
+//       client.getRewards()（只读拉商城列表，无缓存无副作用，等于什么都没做），
+//       从不执行 runAutoRedeem；而主调度第 5 步又因"分项由独立 Cron 管辖"主动跳过。
+//       只要用户配置了兑换分项 Cron，自动兑换就永远不会真正发生
+//       （用户实测"设置了自动兑换积分但不生效，不会自动兑换"）。
+// 约束：① 兑换 Cron 命中分钟必须对开启 autoRedeem 的天翼云账号逐个真实下单；
+//       ② 未配置兑换 Cron 时心跳不得直接下单 —— 主时间点 runAllAccounts 第 5 步
+//          统一执行，心跳再跑一遍会同分钟并发重复下单（lastRedeemDate 仅成功后落盘）。
+// ============================================================================
+group('组 5d · 兑换分项 Cron 必须真正下单');
+
+test('调度器：兑换分项 Cron 分支必须真正执行自动兑换（禁止只拉商城列表的桩实现）', () => {
+  const code = stripComments(scheduler);
+  const anchor = code.indexOf('if (cron.redeemCron?.trim()) {');
+  assert.ok(anchor !== -1, '找不到兑换分项 Cron 分支 (2.4)');
+  const section = code.slice(anchor, anchor + 800);
+  assert.ok(
+    /await this\.runAutoRedeem\(/.test(section),
+    '兑换 Cron 命中分支必须 await this.runAutoRedeem(acc, client) 真实下单，而不是只调 getRewards()'
+  );
+  assert.ok(
+    !code.includes('getRewards'),
+    '调度器不得残留 getRewards 桩调用：只读拉商城列表无任何副作用，不构成兑换动作'
+  );
+});
+
+testAsync('兑换分项 Cron 命中时必须真实发起下单（而非只拉商城列表）', async () => {
+  const acc = makeCtyunAccount('redeem-cron-1');
+  acc.features.autoRedeem = true;
+  acc.redeemConfig = {
+    enabled: true, prodId: 17023101, prodName: '8C16G升配包1天', prodType: 'pointstplupgrade',
+    costPoints: 500, desktopId: 123, scheduleType: 'daily', maxRedeemTimes: 1, lastRedeemDate: ''
+  };
+  acc._client.getSignedHeaders = () => ({});
+  const { scheduler: sched, logs } = makeScheduler([acc]);
+
+  const fetchUrls = [];
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    fetchUrls.push(String(url));
+    return { json: async () => ({ code: 0 }) };
+  };
+  // 注入"今天北京时间 07:00"：makeScheduler 默认 redeemCron = '0 7 * * *' 的命中分钟。
+  // 注入"今天"是为了与 runAutoRedeem 内部真实时钟的 getBeijingDateStr() 同日，防重标记才能对齐。
+  const bjNow = toBeijingWall(new Date());
+  bjNow.setHours(7, 0, 0, 0);
+  sched.nowProvider = () => new Date(bjNow.getTime());
+  try {
+    await sched.heartbeatTick();
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  const ordered = fetchUrls.filter((u) => u.includes('/selforder/paas/placeOrder'));
+  assert.strictEqual(
+    ordered.length, 1,
+    `兑换 Cron 命中后必须真实发起 1 笔下单请求，实际发出的请求: ${fetchUrls.join(', ') || '(无任何请求)'}`
+  );
+  assert.ok(logs.some((l) => l.msg.includes('✅ 成功一次性完成')), '必须记录兑换成功日志');
+  assert.strictEqual(
+    acc.redeemConfig.lastRedeemDate,
+    new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' }),
+    '成功后必须落盘当日防重标记'
+  );
+});
+
+testAsync('未配置兑换分项 Cron 时，心跳不得直接下单（主调度统一执行，避免同分钟并发重复下单）', async () => {
+  const acc = makeCtyunAccount('redeem-no-cron');
+  acc.features.autoRedeem = true;
+  acc.redeemConfig = {
+    enabled: true, prodId: 17023101, prodName: '8C16G升配包1天', prodType: 'pointstplupgrade',
+    costPoints: 500, desktopId: 123, scheduleType: 'daily', maxRedeemTimes: 1, lastRedeemDate: ''
+  };
+  // 只关掉签到/AI/挂机这些与本断言无关的分项（主时间点心跳兜底会 fire-and-forget 执行它们），
+  // 避免无关任务的异步网络动作污染 fetch 记录；兑换开关走 features.autoRedeem，不受此影响。
+  acc._client.resolveTask = () => ({ enabled: false });
+  const { scheduler: sched } = makeScheduler([acc]);
+  // 仍有其它分项 Cron（subCronActive=true）但兑换分项未配置：旧实现会在主时间点兜底调 getRewards()
+  sched.getSettings = () => ({ cron: { enableSubCron: true, signCron: '0 2 * * *', redeemCron: '' } });
+
+  const fetchUrls = [];
+  const originalFetch = global.fetch;
+  global.fetch = async (url) => {
+    fetchUrls.push(String(url));
+    return { json: async () => ({ code: 0 }) };
+  };
+  const bjNow = toBeijingWall(new Date());
+  bjNow.setHours(1, 20, 0, 0); // 主调度中心默认时间点 01:20
+  sched.nowProvider = () => new Date(bjNow.getTime());
+  try {
+    await sched.heartbeatTick();
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  assert.deepStrictEqual(
+    fetchUrls, [],
+    `心跳不得绕过主调度直接发起兑换/商城请求，实际发出的请求: ${fetchUrls.join(', ') || '(无)'}`
+  );
+  assert.strictEqual(acc.redeemConfig.lastRedeemDate, '', '未到兑换动作，不得误写防重标记');
+});
+
+testAsync('自动兑换：maxRedeemTimes>0 时按真实积分自动裁剪次数，并同步 stats 完成状态', async () => {
+  const acc = makeCtyunAccount('redeem-clamp');
+  acc.features.autoRedeem = true;
+  acc.redeemConfig = {
+    enabled: true, prodId: 17024101, prodName: '1G数据盘永久扩容', prodType: 'pointsdiskupgrade',
+    costPoints: 1200, desktopId: 20872382, scheduleType: 'daily', maxRedeemTimes: 3, lastRedeemDate: ''
+  };
+  acc._client.getSignedHeaders = () => ({});
+  acc._client.refreshOfficialTasks = async function () { this.metrics.userPoints = 2800; return { ok: true }; };
+  const { scheduler: sched, logs } = makeScheduler([acc]);
+
+  const orders = [];
+  const originalFetch = global.fetch;
+  global.fetch = async (url, opts) => {
+    orders.push({ url: String(url), body: JSON.parse(opts.body) });
+    return { json: async () => ({ code: 0 }) };
+  };
+  const bjNow = toBeijingWall(new Date());
+  bjNow.setHours(7, 0, 0, 0);
+  sched.nowProvider = () => new Date(bjNow.getTime());
+  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+  try {
+    await sched.heartbeatTick();
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  assert.strictEqual(orders.length, 1, '必须只发起一笔合并下单');
+  assert.strictEqual(orders[0].body.points, 2400, '2800 积分、单次 1200 时必须自动裁剪为 2 次（2400）');
+  assert.strictEqual(acc.redeemConfig.lastRedeemDate, today, '成功后必须写入调度防重日期');
+  assert.strictEqual(acc.stats.lastRedeemDate, today, '成功后必须同步 stats.lastRedeemDate（首页进度依赖此字段）');
+  assert.strictEqual(acc.stats.lastRedeemTimes, 2, '成功次数必须落盘到 stats');
+  assert.strictEqual(acc.stats.lastRedeemResult, 'success');
+  assert.strictEqual(acc.stats.lastRedeemError, '');
+  assert.ok(logs.some((l) => l.msg.includes('自动调整下单次数')), '裁剪次数必须写入可诊断日志');
+});
+
+testAsync('自动兑换：maxRedeemTimes=0 必须按积分余额尽量兑换到底', async () => {
+  const acc = makeCtyunAccount('redeem-all-points');
+  acc.features.autoRedeem = true;
+  acc.redeemConfig = {
+    enabled: true, prodId: 17023101, prodName: '8C16G升配包1天', prodType: 'pointstplupgrade',
+    costPoints: 500, desktopId: 123, scheduleType: 'daily', maxRedeemTimes: 0, lastRedeemDate: ''
+  };
+  acc._client.getSignedHeaders = () => ({});
+  acc._client.refreshOfficialTasks = async function () { this.metrics.userPoints = 2800; return { ok: true }; };
+  const { scheduler: sched, logs } = makeScheduler([acc]);
+
+  const orders = [];
+  const originalFetch = global.fetch;
+  global.fetch = async (url, opts) => {
+    orders.push({ url: String(url), body: JSON.parse(opts.body) });
+    return { json: async () => ({ code: 0 }) };
+  };
+  const bjNow = toBeijingWall(new Date());
+  bjNow.setHours(7, 0, 0, 0);
+  sched.nowProvider = () => new Date(bjNow.getTime());
+  try {
+    await sched.heartbeatTick();
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  assert.strictEqual(orders.length, 1);
+  assert.strictEqual(orders[0].body.points, 2500, '0=尽量兑换到底：2800/500 应兑换 5 次，共 2500 积分');
+  assert.strictEqual(acc.stats.lastRedeemTimes, 5);
+  assert.ok(logs.some((l) => l.msg.includes('尽量兑换到底')), '必须说明 0 次配置的兑换策略');
+});
+
+testAsync('自动兑换：积分不足必须在本地跳过下单，并记录可读原因', async () => {
+  const acc = makeCtyunAccount('redeem-no-points');
+  acc.features.autoRedeem = true;
+  acc.redeemConfig = {
+    enabled: true, prodId: 17024101, prodName: '1G数据盘永久扩容', prodType: 'pointsdiskupgrade',
+    costPoints: 1200, desktopId: 20872382, scheduleType: 'daily', maxRedeemTimes: 0, lastRedeemDate: ''
+  };
+  acc._client.getSignedHeaders = () => ({});
+  acc._client.refreshOfficialTasks = async function () { this.metrics.userPoints = 1000; return { ok: true }; };
+  const { scheduler: sched, logs } = makeScheduler([acc]);
+
+  const originalFetch = global.fetch;
+  let fetchCount = 0;
+  global.fetch = async () => { fetchCount++; return { json: async () => ({ code: 0 }) }; };
+  const bjNow = toBeijingWall(new Date());
+  bjNow.setHours(7, 0, 0, 0);
+  sched.nowProvider = () => new Date(bjNow.getTime());
+  try {
+    await sched.heartbeatTick();
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  assert.strictEqual(fetchCount, 0, '余额不足时不得向 placeOrder 发起无效请求');
+  assert.strictEqual(acc.redeemConfig.lastRedeemDate, '', '失败不得写入防重日期');
+  assert.strictEqual(acc.stats.lastRedeemResult, 'skipped');
+  assert.ok(/积分不足/.test(acc.stats.lastRedeemError || ''), '必须把积分不足原因写入 stats 供 UI 展示');
+  assert.ok(logs.some((l) => l.msg.includes('积分不足') && l.msg.includes('今日跳过下单')), '必须输出可诊断日志');
+});
+
+testAsync('自动兑换：绑定机器不支持权益时只尝试一次，并提示更换绑定机器', async () => {
+  const acc = makeCtyunAccount('redeem-unsupported');
+  acc.features.autoRedeem = true;
+  acc.redeemConfig = {
+    enabled: true, prodId: 17023101, prodName: '8C16G升配包1天', prodType: 'pointstplupgrade',
+    costPoints: 500, desktopId: 23872421, scheduleType: 'daily', maxRedeemTimes: 0, lastRedeemDate: ''
+  };
+  acc._client.getSignedHeaders = () => ({});
+  acc._client.refreshOfficialTasks = async function () { this.metrics.userPoints = 16600; return { ok: true }; };
+  const { scheduler: sched, logs } = makeScheduler([acc]);
+
+  const originalFetch = global.fetch;
+  let orders = 0;
+  global.fetch = async () => {
+    orders++;
+    return { json: async () => ({ code: 1, msg: '产品下单失败，该权益仅支持单实例普通云电脑兑换，当前云电脑无法兑换(不支持类型：资源包开通的云电脑)' }) };
+  };
+  const bjNow = toBeijingWall(new Date());
+  bjNow.setHours(7, 0, 0, 0);
+  sched.nowProvider = () => new Date(bjNow.getTime());
+  try {
+    await sched.heartbeatTick();
+  } finally {
+    global.fetch = originalFetch;
+  }
+
+  assert.strictEqual(orders, 1, '不支持类型是确定性失败，禁止 3 次无意义重试');
+  assert.strictEqual(acc.redeemConfig.lastRedeemDate, '');
+  assert.strictEqual(acc.stats.lastRedeemResult, 'failed');
+  assert.ok(/不支持类型/.test(acc.stats.lastRedeemError || ''), '必须保存平台返回的具体失败原因');
+  assert.ok(logs.some((l) => l.msg.includes('更换绑定云电脑')), '必须给出可操作的修复提示');
+});
+
+test('静态：首页自动兑换进度按策略日统计，并读取配置/统计中的 lastRedeemDate', () => {
+  const code = read('app/static/app.js');
+  assert.ok(code.includes('function redeemDueOn(acc, today)'), '必须有自动兑换策略日判定');
+  assert.ok(code.includes('function redeemDoneOn(acc, today)'), '必须有自动兑换完成判定');
+  assert.ok(/redeemConfig\?\.lastRedeemDate \|\| acc\?\.stats\?\.lastRedeemDate/.test(code), '完成状态必须同时兼容配置与 stats');
+  assert.ok(/const redeemDueAccounts = ctyun\.filter\(acc => redeemDueOn\(acc, today\)\)/.test(code), '自动兑换分母必须只统计今日应执行账号');
+  assert.ok(code.includes('今日无需执行'), '没有到期账号时必须显示“今日无需执行”而不是 0/0');
+  assert.ok(read('app/static/index.html').includes('id="redeem-last-result"'), '自动兑换设置必须展示最近执行结果');
+  const serverCode = read('server.js');
+  assert.ok(serverCode.includes('function syncRedeemStatsFromConfig(accounts)') && serverCode.includes('syncRedeemStatsFromConfig(appConfig.accounts)'), '启动时必须把历史 redeemConfig.lastRedeemDate 回填到 stats，首页进度才能立即正确');
+  assert.ok(serverCode.includes('pointsOk') && /return \{ ok, reason, pointsOk \}/.test(serverCode), '刷新积分必须返回可信度，自动兑换不得使用陈旧积分');
+});
+
+// ============================================================================
 // 组 6 · 行为断言：真实执行权威开关解析函数
 // ============================================================================
 group('组 6 · resolveTaskEnabled 行为验证（抽取源码真实执行）');
 
-function loadResolveTaskEnabled() {
+function loadResolveTaskEnabled(gate = () => ({ allowed: true, reason: '' })) {
   const m = server.match(/const TASK_CN_NAME[\s\S]*?\n\}\n/);
   assert.ok(m, '无法从 server.js 抽取 resolveTaskEnabled 代码块');
   const code = m[0];
   assert.ok(/function\s+resolveTaskEnabled/.test(code), '抽取到的代码块不含 resolveTaskEnabled');
+  // 会员闸门以参数注入：抽取环境不定义 memberGate，生产环境中由 server.js 的顶层函数提供。
   // eslint-disable-next-line no-new-func
-  return new Function(`${code}\nreturn { resolveTaskEnabled, TASK_FEATURE_KEY };`)();
+  return new Function('memberGate', `${code}\nreturn { resolveTaskEnabled, TASK_FEATURE_KEY };`)(gate);
 }
 
 let resolveTaskEnabled = null;
@@ -396,6 +1057,22 @@ if (typeof resolveTaskEnabled === 'function') {
 
   test('AI 对话：aiChat=false 关闭', () => {
     assert.strictEqual(resolveTaskEnabled(acc({ aiChat: false }), null, 'aiChat').enabled, false);
+  });
+
+  test('自动兑换：必须显式开启（opt-in），未设置或 false 一律关闭', () => {
+    assert.strictEqual(resolveTaskEnabled(acc({}), null, 'redeem').enabled, false, 'autoRedeem 未设置时不得默认开启');
+    assert.strictEqual(resolveTaskEnabled(acc({ autoRedeem: false }), null, 'redeem').enabled, false);
+    assert.strictEqual(resolveTaskEnabled(acc({ autoRedeem: true }), null, 'redeem').enabled, true);
+  });
+
+  test('会员闸门：拒绝时所有任务一律停用，并给出到期原因', () => {
+    const denyGate = () => ({ allowed: false, reason: '会员已到期或未开通' });
+    const gated = loadResolveTaskEnabled(denyGate).resolveTaskEnabled;
+    for (const task of ['keepAlive', 'sign', 'aiChat', 'cloudHang', 'redeem']) {
+      const r = gated(acc({ keepAlive: true, autoSign: true, aiChat: true, cloudHang: true, autoRedeem: true }), null, task);
+      assert.strictEqual(r.enabled, false, `会员到期后 ${task} 必须停用`);
+      assert.ok(/会员已到期/.test(r.reason), `${task} 必须说明会员到期原因`);
+    }
   });
 }
 
@@ -753,11 +1430,20 @@ group('组 9 · 移动云保活不因"时长耗尽"而熔断（运行中机器�
 const ydpcCode = stripComments(read('app/ydpc/ydpc_client.js'));
 
 test('自动开机闸门仍须受 isLimitedExpired 约束（耗尽不拉起，方向不可反）', () => {
-  // 【2026-09-28】武装判定抽取为 _autoBootArmed 单一入口后闸门形状更新为
-  // `isVmOff && this._autoBootArmed(vm) && !isLimitedExpired` —— 护栏强度不变。
+  // 自动开机执行体已抽为 _maybeAutoBootVm：仍须由 isLimitedExpired 熔断，
+  // 且必须排在「单机保活关闭」判定之前，否则关掉保活的机器永远不会被守护拉起。
+  assert.ok(/async _maybeAutoBootVm\(vm, accName\) \{/.test(ydpcCode), '找不到 _maybeAutoBootVm 执行体');
   assert.ok(
-    /if\s*\(\s*isVmOff\s*&&\s*this\._autoBootArmed\(vm\)\s*&&\s*!isLimitedExpired\s*\)/.test(ydpcCode),
-    '自动开机守护必须仍然以 !isLimitedExpired 为闸门 —— 时长耗尽绝不自动拉起'
+    /const limited = this\.isVmLimitedExpired\(vm\);[\s\S]{0,900}?if \(limited\) \{/.test(ydpcCode),
+    '时长耗尽必须熔断自动开机'
+  );
+  assert.ok(
+    /await this\._maybeAutoBootVm\(vm, accName\);[\s\S]{0,500}?if \(vm\.keepaliveEnabled === false\)/.test(ydpcCode),
+    '自动开机必须早于“单机保活关闭”判定 —— 否则关闭保活时守护形同虚设'
+  );
+  assert.ok(
+    /const autoBootWanted = \(this\.account\.vms \|\| \[\]\)\.some/.test(ydpcCode) && /if \(channelsOff\)/.test(ydpcCode),
+    '保活通道全关时，只要存在已关机且守护开启的机器，必须继续执行自动开机'
   );
 });
 
@@ -898,7 +1584,7 @@ test('refreshVms 差异合并必须泛化保留 `_` 前缀的本机运行时状�
 
   // 去重闸门本身必须还在：提示只能是"状态变化时一次"，不能一辈子只提示一次
   assert.ok(
-    /if\s*\(isVmOff\s*&&\s*!vm\._hasNotifiedOff\)/.test(ydpcCode),
+    /if \(!vm\._hasNotifiedOff\)/.test(ydpcCode) && /_maybeAutoBootVm/.test(ydpcCode),
     '关机提示必须以 _hasNotifiedOff 为闸门（同一次关机期间只提示一次）'
   );
   assert.ok(
@@ -947,6 +1633,10 @@ test('日志必须按日期滚动且有保留上限（不得无限增长）', ()
   assert.ok(/retentionDays/.test(persistLogCode), '落盘器必须有保留天数');
   assert.ok(/prune\(\)/.test(persistLogCode) && /unlinkSync/.test(persistLogCode), '必须有超期清理（prune + unlinkSync）');
   assert.ok(/beijingDateString/.test(persistLogCode), '文件名必须按北京日期切分');
+  assert.ok(/pruneBeforeYesterday\(\)/.test(persistLogCode), '必须实现“每天 01:00 删除前天及更早日志”的清理');
+  assert.ok(/startDailyCleanup\(hour = DAILY_CLEANUP_HOUR\)/.test(persistLogCode), '必须支持每日定时清理');
+  assert.ok(/msUntilNextBeijingHour/.test(persistLogCode), '定时器必须按北京时间计算，不能依赖宿主机时区');
+  assert.ok(/logPersister\.startDailyCleanup\(1\)/.test(server), '服务启动时必须安排每天凌晨 1 点清理前天日志');
 });
 
 test('落盘失败必须降级为仅内存，不得让磁盘问题拖垮主流程', () => {
@@ -1036,6 +1726,124 @@ test('落盘器行为验证：写入 → 回灌 → 保留清理', () => {
     fs.writeFileSync(stale, '{"message":"stale"}\n', 'utf8');
     p.prune();
     assert.strictEqual(fs.existsSync(stale), false, '超期日志文件必须被清理');
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { /* 清理失败忽略 */ }
+  }
+});
+
+test('日志历史查询：按平台从磁盘回读，低频平台不会被高频日志挤掉', () => {
+  const os = require('os');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ctyun-log-history-'));
+  try {
+    const { LogPersister } = require(path.join(ROOT, 'app', 'persist_log.js'));
+    const p = new LogPersister({ dir: tmp, retentionDays: 7 });
+    assert.strictEqual(p.init(), true, '落盘器初始化应成功');
+    for (let i = 0; i < 50; i++) {
+      p.append({
+        timestamp: `2026-10-31 10:00:${String(i).padStart(2, '0')}`, source: 'Heartbeat',
+        message: `ctyun-${i}`, level: 'info', accountName: 'c', platform: 'ctyun'
+      });
+    }
+    for (let i = 0; i < 5; i++) {
+      p.append({
+        timestamp: `2026-10-31 10:01:0${i}`, source: 'ECLOUD',
+        message: `ecloud-${i}`, level: 'info', accountName: 'e', platform: 'ecloud'
+      });
+    }
+    const ecloud = p.readHistory({ platform: 'ecloud', limit: 10 });
+    assert.deepStrictEqual(
+      ecloud.entries.map(e => e.message),
+      ['ecloud-0', 'ecloud-1', 'ecloud-2', 'ecloud-3', 'ecloud-4'],
+      '必须只返回指定平台，且按时间升序'
+    );
+    const page1 = p.readHistory({ platform: 'ctyun', limit: 10 });
+    assert.strictEqual(page1.entries.length, 10, '必须遵守 limit');
+    assert.strictEqual(page1.entries[9].message, 'ctyun-49', '第一页应取最新日志');
+    assert.ok(page1.nextBefore, '必须返回下一页游标');
+    const page2 = p.readHistory({ platform: 'ctyun', limit: 10, before: page1.entries[0].timestamp });
+    assert.strictEqual(page2.entries.length, 10, 'before 必须继续向更早翻页');
+    assert.ok(
+      page2.entries.every(e => e.timestamp < page1.entries[0].timestamp),
+      'before 之后的条目必须严格更早'
+    );
+    const all = p.readHistory({ platform: 'all', limit: 100 });
+    assert.strictEqual(all.entries.length, 55, 'platform=all 时不得漏条');
+    p.close();
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { /* 清理失败忽略 */ }
+  }
+});
+
+test('静态：历史日志接口与前端「加载更早」接线完整', () => {
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+  const html = read('app/static/index.html');
+  assert.ok(/parsedUrl\.pathname === '\''\/api\/logs\/history'\''/.test(server) || /\/api\/logs\/history/.test(server), '服务端必须提供历史日志接口');
+  assert.ok(/logPersister\.readHistory\(/.test(server), '历史日志接口必须从磁盘读取');
+  assert.ok(/function loadEarlierLogs/.test(appJs), '前端必须提供「加载更早」');
+  assert.ok(/ensurePlatformLogHistory/.test(appJs), '切换平台时必须自动补一页历史');
+  assert.ok(/id="btn-load-history"/.test(html), '日志工具条必须提供「加载更早」按钮');
+});
+
+test('日志每日清理：保留昨天与今天，前天及更早的必须删除', () => {
+  const os = require('os');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ctyun-log-daily-'));
+  try {
+    const { LogPersister, beijingDateString } = require(path.join(ROOT, 'app', 'persist_log.js'));
+    const today = beijingDateString();
+    const yesterday = beijingDateString(new Date(Date.now() - 86400000));
+    const dayBefore = beijingDateString(new Date(Date.now() - 2 * 86400000));
+    const older = beijingDateString(new Date(Date.now() - 3 * 86400000));
+    const todayFile = path.join(tmp, `dashboard-${today}.jsonl`);
+    const yesterdayFile = path.join(tmp, `dashboard-${yesterday}.jsonl`);
+    const dayBeforeFile = path.join(tmp, `dashboard-${dayBefore}.jsonl`);
+    const olderFile = path.join(tmp, `dashboard-${older}.jsonl`);
+    const unrelated = path.join(tmp, 'keep-me.txt');
+    for (const file of [todayFile, yesterdayFile, dayBeforeFile, olderFile, unrelated]) {
+      fs.writeFileSync(file, 'x\n', 'utf8');
+    }
+
+    const p = new LogPersister({ dir: tmp, retentionDays: 7 });
+    assert.strictEqual(p.init(), true, '落盘器初始化应成功');
+    assert.strictEqual(p.pruneBeforeYesterday(), 2, '必须删除前天与更早的两份日志');
+    assert.strictEqual(fs.existsSync(todayFile), true, '当天日志必须保留');
+    assert.strictEqual(fs.existsSync(yesterdayFile), true, '昨天日志必须保留，方便第二天继续浏览');
+    assert.strictEqual(fs.existsSync(dayBeforeFile), false, '前天日志必须删除');
+    assert.strictEqual(fs.existsSync(olderFile), false, '更早的日志也必须删除');
+    assert.strictEqual(fs.existsSync(unrelated), true, '非日志文件绝不能被删除');
+    p.close();
+  } finally {
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { /* 清理失败忽略 */ }
+  }
+});
+
+test('日志每日清理：按北京时间 01:00 安排，并补跑错过的清理', () => {
+  const os = require('os');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ctyun-log-timer-'));
+  try {
+    const {
+      LogPersister, beijingDateString, msUntilNextBeijingHour
+    } = require(path.join(ROOT, 'app', 'persist_log.js'));
+    const yesterday = beijingDateString(new Date(Date.now() - 86400000));
+    const dayBefore = beijingDateString(new Date(Date.now() - 2 * 86400000));
+    const kept = path.join(tmp, `dashboard-${yesterday}.jsonl`);
+    const stale = path.join(tmp, `dashboard-${dayBefore}.jsonl`);
+    fs.writeFileSync(kept, 'x\n', 'utf8');
+    fs.writeFileSync(stale, 'x\n', 'utf8');
+
+    const p = new LogPersister({ dir: tmp, retentionDays: 7 });
+    assert.strictEqual(p.init(), true, '落盘器初始化应成功');
+    // 用 0 点触发确定性的“已过清理时刻”分支：启动即补跑。
+    assert.strictEqual(p.startDailyCleanup(0), true, '必须安排每日清理定时器');
+    assert.strictEqual(fs.existsSync(kept), true, '昨天日志必须保留');
+    assert.strictEqual(fs.existsSync(stale), false, '错过 01:00 后启动必须补删前天日志');
+    assert.ok(p.cleanupTimer, '必须保留下一次清理的定时器');
+    p.close();
+    assert.strictEqual(p.cleanupTimer, null, 'close() 必须清理定时器');
+
+    // 北京时间 00:30 → 距 01:00 还有 30 分钟；01:30 → 顺延到次日 01:00。
+    assert.strictEqual(msUntilNextBeijingHour(1, new Date('2026-10-20T16:30:00Z')), 30 * 60 * 1000);
+    assert.strictEqual(msUntilNextBeijingHour(1, new Date('2026-10-20T17:30:00Z')), 23.5 * 60 * 60 * 1000);
   } finally {
     try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (e) { /* 清理失败忽略 */ }
   }
@@ -1726,11 +2534,13 @@ function helpers() {
   assert.ok(mFeat, '无法从 server.js 抽取 buildEcloudDefaultFeatures');
   const mInf = server.match(/function inferLogPlatform[\s\S]*?\n\}\n/);
   assert.ok(mInf, '无法从 server.js 抽取 inferLogPlatform');
+  // memberGate 以参数注入：抽取环境不定义会员模块，生产环境由 server.js 顶层函数提供。
   // eslint-disable-next-line no-new-func
   _pureHelpers = new Function(
+    'memberGate',
     `${mSwitch[0]}\n${mFeat[0]}\n${mInf[0]}\nconst ECLOUD_LOG_SOURCE = 'ECLOUD';\n` +
     'return { resolveTaskEnabled, TASK_FEATURE_KEY, TASK_CN_NAME, ECLOUD_KEEPALIVE_TASKS, buildEcloudDefaultFeatures, inferLogPlatform };'
-  )();
+  )(() => ({ allowed: true, reason: '' }));
   return _pureHelpers;
 }
 
@@ -2022,8 +2832,10 @@ test('行为：30 天免登录 —— 勾选会话说盘且重启可恢复；未
 
 test('静态：免登录全链路接线（服务端 sessionStore/remember/logout + 前端勾选与双存储分流）', () => {
   const serverJs = read('server.js');
-  const appJs2 = read('app/static/app.js');
-  const html = read('app/static/index.html');
+  // 【2026-11-14】登录/注册迁移至独立页 /login（login.html + login.js），
+  // 前端勾选与双存储分流断言随之指向新页面文件。
+  const appJs2 = read('app/static/login.js');
+  const html = read('app/static/login.html');
   const authJs = read('app/auth_manager.js');
   // ① 服务端：注入存储 + 登录透传 remember + 登出路由吊销
   assert.ok(/sessionStore: authSessionStore/.test(serverJs), 'AuthManager 必须注入磁盘会话存储');
@@ -2041,8 +2853,10 @@ test('静态：免登录全链路接线（服务端 sessionStore/remember/logout
   assert.ok(/if \(!s\.remember\) continue;/.test(authJs), '只有 remember 会话允许落盘');
   assert.ok(/destroySession\(token\) \{/.test(authJs), '必须有 destroySession');
   // ③ 前端：勾选框 + remember 透传 + 双存储分流 + 登出清双存储并吊销
-  assert.ok(/id="auth-remember"/.test(html) && /30 天内免登录/.test(html), '登录框必须有"30 天内免登录"勾选项');
-  assert.ok(/JSON\.stringify\(\{ username, password, remember \}\)/.test(appJs2), '提交必须带上 remember');
+  assert.ok(/id="remember"/.test(html) && /30 天内免登录/.test(html), '登录页必须有"30 天内免登录"勾选项');
+  // 【2026-11-14】注册增加图形验证码后提交体变为多行对象（remember 字段保留不变），
+  // 原字面量断言 JSON.stringify({ username, password, remember }) 同步放宽为字段序列断言。
+  assert.ok(/JSON\.stringify\(\{\s*username,\s*password,\s*remember,/.test(appJs2), '提交必须带上 remember');
   assert.ok(
     /localStorage\.setItem\("ctyun_auth_token", data\.token\);\n\s*sessionStorage\.removeItem\("ctyun_auth_token"\);/.test(appJs2),
     '勾选 ⇒ localStorage 并清掉 sessionStorage'
@@ -2051,8 +2865,10 @@ test('静态：免登录全链路接线（服务端 sessionStore/remember/logout
     /sessionStorage\.setItem\("ctyun_auth_token", data\.token\);\n\s*localStorage\.removeItem\("ctyun_auth_token"\);/.test(appJs2),
     '未勾选 ⇒ sessionStorage 并清掉 localStorage'
   );
+  // 登出逻辑仍在主控制台 app.js（登录页只负责进入，不负责退出）。
+  const mainAppJs = read('app/static/app.js');
   assert.ok(
-    /fetch\("\/api\/auth\/logout"/.test(appJs2) && /sessionStorage\.removeItem\("ctyun_auth_token"\)/.test(appJs2),
+    /fetch\("\/api\/auth\/logout"/.test(mainAppJs) && /sessionStorage\.removeItem\("ctyun_auth_token"\)/.test(mainAppJs),
     '登出必须吊销服务端会话并清空两个存储'
   );
 });
@@ -2171,7 +2987,7 @@ test('静态：自动开机守护接线（账号级/单机双开关 + 冷却 + �
   // 移动爱家（ydpc）：默认口径按底座分叉（含 SCG 的账号默认开；纯 ZTE 保持默认关）
   const ydpcJs = stripLineComments(read('app/ydpc/ydpc_client.js'));
   assert.ok(
-    /if \(isVmOff && this\._autoBootArmed\(vm\) && !isLimitedExpired\)/.test(ydpcJs),
+    /const armed = this\._autoBootArmed\(vm\)/.test(ydpcJs) && /if \(!armed\)/.test(ydpcJs),
     'ydpc 守护武装判定必须走 _autoBootArmed 单一入口'
   );
   assert.ok(
@@ -2193,8 +3009,8 @@ test('静态：自动开机守护接线（账号级/单机双开关 + 冷却 + �
     'ydpc 不得残留悬空变量 accAutoBootOn/vmAutoBootOn（判据唯一入口的伴生红线）'
   );
   assert.ok(
-    /const why = this\._autoBootArmed\(vm\) \? '当前套餐时长受限' : '未开启自动开机守护';/.test(ydpcJs),
-    '未武装原因必须由 _autoBootArmed 单入口派生，禁止复制第二份开关判据'
+    /检测到机器已关机（未开启自动开机守护）/.test(ydpcJs) && /检测到机器已关机（当前套餐时长受限）/.test(ydpcJs),
+    '未武装/时长受限原因必须由 _maybeAutoBootVm 单入口给出'
   );
 });
 
@@ -2213,20 +3029,21 @@ test('会话契约：顶层 sessionId 必须被回填进 params（历史缺陷�
 
 test('scheduler 必须把 ecloud 与"天翼云任务链"隔离，且保活开关走 taskGate', () => {
   const sc = stripLineComments(read('app/tasks/scheduler.js'));
-  // 每一处"能力隔离"都必须显式考虑 ecloud：达成度巡检、补跑自检、挂机、积分兑换、
+  // 每一处"能力隔离"都必须显式考虑 ecloud：达成度巡检、补跑自检、挂机、
   // 以及 ecloud 自己的独立分支 —— 少一处，移动公众账号就会被当成天翼云账号误跑。
+  // 【2026-11-08】兑换隔离已从排除名单升级为 ctyun 白名单（更强，见下一条断言），不再计入黑名单计数。
   const refs = (sc.match(/platform\s*[!=]==\s*'ecloud'/g) || []).length;
   assert.ok(
-    refs >= 5,
-    `scheduler 必须在每一处能力隔离点都排除 ecloud（达成度/补跑/挂机/兑换/独立分支），实际仅 ${refs} 处`
+    refs >= 4,
+    `scheduler 必须在每一处能力隔离点都排除 ecloud（达成度/补跑/挂机/独立分支），实际仅 ${refs} 处`
   );
   assert.ok(
     /taskGate\(acc, 'cloudHang'\) && acc\.platform !== 'ydpc' && acc\.platform !== 'ecloud'/.test(sc),
     '【1 小时挂机】必须显式排除 ecloud'
   );
   assert.ok(
-    /autoRedeem && acc\.platform !== 'ydpc' && acc\.platform !== 'ecloud'/.test(sc),
-    '【积分兑换】必须显式排除 ecloud（移动公众无积分体系）'
+    /acc\.platform === 'ctyun'[\s\S]{0,260}taskGate\(acc, 'redeem'/.test(sc),
+    '【积分兑换】必须限定天翼云账号，并通过 taskGate 统一校验账号开关/会员'
   );
   assert.ok(
     /taskGate\(acc, 'keepAlive', client\)/.test(sc),
@@ -2453,7 +3270,7 @@ test('日志平台筛选必须对移动公众做绝对隔离（三平台日志�
   );
 });
 
-test('平台视图 Tab 必须按"实际出现的平台"显隐（三平台并存，不得写死两平台）', () => {
+test('平台视图 Tab 必须按"实际出现的平台"显隐（所有平台动态并存，不得写死平台数）', () => {
   assert.ok(
     /function getPresentPlatforms\(\)/.test(appJs),
     '必须有 getPresentPlatforms() 统一判断当前出现哪些平台'
@@ -2463,8 +3280,8 @@ test('平台视图 Tab 必须按"实际出现的平台"显隐（三平台并存�
     '平台视图 Tab 的显隐必须以"平台数 >= 2"为准，不得写死 hasCtyun && hasYdpc'
   );
   assert.ok(
-    /const tabBtnMap = \{ ctyun: 'view-tab-ctyun', ydpc: 'view-tab-ydpc', ecloud: 'view-tab-ecloud' \}/.test(appJs),
-    '三个平台 tab 必须逐个按 presence 显隐（避免出现点了没内容的空 Tab）'
+    /const tabBtnMap = \{[^}]*cloudphone: 'view-tab-cloudphone'[^}]*\}/.test(appJs),
+    '云手机 tab 必须逐个按 presence 显隐（避免出现点了没内容的空 Tab）'
   );
   assert.ok(/id="view-tab-ecloud"/.test(indexHtml), '必须有移动公众的视图切换 Tab');
 });
@@ -2578,7 +3395,7 @@ test('移动公众 UI 一致性（用户 2026-09-24 第二轮）：头像不搞�
     const m = appJs.match(new RegExp(`const ${name}\\s*=\\s*\\{([\\s\\S]*?)\\};`));
     assert.ok(m, `无法解析 ${name}（结构已变，请同步本断言）`);
     const map = {};
-    const re = /(\w+)\s*:\s*'(#[0-9a-fA-F]{3,8})'/g;
+    const re = /(\w+)\s*:\s*'(#[0-9a-fA-F]{3,8}|var\(--[\w-]+\))'/g;
     let hit;
     while ((hit = re.exec(m[1])) !== null) map[hit[1]] = hit[2].toLowerCase();
     return map;
@@ -2933,7 +3750,7 @@ test('三平台「当前动作」后的动作文字必须显式 11.5px，不得�
 
   // 对照项：标签侧三处都仍是 11.5px，防止"把标签也一起改大"来糊弄本断言
   const labelHits = appJs.match(
-    /<span style="flex-shrink: 0; font-size: 11\.5px; color: #64748b;">当前动作:<\/span>/g
+    /<span style="flex-shrink: 0; font-size: 11\.5px; color: (?:#64748b|var\(--text-muted\));">当前动作:<\/span>/g
   ) || [];
   assert.ok(
     labelHits.length === 3,
@@ -3302,7 +4119,7 @@ test('监视板块的主机名必须显式声明 12px（不得继承 16px 浏览
   ];
   for (const [label, expr] of cases) {
     const re = new RegExp(
-      `<span style="font-size: 12px; font-weight: 700; color: #0f172a;[^"]*">\\$\\{escapeHtml\\(${expr}\\)\\}</span>`,
+      `<span style="font-size: 12px; font-weight: 700; color: (?:#0f172a|var\\(--text-main\\));[^"]*">\\$\\{escapeHtml\\(${expr}\\)\\}</span>`,
       'g'
     );
     const hits = appJs.match(re) || [];
@@ -3314,7 +4131,7 @@ test('监视板块的主机名必须显式声明 12px（不得继承 16px 浏览
   }
   // 反向：不得再出现"没写 font-size 的主机名 span"（就是本次要修的那种写法）
   const raw = appJs.match(
-    /<span style="font-weight: 700; color: #0f172a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">\$\{escapeHtml\((?:vmName|name)\)\}<\/span>/g
+    /<span style="font-weight: 700; color: (?:#0f172a|var\(--text-main\)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">\$\{escapeHtml\((?:vmName|name)\)\}<\/span>/g
   ) || [];
   assert.strictEqual(raw.length, 0, `监视行主机名不得再出现未声明字号的写法，实际 ${raw.length} 处`);
 });
@@ -5264,6 +6081,5754 @@ testAsync('行为：pingCag 对 SCG 机与材料缺失机必须"返回未执行"
     '必须点明"材料未下发"，不能伪装成网络故障'
   );
   assert.strictEqual(firmAuthCalls, 1, '材料判定必须紧跟在取材料之后、在拨号之前');
+});
+
+test('cloudphone：账户只承载本地浏览器会话状态，不需要 AK/SK', () => {
+  const logs = [];
+  const client = new CloudPhoneClient({ name: '本机云手机' }, { appendLog: (...entry) => logs.push(entry) });
+  assert.strictEqual(client.workerRunning, false);
+  assert.strictEqual(client.metrics.sessionState, 'stopped');
+  client._setState('websocket_active', '检测到网页 WebSocket');
+  assert.strictEqual(client.metrics.status, 'online');
+  assert.strictEqual(client.metrics.sessionState, 'websocket_active');
+  assert.strictEqual(logs[0][4], 'cloudphone');
+});
+
+test('cloudphone：只打开正式 C 端页面，活动后加密保存登录态且不对外泄露', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  assert.ok(/https:\/\/cloud\.139\.com\//.test(worker));
+  assert.ok(/IFRAME_HOST\s*=\s*"capp\.139\.com"/.test(worker));
+  assert.ok(/def resolve_phone_route\(url\)/.test(worker), '必须从 /instance 路由提取 phoneId');
+  assert.ok(/\/singleCloudApp/.test(worker), '必须兼容文档中的 /singleCloudApp 外壳路由');
+  assert.ok(/def classify_phone_status\(text\)/.test(worker), '必须按页面可见状态文案区分运行/离线/未知');
+  assert.ok(/framesent|framereceived/.test(worker), '必须观察 iframe WebSocket 帧活跃');
+  assert.ok(/session_positive = state in \("websocket_active", "websocket_idle"\) or any_background_active[\s\S]*?context\.storage_state\(\)/.test(worker), '保存登录态必须要求主控或后台云手机的 WebSocket 仍连接');
+  assert.ok(/session_verified_this_run and instance_ready_since[\s\S]*?>=\s*10/.test(worker), '实例路由首次保存前必须先观察到过平台 WS，避免保存未登录状态');
+  assert.ok(/last_report in \("websocket_active", "websocket_idle"\)[\s\S]*?context\.storage_state\(\)/.test(worker), '停止/重启前必须做最后一次登录态保存');
+  assert.ok(/instance_ready = bool\(phone_id\)/.test(worker), '进入 #/instance?phoneId=... 必须被视为已进入云手机，不能继续报等待登录');
+  assert.ok(/event: "page_diag"|"page_diag"/.test(worker) && /describe_url_origin/.test(worker), '未匹配到平台 WebSocket 时必须输出脱敏的帧/连接主机诊断');
+  assert.ok(!/describe_page_route[\s\S]{0,200}parsed\.query/.test(worker), '页面诊断不得输出查询串（避免泄露会话凭证）');
+  assert.ok(/DEFAULT_SESSION_CHECK_SEC\s*=\s*60\s*\*\s*60/.test(worker), '默认会话巡检周期必须为 60 分钟');
+  assert.ok(/state in \("iframe_loaded", "login_required"\) and has_restorable_url[\s\S]*?reenter_phone_page\(page, session_url\)/.test(worker), '仅在 WebSocket 未建立时恢复页面，不得刷新健康的空闲会话');
+  assert.ok(/socket\.on\("close", lambda \*_/.test(worker), 'close 回调必须接收 Playwright 传入的 socket 参数，否则死连接不会被清理');
+  assert.ok(/STARTUP_COMMAND_TIMEOUT_SEC/.test(worker) && /if not sys\.stdin\.isatty\(\)/.test(worker), '必须先接收启动参数再启动 Playwright，避免丢失 storageState');
+  assert.ok(/async def try_click_reentry\(page\)/.test(worker), '必须支持 H5 自身“重连/进入云机”入口的自动点击兜底');
+  assert.ok(/def is_reentry_text\(text\)/.test(worker), '自动点击必须按文案白名单判断，不能见按钮就点');
+  assert.ok(/state in \("iframe_loaded", "login_required"\)[\s\S]*?try_click_reentry\(page\)/.test(worker), '只有 WS 未建立时才允许页面自愈点击');
+  assert.ok(/REENTRY_CLICK_INTERVAL_SEC/.test(worker), '页面自愈点击必须有冷却，避免点击风暴');
+  assert.ok(/async def try_dismiss_connection_error\(page/.test(worker), '必须能自动关闭平台“连接异常”提示框');
+  assert.ok(/def is_connection_error_text\(text\)/.test(worker), '关闭提示框前必须按文案白名单判断，不能见框就点');
+  assert.ok(/dismissed_selector = await try_dismiss_connection_error\(page\)/.test(worker), '连接异常提示框必须走统一关闭入口');
+  assert.ok(
+    /recovery\["dismissedAt"\][\s\S]{0,300}?CONNECTION_ERROR_RECOVER_GRACE_SEC[\s\S]{0,300}?recovery\["attempts"\] \+= 1[\s\S]{0,1500}?await reenter_phone_page\(page, session_url\)/.test(worker),
+    '关闭提示框后必须先等恢复窗口，仍无平台 WS 才允许重新进入云手机'
+  );
+  assert.ok(
+    /recovery\["dismissedAt"\]\s+and has_restorable_url/.test(worker),
+    '没有可恢复的会话地址时只允许关闭提示框，不得 goto 回登录页/首页'
+  );
+  assert.ok(
+    /recovery\["attempts"\] < CONNECTION_ERROR_MAX_REENTRY_ATTEMPTS/.test(worker)
+      && /recovery\["reported"\] = True/.test(worker),
+    '连续重进仍失败必须停止自动重试并只上报一次，避免重进风暴/反复顶号'
+  );
+  assert.ok(/event\.event === 'connection_error_dialog'/.test(clientSource), '关闭连接异常提示框必须在日志中可见');
+  assert.ok(/browserStorageState\s*=\s*encryptPassword\(a\.browserStorageState\)/.test(server), 'storage_state 必须 AES-GCM 加密落盘');
+  assert.ok(/browserSessionUrl\s*=\s*encryptPassword\(a\.browserSessionUrl\)/.test(server), '临时页面会话 URL 必须 AES-GCM 加密落盘');
+  assert.ok(
+    /browserStorageState,\s*browserSessionUrl,\s*cloudphonePhoneSessions,\s*\.\.\.safeAccount/.test(server),
+    '账号 API 必须剔除浏览器登录态、临时 URL 与每台云手机 auth token'
+  );
+  assert.ok(/phoneStatus:\s*client\.metrics\?\.phoneStatus/.test(server), '账号 API 必须下发云手机当前状态');
+  assert.ok(/cloudphone.*start/.test(server), '服务端应提供受权限保护的重新启动入口');
+  assert.ok(!/CLOUDPHONE_API_HOST|\/v1\/instance\/keepalive/.test(server), '不能残留旧 OpenAPI 生产调用路径');
+  assert.ok(/cloudphoneCredentialMigration[\s\S]*?delete a\[key\]/.test(server), '旧版云手机 AK/SK 必须在启动迁移时清除');
+  assert.ok(
+    /if \(acc\.browserStorageState && !isCloudphoneProbeAccount\(acc\)\) client\.startKeepAliveWorker\(\)/.test(server),
+    '没有加密登录态或 hourly 重进账号时，后台重启阶段不得拉起常驻浏览器'
+  );
+  assert.ok(/STATUS_DLL_INIT_FAILED/.test(clientSource), 'Windows 进程初始化失败必须给出可诊断文案，而不是反复重启');
+  assert.ok(
+    /windowsHide:\s*true/.test(clientSource),
+    '侧车只通过 stdio 通信，必须用 CREATE_NO_WINDOW 脱离可能已损坏的父控制台（否则会 0xC0000142）'
+  );
+  assert.ok(
+    /delete childEnv\.PYTHONHOME[\s\S]*?delete childEnv\.PYTHONSTARTUP/.test(clientSource),
+    '必须清理会破坏解释器启动的继承变量'
+  );
+});
+
+test('cloudphone：Docker 无桌面环境必须内置 Playwright + Xvfb + noVNC', () => {
+  const dockerfile = read('Dockerfile');
+  const entrypoint = read('docker/entrypoint.sh');
+  const compose = read('docker-compose.yml');
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+
+  assert.ok(/playwright install --with-deps chromium/.test(dockerfile), '镜像必须安装 Playwright Chromium 及系统依赖');
+  assert.ok(/PLAYWRIGHT_BROWSERS_PATH=\/ms-playwright/.test(dockerfile), '浏览器路径必须独立于 /root/.cache，避免清理缓存时误删');
+  assert.ok(/xvfb x11vnc novnc websockify/.test(dockerfile), '无桌面容器必须内置 Xvfb + noVNC');
+  assert.ok(/EXPOSE 8571 6080/.test(dockerfile), '必须暴露 noVNC 端口');
+  assert.ok(/CLOUDPHONE_CHROMIUM_NO_SANDBOX=1/.test(dockerfile), '容器内以 root 运行必须启用 --no-sandbox');
+  assert.ok(/Xvfb/.test(entrypoint) && /x11vnc/.test(entrypoint) && /websockify/.test(entrypoint), 'entrypoint 必须启动虚拟显示与 noVNC');
+  assert.ok(
+    /\.X\$\{DISPLAY_NUM\}-lock/.test(entrypoint) && /kill -0/.test(entrypoint) && /rm -f "\$X_LOCK"/.test(entrypoint),
+    '容器重启后必须清理已退出 Xvfb 的残留 lock/socket，否则有头 Chromium 会因缺少 X Server 全部启动失败'
+  );
+  assert.ok(/exec "\$@"/.test(entrypoint), 'entrypoint 必须前台移交 node server.js');
+  assert.ok(/6080:6080/.test(compose) && /shm_size/.test(compose), 'compose 必须暴露 noVNC 并扩大 /dev/shm');
+  assert.ok(/--no-sandbox/.test(worker) && /--disable-dev-shm-usage/.test(worker), '容器内 Chromium 必须可启动');
+  assert.ok(/vncPort: CLOUDPHONE_VNC_PORT/.test(server), '账号 API 必须下发 noVNC 端口');
+  assert.ok(/function openCloudphoneHeadful\(/.test(appJs), '有头查看能力必须保留（API/运维仍可调用）');
+  assert.ok(!/🖥️ 有头查看/.test(appJs), '按用户要求，云手机卡片不再渲染有头查看按钮');
+  assert.ok(
+    /account\.platform === 'cloudphone'[\s\S]{0,600}continue;[\s\S]{0,400}client\.stopKeepAliveWorker\(\)/.test(server),
+    '「重启保活」不得停掉云手机浏览器会话（停掉再拉起会被平台视为新会话并要求重新登录）'
+  );
+  assert.ok(
+    /this\.interactiveLogin && !this\.stopping/.test(clientSource),
+    '停止流程中的 session_saved 不得反过来触发新的无头重启'
+  );
+  assert.ok(
+    /sessionState === 'websocket_active'[\s\S]{0,120}!confirm/.test(appJs),
+    '健康会话下点击重新登录必须二次确认，避免误操作丢失会话'
+  );
+});
+
+test('cloudphone：浏览器内实时画面、点击操作与无头重连', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+  const html = read('app/static/index.html');
+
+  assert.ok(/async def handle_command\(page, command, session_url=""/.test(worker), '侧车必须处理实时画面/点击/电源指令');
+  assert.ok(/page\.screenshot\(type="jpeg"/.test(worker), '实时画面必须以 JPEG 帧输出，避免传输过大');
+  assert.ok(/page\.mouse\.click/.test(worker), '必须支持点击转发到云手机页面');
+  assert.ok(/screenshot_result/.test(worker) && /input_result/.test(worker), '侧车必须回传截图/操作结果');
+
+  assert.ok(/requestScreenshot\(phoneId/.test(clientSource) && /sendClick\(x, y, phoneId/.test(clientSource), 'Node 客户端必须提供按 phoneId 的截图/点击请求');
+  assert.ok(/command: 'screenshot'[\s\S]{0,100}?12000/.test(clientSource), '页面跳转/首帧期间截图超时必须覆盖 12 秒');
+  assert.ok(/pendingRequests/.test(clientSource), '必须按 requestId 关联请求与响应');
+  assert.ok(/forceRestart/.test(clientSource), '必须支持不切换有头/无头的强制重连');
+
+  assert.ok(/\/cloudphone[\\\/]+screen/.test(server) && /\/cloudphone[\\\/]+input/.test(server), '服务端必须提供画面与输入 API');
+  assert.ok(/requestScreenshot\(phoneId/.test(server) && /sendClick\(/.test(server), 'API 必须转发到侧车');
+
+  assert.ok(/function openCloudphoneViewer/.test(appJs) && /function refreshCloudphoneViewer/.test(appJs), '前端必须提供实时画面查看器');
+  assert.ok(/wake_event = asyncio\.Event\(\)/.test(worker) && /enqueue_command[\s\S]{0,160}?wake_event\.set\(\)/.test(worker), '画面/输入命令到达时必须立即唤醒侧车主循环');
+  assert.ok(/await asyncio\.wait_for\(wake_event\.wait\(\), timeout=0\.5\)/.test(worker), '主循环必须用命令事件唤醒，不能只靠固定节拍');
+  assert.ok(/function reconnectCloudphone/.test(appJs), '前端必须提供保留登录态的无头重连');
+  assert.ok(/id="cloudphone-viewer-modal"/.test(html), '必须存在云手机画面模态框');
+  const cpStart = appJs.indexOf("if (acc.platform === 'cloudphone') {");
+  const cpEnd = appJs.indexOf('if (isEcloud)', cpStart);
+  const cpCard = appJs.slice(cpStart, cpEnd);
+  assert.ok(!/👁️ 查看画面/.test(cpCard), '按用户要求，云手机卡片不再渲染查看按钮');
+  assert.ok(!/openCloudphoneViewer\('\$\{acc\.id\}'\)/.test(cpCard), '云手机卡片不再接线查看器');
+  assert.ok(
+    /(triggerCloudphoneProbe|reconnectCloudphone)\('\$\{acc\.id\}'\)/.test(cpCard)
+      && /refreshCloudphonePhones\('\$\{acc\.id\}'\)/.test(cpCard)
+      && /launchCloudphoneSession\('\$\{acc\.id\}'\)/.test(cpCard),
+    '卡片底部必须保留重进/重连、刷新列表与重新登录入口'
+  );
+  assert.ok(/websocket_active:\s*'连接活跃'/.test(appJs), '云手机连接活跃状态必须显示中文');
+  assert.ok(/websocket_idle:\s*'已连接（空闲）'/.test(appJs), '云手机空闲连接状态必须显示中文');
+  assert.ok(
+    !/WebSocket 有活动|WS 活跃|WS 已连接|WS 已断开|暂无 WebSocket/.test(appJs),
+    '云手机状态不得显示 WebSocket / WS 等英文术语'
+  );
+  assert.ok(/暂无连接活动/.test(appJs), '无活动时不得显示 WebSocket 帧活动');
+  assert.ok(
+    /cloudphoneWsStateLabel/.test(clientSource) && /连接 \$\{cloudphoneWsStateLabel/.test(clientSource),
+    '日志中的连接状态必须中文化'
+  );
+  assert.ok(
+    /检测到云手机画面连接活跃/.test(worker) && /正在观察画面连接/.test(worker),
+    '侧车状态消息必须中文化'
+  );
+});
+
+test('cloudphone：独立单台重进后异常画面必须改为无头重连（保留登录态）', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  assert.ok(
+    /async def screenshot_blank_ratios/.test(worker) && /from PIL import Image/.test(worker),
+    '必须通过截图分析近白/近黑像素占比来判定异常画面'
+  );
+  assert.ok(
+    /r <= 20 and g <= 20 and b <= 20/.test(worker)
+      && /blackRatio=round\(float\(black_ratio/.test(worker),
+    '第二次复查常见的纯黑画面（只剩底部导航栏）必须被识别，不能只认白屏'
+  );
+  assert.ok(
+    /black_ratio >= BLANK_SCREEN_RATIO\s*\n\s*and not socket_connected/.test(worker),
+    '近黑画面只能在平台 WS 未建立时判为异常，避免误伤正常深色游戏画面'
+  );
+  assert.ok(
+    /CLOUDPHONE_BLANK_SCREEN_RATIO/.test(worker) && /BLANK_SCREEN_RATIO/.test(worker),
+    '画面异常阈值必须可配置，避免误判'
+  );
+  assert.ok(
+    /await reenter_phone_page\(page, session_url\)[\s\S]{0,400}?blank_check_at = time\.time\(\) \+ BLANK_CHECK_WAIT_SEC/.test(worker),
+    '独立重进后必须等待稳定再复查画面'
+  );
+  assert.ok(
+    /effective_mode == "independent"[\s\S]{0,800}?screenshot_blank_ratios\(page\)/.test(worker),
+    '异常画面判定只能作用于独立单台模式'
+  );
+  assert.ok(
+    /emit_event\(\s*"blank_screen"[\s\S]{0,300}?action="reconnect"/.test(worker),
+    '持续异常画面必须上报 blank_screen(reconnect)'
+  );
+  assert.ok(
+    /改为无头重连（保留登录状态）/.test(worker),
+    '异常画面后必须明确改为无头重连并保留登录状态'
+  );
+  assert.ok(
+    /blank_check_at = 0\.0\s*\n\s*break/.test(worker),
+    '持续异常画面必须退出侧车，由 Node 用已保存登录态自动重连'
+  );
+});
+
+test('cloudphone：巡检周期可调与开机/关机/重启电源管理', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+
+  assert.ok(/command\.get\("command"\) == "set_interval"/.test(worker), '侧车必须支持运行中更新巡检周期');
+  assert.ok(/setSessionCheckInterval\(seconds\)/.test(clientSource), '客户端必须能下发巡检周期');
+  assert.ok(/sessionCheckIntervalSec !== undefined/.test(server), '服务端必须接受巡检周期更新');
+  assert.ok(/configuredSessionCheckIntervalSec: acc\.sessionCheckIntervalSec \|\| 0/.test(server), '必须下发原始配置值，保证“继承默认”回显正确');
+  assert.ok(!/acc\.configuredSessionCheckIntervalSec/.test(appJs), '浏览器巡检周期下拉框已隐藏');
+  assert.ok(!/<option[^>]*>\s*继承默认（60 分钟）/.test(appJs), '浏览器巡检「继承默认」选项已隐藏');
+  // 【2026-10-22 用户要求】云手机页面不再显示账号级保活 / 自动化任务开关；
+  // 开关能力仍保留在其它平台与后端，只有云手机卡片不得渲染。
+  const cpStart = appJs.indexOf("if (acc.platform === 'cloudphone') {");
+  const cpEnd = appJs.indexOf('if (isEcloud) {', cpStart);
+  const cpCard = cpStart >= 0 && cpEnd > cpStart ? appJs.slice(cpStart, cpEnd) : '';
+  assert.ok(cpCard, '必须能定位云手机卡片渲染分支');
+  assert.ok(!/taskEnabled', this\.checked/.test(cpCard), '云手机卡片不得再提供账号级自动化任务开关');
+
+  assert.ok(/path = "\/uniphone\/device\/shutdown"/.test(worker), '关机必须走官方 /device/shutdown 接口');
+  assert.ok(/path = "\/uniphone\/device\/reboot"/.test(worker), '重启必须走官方 /device/reboot 接口');
+  assert.ok(/path = "\/uniphone\/device\/instancePrepareV2"/.test(worker), '开机必须走官方 instancePrepareV2 接口');
+  assert.ok(/PLATFORM_APP_SECRET/.test(worker) && /hashlib\.md5/.test(worker), '电源接口必须使用站点同款 MD5 签名');
+  assert.ok(/sendPowerAction\(action/.test(clientSource), '客户端必须支持电源操作');
+  assert.ok(/cloudphone[\\\/]+power/.test(server), '服务端必须提供电源管理 API');
+  assert.ok(/function cloudphonePower/.test(appJs), '前端必须提供开机/关机/重启按钮');
+});
+
+// ============================================================================
+// 组 · cloudphone 连接异常自愈（2026-11-19，用户修订：绝不重启云手机）
+//
+// 现场：136858/715wk93t 长期卡「云机正在加载，请稍后…/连接异常」。用户明确
+// 要求的自愈路径：先照常点 3 次「重试」→ 仍异常则关闭提示框并重新进入云手机；
+// 预算耗尽后重置预算继续自愈循环，绝不调用重启/电源接口。
+// 另保留根因修复：H5 确认前就绪态不得盲目 prepare（prepare 会重置流会话，
+// 正是「刚进入就连接异常」的根因之一）。
+// ============================================================================
+group('cloudphone · 连接异常自愈（点重试 → 关闭提示 → 重新进入，绝不重启）');
+
+test('cloudphone：自愈只允许「重试/关闭提示/重新进入」，严禁重启云手机', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const probeSource = read('app/tasks/cloudphone_probe.js');
+
+  // ① 全链路不得出现自动重启通道（reboot_request 事件 / 原生重启封装 / 巡检重启）
+  assert.ok(!/reboot_request/.test(worker), 'python 不得再发 reboot_request（用户禁止自动重启）');
+  assert.ok(!/reboot_request|_handleViewerAutoReboot|rebootPhoneNative/.test(clientSource), '客户端不得处理/封装自动重启');
+  assert.ok(!/_autoRebootPhone|_autoRebootDue|AUTO_REBOOT_FAIL_THRESHOLD|lastAutoRebootAt/.test(probeSource), '巡检不得自动重启云手机');
+
+  // ② 点「重试」预算耗尽：必须关闭提示框并重新进入云手机（60 秒冷却限速）
+  assert.ok(
+    /elif \(not connection_error_recovery\["dialogReported"\]\s*\n\s*and now - escalation_last_reenter >= CONNECTION_ERROR_REENTRY_COOLDOWN_SEC\):/.test(worker),
+    '重试预算耗尽必须走升级分支（escalation_last_reenter 限速）'
+  );
+  assert.ok(
+    /关闭提示并重新进入云手机/.test(worker),
+    '升级分支的日志/动作必须明确是「关闭提示 + 重新进入」'
+  );
+  assert.ok(
+    /await reenter_phone_page\(page, session_url\)/.test(worker),
+    '升级最终动作必须是重新进入云手机页面'
+  );
+
+  // ③ 重进预算耗尽：上报后重置预算继续自愈循环，不得停止/重启
+  assert.ok(
+    /仍提示连接异常；稍后自动关闭提示并重新进入（不重启云手机）/.test(worker),
+    '预算耗尽提示必须说明将继续关闭提示并重新进入，且不重启'
+  );
+  assert.ok(
+    /elif not recovery\["reported"\]:[\s\S]*?connection_error_recovery = \{\s*"phoneId": current_phone_key,\s*"attempts": 0,/.test(worker),
+    '预算耗尽后必须重置恢复预算继续循环'
+  );
+});
+
+test('cloudphone：H5 确认前就绪态不得盲目 prepare（防「刚进入就连接异常」）', () => {
+  const probeSource = read('app/tasks/cloudphone_probe.js');
+  assert.ok(
+    /\(\!browserDue \|\| \!lastNativeReady\) && typeof client\.nativeKeepAliveProbe === 'function'/.test(probeSource),
+    'H5 确认路径必须只在非就绪态才 prepare'
+  );
+  assert.ok(
+    /const lastNativeReady = nativeReadyRecently\s*\n\s*\|\| \(previousRecord\.lastOk === true\s*\n\s*&& previousRecord\.source === 'native'\s*\n\s*&& String\(previousRecord\.prepareProgress \|\| '0'\) === '0'\);/.test(probeSource),
+    '就绪判定必须同时支持「最近原生确认就绪」与 lastOk+native+prepare=0'
+  );
+  // 【2026-11-24】浏览器失败会覆盖 lastOk/source，必须用独立的 lastNativeReadyAt
+  // 记住原生就绪，否则下一轮重复 prepare 会把刚恢复的流会话再次打断。
+  assert.ok(/const NATIVE_READY_FRESH_MS = 30 \* 60 \* 1000;/.test(probeSource), '原生就绪必须有 30 分钟新鲜期');
+  assert.ok(/lastNativeReadyAt: \(source === 'native' && ok\)/.test(probeSource), '只有原生成功才刷新 lastNativeReadyAt');
+  assert.ok(/lastNativeReadyAt: safeNumber\(source\.lastNativeReadyAt\)/.test(probeSource), 'lastNativeReadyAt 必须落盘保留');
+  // 浏览器路径下原生成功也必须立即落盘，否则本轮浏览器失败覆盖后下一轮又 prepare。
+  assert.ok(
+    /if \(nativeKeepAlive && nativeKeepAlive\.ok\) \{\s*\n\s*const readyRecord = this\._probes\(account\)\[phone\.phoneId\];[\s\S]{0,400}?readyRecord\.lastNativeReadyAt = this\.now\(\)/.test(probeSource),
+    '浏览器路径下原生成功必须落盘 lastNativeReadyAt'
+  );
+});
+
+test('cloudphone：一个账号多台云手机与版本显示', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+
+  assert.ok(/name == "list_phones"/.test(worker), '侧车必须能列出 139 账号名下云手机');
+  assert.ok(/select_phone/.test(worker) && /phone_selected/.test(worker), '侧车必须支持切换当前云手机并回传结果');
+  assert.ok(/sanitizeCloudPhone/.test(clientSource) && /refreshPhones\(\)/.test(clientSource), '客户端必须缓存并刷新名下云手机列表');
+  assert.ok(/selectPhone\(phoneId/.test(clientSource), '客户端必须支持切换云手机');
+  assert.ok(/phones: client\.metrics\?\.phones/.test(server) && /activePhoneId/.test(server), '账号 API 必须下发多机列表与当前云手机');
+  assert.ok(/cloudphone[\\\/]+select/.test(server), '服务端必须提供切换云手机 API');
+  assert.ok(/名下云手机/.test(appJs) && /function selectCloudphone/.test(appJs) && /function refreshCloudphonePhones/.test(appJs), '前端必须提供多机列表与切换');
+  assert.ok(/versionText/.test(appJs) && /setMeal/.test(appJs) && /specification/.test(appJs), '标题区必须显示云手机版本/规格/套餐');
+});
+
+test('cloudphone：多台同时保活（后台页面 + 每台 WS 状态）', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+  const compose = read('docker-compose.yml');
+
+  assert.ok(/async def ensure_phone_pages/.test(worker), '必须为非主控云手机创建后台保活页面');
+  assert.ok(/async def maintain_background_pages/.test(worker), '后台页面必须有掉线/长时间无帧恢复');
+  assert.ok(/MAX_KEEPALIVE_PAGES/.test(worker) && /CLOUDPHONE_MAX_PAGES/.test(worker), '必须限制同时保活页面上限');
+  assert.ok(/phones_status/.test(worker) && /phones_status/.test(clientSource), '必须回传并合并每台云手机的 WS 状态');
+  assert.ok(/requestScreenshot\(phoneId/.test(clientSource) && /sendClick\(x, y, phoneId/.test(clientSource), '截图/点击必须按 phoneId 定位到对应页面');
+  assert.ok(/body\.phoneId/.test(server), '点击/电源 API 必须支持指定 phoneId');
+  assert.ok(/powerState/.test(appJs) && /原生 API 保活中/.test(appJs), '前端必须显示每台云手机的开关机/保活状态');
+  assert.ok(/CLOUDPHONE_MAX_PAGES/.test(compose), 'compose 必须提供同时保活页面上限配置');
+  assert.ok(/lastPhoneRefresh = 0/.test(clientSource), '侧车重启后必须重新拉取列表并重建后台页面');
+  assert.ok(/phones_discovered/.test(worker) && /phone_page_started/.test(clientSource), '必须输出多机发现与后台页面创建日志');
+  assert.ok(/尚未建立独立保活页面/.test(worker), '查看未建立页面的云手机必须显式报错，不能静默回退到主控画面');
+});
+
+test('cloudphone：查看器支持拖拽滑动，卡片仅保留人工重启按钮', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+  const html = read('app/static/index.html');
+
+  assert.ok(/name == "swipe"/.test(worker) && /mouse\.down/.test(worker) && /mouse\.up/.test(worker), '侧车必须支持滑动（mouse down/move/up）');
+  assert.ok(/sendSwipe\(x1/.test(clientSource), '客户端必须支持滑动指令');
+  assert.ok(/sendSwipe\(/.test(server) && /durationMs/.test(server), '服务端 input API 必须支持滑动');
+  assert.ok(/handleCloudphoneViewerPointerDown/.test(appJs) && /sendCloudphoneGesture/.test(appJs), '查看器必须支持鼠标/触摸拖拽');
+  assert.ok(/touch-action:none/.test(html) && /draggable="false"/.test(html), '画面元素必须禁用原生拖拽与触摸滚动');
+  const cpStart = appJs.indexOf("if (acc.platform === 'cloudphone') {");
+  const cpEnd = appJs.indexOf('if (isEcloud)', cpStart);
+  const cpCard = appJs.slice(cpStart, cpEnd);
+  assert.ok(/function cloudphonePower/.test(appJs), '云手机电源函数必须保留（接口/运维仍可调用）');
+  assert.ok(!/🔵开机|🔴 关机/.test(cpCard), '云手机卡片不得渲染开机/关机按钮');
+  assert.ok(/🔄 重启/.test(cpCard), '必须保留人工重启入口');
+  assert.ok(/cloudphonePower\('\$\{acc\.id\}', 'reboot'/.test(cpCard), '重启按钮必须接线人工电源操作');
+  assert.ok(!/通过平台官方接口开机\/唤醒/.test(appJs), '账号级电源按钮必须删除');
+});
+
+test('cloudphone：任意电脑/手机可在页面内完成登录并保存 token（内置浏览器）', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+  const html = read('app/static/index.html');
+
+  // 侧车：登录页面上的真实 DOM 输入框需要文本与按键，不能只有点击/滑动。
+  assert.ok(/name == "type"/.test(worker) && /keyboard\.type\(/.test(worker), '侧车必须支持向登录页输入文本');
+  assert.ok(/name == "key"/.test(worker) && /keyboard\.press\(/.test(worker), '侧车必须支持回车/退格/Tab 等按键');
+  assert.ok(/ALLOWED_KEYS/.test(worker) && /key not in ALLOWED_KEYS/.test(worker), '按键必须走白名单，不能把任意字符串透传给 Playwright');
+  assert.ok(/MAX_INPUT_TEXT_LEN/.test(worker), '文本输入必须有长度上限');
+  assert.ok(/insert_text/.test(worker), '非 ASCII 文本必须用 insertText，避免键盘布局无法映射');
+
+  // Node 客户端：新增文本/按键请求，并沿用 requestId 关联机制。
+  assert.ok(/sendText\(text, phoneId/.test(clientSource), '客户端必须提供文本输入请求');
+  assert.ok(/sendKey\(key, phoneId/.test(clientSource), '客户端必须提供按键请求');
+
+  // 服务端：同一 input API 承载文本/按键，且必须做白名单与长度校验。
+  assert.ok(/CLOUDPHONE_KEYS/.test(server) && /sendText\(text, phoneId\)/.test(server) && /sendKey\(key, phoneId\)/.test(server), '输入 API 必须支持文本与按键');
+  assert.ok(/body\.text !== undefined/.test(server) && /body\.key !== undefined/.test(server), '必须识别文本与按键请求');
+  assert.ok(/CLOUDPHONE_MAX_INPUT_TEXT/.test(server), '服务端必须限制文本长度');
+
+  // 前端：与咪咕云电脑一致的**面板内**短信登录，不再打开可见浏览器登录视图。
+  assert.ok(
+    /id="cloudphone-phone"/.test(html) && /id="cloudphone-sms-code"/.test(html) && /id="cloudphone-sms-send"/.test(html),
+    '添加云手机面板必须提供手机号、短信验证码与获取验证码按钮'
+  );
+  assert.ok(
+    /async function saveCloudphoneAccount/.test(appJs) &&
+    /requestCloudphoneAddSmsCode/.test(appJs) &&
+    /submitCloudphoneAddSmsCode/.test(appJs) &&
+    /pollCloudphoneAddLoginStatus/.test(appJs),
+    '前端必须在面板内完成发码、提交验证码并轮询登录结果'
+  );
+  assert.ok(
+    !/openCloudphoneViewer\(accId, '', \{ mode: 'login' \}\)/.test(appJs) &&
+    !/openCloudphoneViewer\(accountId, '', \{ mode: 'login' \}\)/.test(appJs),
+    '短信登录不得再打开内置浏览器登录视图（不跳转可见浏览器）'
+  );
+  assert.ok(/cloudphone\\\/login\\\/start/.test(server) && /cloudphone\\\/login\\\/sms\\\/send/.test(server) &&
+    /cloudphone\\\/login\\\/status/.test(server), '服务端必须提供面板短信登录的启动/发码/状态接口');
+  assert.ok(
+    /command\.get\("command"\) in \("sms_send", "sms_login"\)/.test(worker) && /panelLogin=bool\(panel_login\)/.test(worker),
+    '侧车必须支持面板短信登录指令并回报 panelLogin'
+  );
+  assert.ok(/sendLoginSmsCode/.test(clientSource) && /submitLoginSmsCode/.test(clientSource) &&
+    /panelLogin = false/.test(clientSource), 'Node 客户端必须提供面板短信登录请求并透传 panelLogin');
+  assert.ok(/id="cloudphone-viewer-keyboard"/.test(html) && /id="cloudphone-viewer-text"/.test(html), '查看云手机时仍需文本输入框');
+  assert.ok(/handleCloudphoneViewerTextKey/.test(html), '输入框回车必须触发发送');
+  assert.ok(/function sendCloudphoneViewerText/.test(appJs) && /function sendCloudphoneViewerKey/.test(appJs), '前端必须能把文本/按键发送到登录页');
+  assert.ok(/cloudphoneViewerState\.mode = options\.mode === 'login'/.test(appJs), '查看器必须区分登录模式');
+  assert.ok(!/id="cloudphone-add-tab-pwd"/.test(html), '移动云手机不得再提供手机密码页签');
+  assert.ok(!/cloudphone[\\\/]+login[\\\/]+password/.test(server), '移动云手机不得再提供手机密码接口');
+  assert.ok(!/loginPassword\(phone, password\)/.test(clientSource), '客户端不得再提供手机密码登录');
+  assert.ok(!/name == "password_login"/.test(worker), '侧车不得再处理手机密码登录');
+  assert.ok(/id="cloudphone-name"/.test(html), '必须保留短信登录的账号备注字段');
+  assert.ok(/applyCloudphoneViewerMode/.test(appJs) && /cloudphone-viewer-keyboard/.test(appJs), '必须按模式显示/隐藏键盘栏');
+  assert.ok(/mode === 'login' \? 300 : 400/.test(appJs), '登录模式必须更快刷新（约 3 帧/秒），普通查看约 2 帧/秒');
+
+  // 交互式登录必须直达短信登录页，不再先落在 #/cloudAppList 首页。
+  assert.ok(/LOGIN_URL\s*=\s*"https:\/\/cloud\.139\.com\/#\/login"/.test(worker), '必须定义直达登录页路由');
+  assert.ok(/session_url = LOGIN_URL if interactive_login else TARGET_URL/.test(worker), '交互式登录没有可恢复会话时必须直接打开 #/login');
+  assert.ok(/async def try_open_login_form\(page\)/.test(worker), '站点若把 /login 重定向回首页，必须能自动点「去登录」兜底');
+  assert.ok(/#SendCodeLoginForm/.test(worker) && /\.user-tag/.test(worker), '兜底逻辑必须识别短信登录表单与登录入口');
+  assert.ok(/if "登录" in text/.test(worker), '已登录昵称入口不得被误点，避免跳进个人页');
+  assert.ok(/if interactive_login:[\s\S]{0,200}?try_open_login_form\(page\)/.test(worker), '交互式登录启动后必须确保登录表单可见');
+});
+
+test('cloudphone：登录成功后自动关闭广告并进入第一台云手机', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+
+  assert.ok(/async def try_close_popup_ads\(page\)/.test(worker), '必须提供登录后广告弹窗关闭逻辑');
+  assert.ok(/POPUP_CLOSE_SELECTORS[\s\S]{0,240}?\.popup-ads/.test(worker), '只允许关闭 .popup-ads 广告，避免误关业务弹窗');
+  assert.ok(/async def try_enter_first_phone\(page\)/.test(worker), '必须提供自动进入第一台云手机的逻辑');
+  assert.ok(/#SendCodeLoginForm/.test(worker) && /localStorage\.getItem\('nToken'\)/.test(worker), '必须确认已完成登录才自动进入');
+  assert.ok(/\/uniphone\/device\/bookRecord/.test(worker), '必须通过官方接口获取云手机列表');
+  assert.ok(/#\/instance\?phoneId=/.test(worker), '必须直接进入 #/instance 云手机路由');
+  assert.ok(
+    /if \(interactive_login and not auto_enter_done and not instance_ready[\s\S]{0,900}?try_enter_first_phone\(page\)/.test(worker),
+    '只能在交互式登录且尚未进入实例时自动执行'
+  );
+  assert.ok(/auto_enter_failures >= 3/.test(worker), '自动进入失败必须有次数上限，避免死循环');
+  assert.ok(/event\.event === 'auto_enter_phone'/.test(clientSource), '客户端必须记录自动进入/关广告的结果');
+});
+
+test('cloudphone：登录页滑块拼图自动完成（触摸轨迹 + 缺口语义）', () => {
+  const solver = read('app/cloudphone/slider_solver.py');
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+  const html = read('app/static/index.html');
+  const requirements = read('app/cloudphone/requirements.txt');
+  const dockerfile = read('Dockerfile');
+  const compose = read('docker-compose.yml');
+
+  // 站点滑块只监听 touch 事件，鼠标拖拽必然无效，必须走 CDP 触摸事件。
+  assert.ok(/Input\.dispatchTouchEvent/.test(solver) && /touchStart/.test(solver) && /touchEnd/.test(solver), '必须用 CDP 派发可信触摸事件，不能只依赖 page.mouse');
+  assert.ok(/Emulation\.setTouchEmulationEnabled/.test(solver), '无触摸能力时必须先启用触摸模拟');
+  assert.ok(/ease|eased/.test(solver) && /duration_ms/.test(solver), '拖拽必须有缓动与时长，不能一步跳到终点');
+
+  // 缺口识别：拼图块 alpha 掩码 + 逐列 NCC，再按站点 310/300 比例换算 CSS 位移。
+  assert.ok(/piece_flat\[i \+ 3\] > 10/.test(solver) && /归一化互相关|NCC/.test(solver), '必须用拼图块透明掩码做模板匹配');
+  assert.ok(/offset \* display_width \/ natural_width/.test(solver), '必须按背景原图/展示宽度换算拖拽距离');
+  assert.ok(/310 \* moveBlockLeft \/ 300/.test(solver), '注释必须记录站点 pointJson.x 的坐标换算依据');
+  assert.ok(
+    /from PIL import Image/.test(solver) && /piece_flat\[i \+ 3\] > 10/.test(solver) && /piece_norm/.test(solver),
+    '必须使用 Pillow 解码图片，并用拼图块透明掩码做纯 Python NCC 匹配'
+  );
+  // Windows 上首次 import numpy 会被 DLL 加载锁/安全软件拖住数分钟，且发生在
+  // asyncio 事件循环线程里，导致整个登录侧车冻结；滑块匹配必须保持零 numpy。
+  assert.ok(!/import numpy as np/.test(solver), '滑块匹配不得再导入 numpy（会阻塞事件循环）');
+  assert.ok(/pillow/i.test(requirements) && !/numpy/i.test(requirements), 'requirements.txt 必须声明 Pillow，且不得再要求 numpy');
+  assert.ok(/pillow|numpy/i.test(dockerfile), 'Dockerfile 注释或安装必须体现新增依赖');
+
+  // 结果判定：优先看站点 /user/checkCaptcha 响应，不能只等弹窗消失（短信接口慢会误判）。
+  assert.ok(/\/user\/checkCaptcha/.test(solver) && /6111|0000/.test(solver), '必须以站点验证响应判定成功/失败');
+  assert.ok(/_wait_new_image/.test(solver), '失败后必须等换图再重试，不能拿同一张图重复拖拽');
+  assert.ok(/solved_bg/.test(solver), '同一张已通过验证的图不得被自动重复拖拽');
+
+  // 自动守护：只在交互式登录启动；用户刚操作时让路。
+  assert.ok(/async def auto_slider_worker/.test(solver) && /AUTO_SLIDER_ENABLED/.test(solver), '必须提供可关闭的自动滑块守护');
+  assert.ok(
+    /if interactive_login and not panel_login:[\s\S]{0,500}?auto_slider_worker/.test(worker),
+    '后台自动滑块守护只用于可见交互式登录；面板登录在 sms_send 命令内精确触发'
+  );
+  assert.ok(
+    /async def request_login_sms_code[\s\S]{0,8000}?solve_slider\(page, emit_event=emit_event\)/.test(worker),
+    '面板内获取验证码必须在出现滑块时自动完成后再发短信'
+  );
+  assert.ok(/interaction_state/.test(worker) && /USER_INPUT_GRACE_SEC/.test(solver), '用户刚点击/输入时自动滑块必须让路');
+  assert.ok(/name == "solve_slider"/.test(worker), '侧车必须支持手动触发自动滑块');
+  assert.ok(/solveSlider\(\)/.test(clientSource) && /command: 'solve_slider'/.test(clientSource), 'Node 客户端必须提供自动滑块请求');
+  assert.ok(/slider_event/.test(clientSource) && /sliderState/.test(clientSource), '必须回传并记录滑块状态');
+  assert.ok(/cloudphone[\\\/]+slider-solve/.test(server), '服务端必须提供自动滑块 API');
+  assert.ok(/function solveCloudphoneSlider/.test(appJs) && /🧩 自动滑块/.test(html), '内置登录窗口必须提供「自动滑块」按钮');
+  assert.ok(/CLOUDPHONE_AUTO_SLIDER/.test(compose) && /CLOUDPHONE_SLIDER_MAX_ATTEMPTS/.test(compose), 'compose 必须提供自动滑块开关与重试上限');
+});
+
+test('cloudphone：轮换保活（单页面逐台 + 查看时暂停）', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+  const compose = read('docker-compose.yml');
+
+  assert.ok(/CLOUDPHONE_KEEPALIVE_MODE/.test(worker) && /ROTATE_DWELL_SEC/.test(worker), '侧车必须支持自动/轮换模式与停留时间配置');
+  assert.ok(/KEEPALIVE_MODE == "auto"/.test(worker) && /independent/.test(worker), '必须自动识别单台独立、多台轮换');
+  assert.ok(/rotation_changed/.test(worker) && /pause_rotation/.test(worker) && /resume_rotation/.test(worker), '必须支持轮换切换与暂停/恢复');
+  assert.ok(/KEEPALIVE_MODE != "multi"[\s\S]{0,160}?return/.test(worker), 'auto/rotate/independent 都不得创建后台页面');
+  assert.ok(/set_rotation_dwell/.test(worker) && /setRotationDwell\(seconds\)/.test(clientSource), '必须支持运行中更新轮换停留时间');
+  assert.ok(/rotationDwellSec !== undefined/.test(server), '服务端必须接受轮换停留时间更新');
+  assert.ok(/rotationNextAt/.test(clientSource) && /setRotationPaused/.test(clientSource), '客户端必须下发轮换状态与暂停控制');
+  assert.ok(/cloudphone[\\\/]+rotation/.test(server), '服务端必须提供轮换暂停/恢复 API');
+  assert.ok(/function openCloudphonePhone/.test(appJs) && /function pauseCloudphoneRotation/.test(appJs), '前端必须支持查看时自动切换并暂停轮换');
+  assert.ok(!/轮换待命/.test(appJs) && !/轮换保活/.test(appJs), '移动云手机卡片已隐藏浏览器轮换保活状态');
+  assert.ok(/function changeCloudphoneRotationDwell/.test(appJs), '前端必须保留轮换停留时间设置函数');
+  assert.ok(/<option value="60"/.test(appJs) && /<option value="300"/.test(appJs) && /<option value="600"/.test(appJs) && /<option value="1800"/.test(appJs) && /<option value="3600"/.test(appJs), '必须提供 1/5/10/30/60 分钟轮换停留选项');
+  assert.ok(!/configuredRotationDwellSec/.test(appJs), '移动云手机卡片不得再渲染轮换停留选项');
+  assert.ok(/CLOUDPHONE_KEEPALIVE_MODE=auto/.test(compose), 'compose 默认必须使用自动识别模式');
+  assert.ok(
+    /reason="rotation"/.test(worker) && /reason="startup"/.test(worker) && /reason="interval"/.test(worker),
+    '启动、轮换进入、定时巡检都必须产生巡检动作'
+  );
+  assert.ok(/会话巡检（/.test(clientSource) && /lastSessionCheck/.test(clientSource), '客户端必须记录巡检日志与上次巡检时间');
+  assert.ok(!/上次巡检/.test(appJs), '移动云手机卡片已隐藏浏览器巡检时间');
+  assert.ok(/runtime\["rotate_dwell_sec"\]/.test(worker), '列表日志必须使用账号当前的轮换停留时间');
+  assert.ok(/keepalive_task/.test(worker) && /keepalive_task/.test(clientSource), '独立模式必须产生可见的保活任务');
+  assert.ok(/lastKeepAlive/.test(clientSource) && !/上次保活：/.test(appJs), '移动云手机卡片已隐藏浏览器上次保活时间');
+  assert.ok(/lastVisitedAt/.test(worker) && /lastVisitedAt/.test(clientSource) && /上次进入/.test(appJs), '轮换必须记录每台的上次进入时间');
+  assert.ok(/set_independent_reentry/.test(worker) && /setIndependentReentry\(seconds\)/.test(clientSource), '必须支持独立模式主动重进设置');
+  assert.ok(/action="reenter"/.test(worker), '独立模式必须执行定时主动重进任务');
+  assert.ok(/independentReentrySec !== undefined/.test(server), '服务端必须接受独立重进周期更新');
+  assert.ok(/function changeCloudphoneIndependentReentry/.test(appJs), '前端必须保留独立重进设置函数');
+  assert.ok(!/<span>独立重进<\/span>/.test(appJs), '移动云手机卡片已隐藏独立重进设置');
+  assert.ok(/CLOUDPHONE_INDEPENDENT_REENTRY_SEC/.test(compose), 'compose 必须提供独立重进默认周期');
+  assert.ok(!/configuredIndependentReentry/.test(appJs), '移动云手机卡片不得再渲染独立重进选项');
+});
+
+test('cloudphone：只接受正式域名下的 /instance 与 /singleCloudApp 会话地址', () => {
+  const instance = 'https://cloud.139.com/#/instance?phoneId=cp-1';
+  const shell = 'https://cloud.139.com/#/singleCloudApp?iframeUrl=https%3A%2F%2Fcapp.139.com%23%2F%3Fi%3Dabc';
+  assert.strictEqual(isCloudphoneSessionUrl(instance), true);
+  assert.strictEqual(isCloudphoneSessionUrl(shell), true);
+  assert.strictEqual(isCloudphoneSessionUrl('https://cloud.139.com/'), false, '根页面没有云手机上下文，不能当作可恢复会话');
+  assert.strictEqual(isCloudphoneSessionUrl('https://evil.example/#/instance?phoneId=1'), false, '非正式域名必须拒绝');
+  assert.strictEqual(isCloudphoneSessionUrl('https://cloud.139.com/#/singleCloudAppX'), false, '前缀相似的未知路由必须拒绝');
+  assert.strictEqual(isCloudphoneSessionUrl('javascript:alert(1)'), false);
+  assert.strictEqual(isCloudphoneSessionUrl(''), false);
+});
+
+test('cloudphone：Windows 0xC0000142 与交互窗口关闭都不得触发自动重启', () => {
+  const base = { wasStopping: false, wasInteractive: false, code: 1, keepAliveWanted: true, hasSavedSession: true };
+  assert.strictEqual(shouldAutoRestart(base), true, '有登录态的异常退出应允许退避重启');
+  assert.strictEqual(
+    shouldAutoRestart({ ...base, code: WINDOWS_DLL_INIT_FAILED }),
+    false,
+    '0xC0000142 (STATUS_DLL_INIT_FAILED) 是进程未启动，重试无意义，必须停止自动重启'
+  );
+  assert.strictEqual(
+    shouldAutoRestart({ ...base, wasInteractive: true }),
+    false,
+    '用户关闭可见登录窗口后不得自动弹出新浏览器'
+  );
+  assert.strictEqual(shouldAutoRestart({ ...base, hasSavedSession: false }), false, '没有登录态时后台重启无法恢复');
+  assert.strictEqual(shouldAutoRestart({ ...base, wasStopping: true }), false, '主动停止绝不能被自动重启覆盖');
+  assert.strictEqual(shouldAutoRestart({ ...base, keepAliveWanted: false }), false, '保活开关关闭时不得重启');
+  assert.strictEqual(WINDOWS_DLL_INIT_FAILED, 3221225794, '退出码必须与 Windows 日志一致');
+});
+
+test('cloudphone：只有 WebSocket 恢复活动才清零自动重启退避', () => {
+  const client = new CloudPhoneClient({ name: '本机云手机' }, {});
+  client.restartAttempts = 4;
+  client._setState('iframe_loaded', '等待 WebSocket');
+  assert.strictEqual(client.restartAttempts, 4, '未观察到 WS 活动时不得清零退避');
+  client._setState('websocket_active', '检测到网页 WebSocket');
+  assert.strictEqual(client.restartAttempts, 0, 'WS 恢复活动后必须清零退避');
+});
+
+test('cloudphone：路由解析兼容 /instance 与 /singleCloudApp，不把一次性 i= 当 phoneId', () => {
+  const { spawnSync } = require('child_process');
+  const candidates = [process.env.CLOUDPHONE_PYTHON, process.env.ECLOUD_PYTHON, 'python3', 'python'].filter(Boolean);
+  let py = null;
+  for (const c of candidates) {
+    const r = spawnSync(c, ['-c', 'import sys; print(sys.version_info[0])'], { encoding: 'utf8' });
+    if (r.status === 0) { py = c; break; }
+  }
+  if (!py) {
+    console.log('        (跳过：本机无可用 Python —— 云手机路由断言未执行，CI 必须执行)');
+    return;
+  }
+
+  const instanceUrl = 'https://cloud.139.com/#/instance?phoneId=cp-123';
+  const shellUrl = 'https://cloud.139.com/#/singleCloudApp?iframeUrl=https%3A%2F%2Fcapp.139.com%23%2F%3Fi%3DM%2FRFgVmZd7Y%3D&backPagePath=%2FcloudAppList';
+  const shellWithId = 'https://cloud.139.com/#/singleCloudApp?iframeUrl=https%3A%2F%2Fcapp.139.com%23%2F%3Fi%3Dabc&phoneId=cp-9';
+  const cases = [
+    instanceUrl,
+    'https://cloud.139.com/#/instance',
+    shellUrl,
+    shellWithId,
+    'https://evil.example/#/instance?phoneId=x',
+    'https://cloud.139.com/'
+  ];
+  const reentryTexts = [
+    '重新连接',
+    '进入云机',
+    '连接已断开，是否重连？',
+    '知道了',
+    '云手机已到期，请续费',
+    '退出登录',
+    ''
+  ];
+  const connectionErrorTexts = [
+    '温馨提示\n连接异常，请检查网络后重试，如有疑问可联系客服协调处理',
+    '网络连接失败，请稍后重试',
+    '连接已断开，是否重连？',
+    '云手机已到期，请续费',
+    '退出登录',
+    '安全验证',
+    ''
+  ];
+  const script = [
+    'import json, sys',
+    `sys.path.insert(0, ${JSON.stringify(path.join(ROOT, 'app/cloudphone'))})`,
+    'import web_keepalive',
+    `cases = ${JSON.stringify(cases)}`,
+    `texts = ${JSON.stringify(reentryTexts)}`,
+    `error_texts = ${JSON.stringify(connectionErrorTexts)}`,
+    'print(json.dumps({',
+    '  "routes": [list(web_keepalive.resolve_phone_route(u)) for u in cases],',
+    '  "reentry": [web_keepalive.is_reentry_text(t) for t in texts],',
+    '  "connection_error": [web_keepalive.is_connection_error_text(t) for t in error_texts]',
+    '}))'
+  ].join('\n');
+  const result = spawnSync(py, ['-c', script], { encoding: 'utf8', timeout: 15000 });
+  assert.strictEqual(result.status, 0, `Python 路由/自愈判定执行失败: ${result.stderr || result.error}`);
+  const parsed = JSON.parse(result.stdout);
+  const routes = parsed.routes;
+  assert.deepStrictEqual(routes[0], ['cp-123', instanceUrl], '/instance 必须提取 phoneId 并保留页面地址');
+  assert.deepStrictEqual(routes[1], ['', ''], '/instance 缺少 phoneId 时不得视为可恢复会话');
+  assert.deepStrictEqual(routes[2], ['', shellUrl], '/singleCloudApp 外壳页必须可恢复，且 i= 一次性凭证不能当 phoneId');
+  assert.deepStrictEqual(routes[3], ['cp-9', shellWithId], '外壳页显式 phoneId 必须被识别');
+  assert.deepStrictEqual(routes[4], ['', ''], '非正式域名必须拒绝');
+  assert.deepStrictEqual(routes[5], ['', ''], '根页面不得视为可恢复会话');
+  assert.deepStrictEqual(
+    parsed.reentry,
+    [true, true, true, false, false, false, false],
+    '自动点击只允许匹配重连/进入入口；到期、续费、退出类弹窗绝不点击'
+  );
+  assert.deepStrictEqual(
+    parsed.connection_error,
+    [true, true, true, false, false, false, false],
+    '“连接异常/连接失败”提示可自动关闭；到期、续费、退出与验证弹窗不得误点'
+  );
+});
+
+// ============================================================================
+// 云手机 24h 巡检模式（probe）
+// ============================================================================
+
+test('cloudphone probe：默认 6h 巡检、20 台一批、30 分钟重试', () => {
+  const config = parseProbeConfig({});
+  assert.strictEqual(config.intervalMs, 6 * 60 * 60 * 1000);
+  assert.strictEqual(config.retryMs, 30 * 60 * 1000);
+  assert.strictEqual(config.batchSize, 20);
+  assert.strictEqual(config.deadlineAlertMs, 20 * 60 * 60 * 1000);
+  assert.strictEqual(isProbeLifecycle({ CLOUDPHONE_LIFECYCLE_MODE: 'probe' }), true);
+  assert.strictEqual(isProbeLifecycle({ CLOUDPHONE_LIFECYCLE_MODE: 'continuous' }), false);
+  assert.strictEqual(isProbeLifecycle({}), false);
+});
+
+test('cloudphone hourly：默认每台手机 1 小时重进，可单独覆盖间隔', () => {
+  assert.strictEqual(isProbeLifecycle({ CLOUDPHONE_LIFECYCLE_MODE: 'hourly' }), true);
+  assert.strictEqual(isHourlyLifecycle({ CLOUDPHONE_LIFECYCLE_MODE: 'hourly' }), true);
+  assert.strictEqual(isHourlyLifecycle({ CLOUDPHONE_LIFECYCLE_MODE: 'probe' }), false);
+  assert.strictEqual(isHourlyLifecycle({}), false);
+
+  const config = parseProbeConfig({ CLOUDPHONE_LIFECYCLE_MODE: 'hourly' });
+  assert.strictEqual(config.intervalMs, 60 * 60 * 1000, 'hourly 默认间隔必须是 1 小时');
+  const overridden = parseProbeConfig({
+    CLOUDPHONE_LIFECYCLE_MODE: 'hourly',
+    CLOUDPHONE_PROBE_INTERVAL_SEC: '7200'
+  });
+  assert.strictEqual(overridden.intervalMs, 2 * 60 * 60 * 1000, '显式间隔必须覆盖默认值');
+});
+
+test('cloudphone hourly：每台云手机按各自上次重进时间独立计时', () => {
+  const config = parseProbeConfig({ CLOUDPHONE_LIFECYCLE_MODE: 'hourly' });
+  const HOUR = 60 * 60 * 1000;
+  const now = 100 * HOUR;
+  const known = [{ phoneId: 'a' }, { phoneId: 'b' }];
+  const probes = {
+    a: { lastProbeAt: now - HOUR - 1000 },
+    b: { lastProbeAt: now - 10 * 60 * 1000 }
+  };
+  const info = computeDuePhones({ knownPhones: known, probes, now, config, phonesDiscoveredAt: now });
+  assert.deepStrictEqual(info.due.map(item => item.phoneId), ['a'], '只有自己到期的那台参与重进');
+  assert.strictEqual(
+    computeNextDueAt({ knownPhones: known, probes, now, config }),
+    probes.a.lastProbeAt + HOUR,
+    '下一轮必须取最早一台的到期时间，而不是账号级统一顺延'
+  );
+
+  // A 已在 now 重进；B 到期时 A 仍在自己的周期内，不能跟着 B 一起重进。
+  const probesAfterA = { ...probes, a: { lastProbeAt: now } };
+  assert.strictEqual(
+    computeNextDueAt({ knownPhones: known, probes: probesAfterA, now: now + 1, config }),
+    probes.b.lastProbeAt + HOUR,
+    'A 重进后，下一台必须是 B 自己的到期时间'
+  );
+  const later = probes.b.lastProbeAt + HOUR + 1;
+  const info2 = computeDuePhones({
+    knownPhones: known,
+    probes: probesAfterA,
+    now: later,
+    config,
+    phonesDiscoveredAt: now
+  });
+  assert.deepStrictEqual(info2.due.map(item => item.phoneId), ['b']);
+
+  // 失败退避优先于正常周期。
+  assert.strictEqual(
+    computeNextDueAt({
+      knownPhones: [{ phoneId: 'a' }],
+      probes: { a: { lastProbeAt: now - HOUR, nextRetryAt: now + 5000 } },
+      now,
+      config
+    }),
+    now + 5000
+  );
+});
+
+test('cloudphone：画面卡死单机隔离期间不排期，手动强制可放行一次', () => {
+  const HOUR = 60 * 60 * 1000;
+  const now = 100 * HOUR;
+  const config = parseProbeConfig({ CLOUDPHONE_LIFECYCLE_MODE: 'hourly' });
+  const known = [{ phoneId: 'stuck' }, { phoneId: 'healthy' }];
+  const probes = {
+    stuck: { lastProbeAt: now - 2 * HOUR, quarantineUntil: now + 6 * HOUR },
+    healthy: { lastProbeAt: now - 2 * HOUR }
+  };
+  const due = computeDuePhones({ knownPhones: known, probes, now, config, phonesDiscoveredAt: now });
+  assert.deepStrictEqual(due.due.map(item => item.phoneId), ['healthy'], '隔离中的手机不得自动拉起 Chromium');
+  const forced = computeDuePhones({ knownPhones: known, probes, now, config, phonesDiscoveredAt: now, forceAll: true });
+  assert.ok(forced.due.some(item => item.phoneId === 'stuck'), '用户手动强制时必须放行一次');
+  assert.strictEqual(
+    computeNextDueAt({ knownPhones: [{ phoneId: 'stuck' }], probes, now, config }),
+    now + 6 * HOUR,
+    '下一轮到期时间必须尊重单机隔离截止时间'
+  );
+  const record = normalizeProbeRecord('stuck', { quarantineUntil: now + 6 * HOUR });
+  assert.strictEqual(record.quarantineUntil, now + 6 * HOUR, '隔离截止时间必须跨重启保留');
+  const src = stripLineComments(read('app/tasks/cloudphone_probe.js'));
+  assert.ok(/probe\.requiresRelogin = true/.test(src) && /requiresRelogin === true/.test(src), 'session_expired 必须持久化并阻断自动重进，直到重新登录');
+});
+
+test('cloudphone hourly/native：账号级重进间隔支持 1/3/5/10/30/60 分钟', () => {
+  const now = 50 * 60 * 60 * 1000;
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [],
+    getClient: () => null,
+    taskGate: () => true,
+    appendLog: () => {},
+    saveConfig: () => {},
+    sendNotification: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'hourly' },
+    now: () => now,
+    sleep: async () => {}
+  });
+
+  assert.strictEqual(coordinator._accountConfig({}).intervalMs, 60 * 60 * 1000, '未设置时继承环境默认');
+  for (const seconds of [60, 180, 300, 600, 1800, 3600]) {
+    assert.strictEqual(
+      coordinator._accountConfig({ reentryIntervalSec: seconds }).intervalMs,
+      seconds * 1000,
+      `账号间隔 ${seconds} 秒必须生效`
+    );
+  }
+  assert.ok(
+    /new Set\(\[60, 180, 300, 600, 1800, 3600\]\)/.test(read('server.js')),
+    '服务端必须放行 3 分钟（180 秒）间隔'
+  );
+
+  const lastProbeAt = now - 6 * 60 * 1000;
+  const account = {
+    id: 'cp_interval',
+    platform: 'cloudphone',
+    name: '139',
+    enabled: true,
+    features: { keepAlive: true },
+    browserStorageState: 'x',
+    reentryIntervalSec: 300,
+    stats: {
+      cloudphoneKnownPhones: [{ phoneId: 'p1', platformType: '1' }],
+      cloudphoneProbes: { p1: { lastProbeAt } },
+      cloudphoneProbe: { phonesDiscoveredAt: now }
+    }
+  };
+
+  const view = coordinator.getAccountView(account);
+  assert.strictEqual(view.intervalSec, 300);
+  assert.strictEqual(view.dueCount, 1, '5 分钟间隔下，6 分钟未重进必须到期');
+
+  // 改成 30 分钟后立即重算，不必等 30 秒 heartbeat。
+  account.reentryIntervalSec = 1800;
+  coordinator.refreshAccountSchedule(account);
+  assert.strictEqual(
+    account.stats.cloudphoneProbe.nextSweepAt,
+    lastProbeAt + 30 * 60 * 1000,
+    '改成 30 分钟后，下次重进时间必须立即顺延'
+  );
+  assert.strictEqual(coordinator.getAccountView(account).dueCount, 0);
+  assert.strictEqual(
+    coordinator.getPhoneProbeView(account, 'p1').nextProbeAt,
+    lastProbeAt + 30 * 60 * 1000,
+    '单台手机的 nextProbeAt 也必须使用账号级间隔'
+  );
+});
+
+test('cloudphone：关闭原生开关后恢复浏览器 H5 保活', () => {
+  const account = {
+    id: 'cp_browser_off',
+    platform: 'cloudphone',
+    name: 'u',
+    user: 'u',
+    browserStorageState: '{}',
+    features: { keepAlive: true },
+    nativeKeepAlive: false
+  };
+  const client = new CloudPhoneClient(account, { probeLifecycle: false });
+  assert.strictEqual(client._headlessAllowed(), true, '非原生账号必须允许恢复无头浏览器保活');
+  const source = read('app/cloudphone/web_keepalive_client.js');
+  assert.ok(
+    !/移动云手机仅支持原生 API 保活/.test(source),
+    '不得再保留“仅支持原生 API 保活”的硬拦截，否则 H5 巡检永远启动不了 worker'
+  );
+});
+
+test('cloudphone hourly：常驻保活启动请求必须被拒绝', () => {
+  const account = {
+    id: 'cp_hourly',
+    platform: 'cloudphone',
+    name: '139',
+    user: '139',
+    browserStorageState: '{}',
+    features: { keepAlive: true }
+  };
+  const client = new CloudPhoneClient(account, { probeLifecycle: true });
+  assert.strictEqual(client.startKeepAliveWorker({ mode: 'keepalive' }), false, '常驻 keepalive 必须被拒绝');
+  assert.strictEqual(client.process, null, '拒绝时不得 spawn Python 子进程');
+});
+
+test('cloudphone 重进：链接使用真实 lockStatus，画面完全进入才算成功', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const serverJs = stripLineComments(read('server.js'));
+  const appJs = read('app/static/app.js');
+
+  assert.ok(
+    /def build_instance_url\(phone_id, platform_type="1", lock_status=0\)/.test(worker),
+    '实例链接必须支持每台手机的真实 lockStatus'
+  );
+  assert.ok(
+    /&lockStatus=/.test(worker) && !/&lockStatus=0&platformType=/.test(worker),
+    '不得再把 lockStatus 写死为 0'
+  );
+  assert.ok(
+    /phase == "verify"/.test(worker) && /SCREEN_VERIFY_TIMEOUT_SEC/.test(worker),
+    'WS 连上后必须进入画面校验阶段，不能直接报成功'
+  );
+  assert.ok(
+    /screenVerified=bool\(screen_verified\)/.test(worker),
+    'probe_result 必须上报 screenVerified'
+  );
+  assert.ok(
+    /phone_session_saved/.test(worker) && /deviceToken/.test(worker),
+    '每台云手机独立的 auth token 必须回传 Node'
+  );
+  assert.ok(
+    /phone_session_saved/.test(clientSource) && /cloudphonePhoneSessions/.test(clientSource),
+    '客户端必须按 phoneId 加密保存独立 token'
+  );
+  assert.ok(
+    /decryptPassword\(a\.cloudphonePhoneSessions\)/.test(serverJs)
+      && /encryptPassword\(a\.cloudphonePhoneSessions\)/.test(serverJs),
+    'cloudphonePhoneSessions 必须加密落盘 / 解密加载'
+  );
+  assert.ok(
+    /token 已记录/.test(appJs),
+    'UI 必须显示每台云手机的 token 记录时间'
+  );
+  assert.ok(
+    !/画面已进入/.test(appJs),
+    '浏览器画面校验文案必须随浏览器保活一并隐藏'
+  );
+});
+
+testAsync('cloudphone 重进：WS 连上但画面未校验不得记成功', async () => {
+  const now = 20_000_000;
+  const account = {
+    id: 'cp_screen',
+    platform: 'cloudphone',
+    name: '画面校验账号',
+    enabled: true,
+    features: { keepAlive: true },
+    browserStorageState: 'encrypted-state',
+    stats: {
+      cloudphoneKnownPhones: [{ phoneId: 'p1', platformType: '1', lockStatus: 0 }],
+      cloudphoneProbes: {},
+      cloudphoneProbe: { phonesDiscoveredAt: now }
+    }
+  };
+  const client = {
+    process: null,
+    workerRunning: false,
+    workerMode: null,
+    metrics: { sessionState: 'stopped' },
+    startKeepAliveWorker() {
+      this.process = { pid: 1 };
+      this.workerRunning = true;
+      this.workerMode = 'probe';
+      return true;
+    },
+    async waitForWorkerReady() { return { loginRequired: false }; },
+    async listPhonesForProbe() {
+      return { ok: true, message: '', phones: [{ phoneId: 'p1', platformType: '1', lockStatus: 0 }] };
+    },
+    async probePhone() {
+      return {
+        ok: true,
+        screenVerified: false,
+        wsState: 'websocket_active',
+        phoneStatus: 'running',
+        elapsedMs: 10,
+        message: '画面未完全进入（白屏）'
+      };
+    },
+    async stopKeepAliveWorkerAsync() {
+      this.process = null;
+      this.workerRunning = false;
+      this.workerMode = null;
+    }
+  };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => client,
+    taskGate: () => true,
+    appendLog: () => {},
+    saveConfig: () => {},
+    sendNotification: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'hourly' },
+    now: () => now,
+    sleep: async () => {}
+  });
+  coordinator.start();
+  await coordinator.runAccountSweep(account, 'test');
+  const record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.lastOk, false, '画面未校验不得记成功');
+  assert.strictEqual(record.screenVerified, false);
+  assert.ok(record.nextRetryAt > now, '失败必须安排重试');
+});
+
+test('cloudphone probe：账号白名单只灰度指定账号', () => {
+  const config = parseProbeConfig({ CLOUDPHONE_PROBE_ACCOUNT_IDS: 'cp_a, cp_b' });
+  assert.deepStrictEqual(config.probeAccountIds, ['cp_a', 'cp_b']);
+  const accounts = [
+    { id: 'cp_a', platform: 'cloudphone', enabled: true, browserStorageState: 'x' },
+    { id: 'cp_c', platform: 'cloudphone', enabled: true, browserStorageState: 'x' }
+  ];
+  const logs = [];
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => accounts,
+    getClient: () => null,
+    taskGate: () => true,
+    appendLog: (source, message) => logs.push(String(message)),
+    saveConfig: () => {},
+    sendNotification: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'probe', CLOUDPHONE_PROBE_ACCOUNT_IDS: 'cp_a' }
+  });
+  coordinator.start();
+  assert.strictEqual(coordinator.isProbeAccount(accounts[0]), true);
+  assert.strictEqual(coordinator.isProbeAccount(accounts[1]), false);
+  assert.strictEqual(coordinator.getAccountMode(accounts[1]), 'continuous');
+  assert.deepStrictEqual(coordinator._eligibleAccounts().map(account => account.id), ['cp_a']);
+  assert.ok(logs.some(message => /命中 1 个云手机账号/.test(message)), '白名单命中时必须输出启动日志');
+
+  const missedLogs = [];
+  const missedCoordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => accounts,
+    getClient: () => null,
+    taskGate: () => true,
+    appendLog: (source, message) => missedLogs.push(String(message)),
+    saveConfig: () => {},
+    sendNotification: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'probe', CLOUDPHONE_PROBE_ACCOUNT_IDS: 'cp_missing' }
+  });
+  missedCoordinator.start();
+  assert.ok(
+    missedLogs.some(message => /未命中任何云手机账号/.test(message)),
+    '白名单未命中时必须输出明确告警，避免 Docker 上静默退回常驻模式'
+  );
+});
+
+test('cloudphone probe：首次运行先发现列表，不凭空生成到期手机', () => {
+  const config = parseProbeConfig({});
+  const info = computeDuePhones({ knownPhones: [], probes: {}, now: 1000, config, phonesDiscoveredAt: 0 });
+  assert.strictEqual(info.needsDiscovery, true);
+  assert.deepStrictEqual(info.due, []);
+});
+
+test('cloudphone probe：到期计算尊重 interval 与 nextRetryAt，最久未巡检优先', () => {
+  const config = parseProbeConfig({});
+  const now = 10_000_000;
+  const known = [{ phoneId: 'a' }, { phoneId: 'b' }, { phoneId: 'c' }, { phoneId: 'd' }];
+  const probes = {
+    a: { lastProbeAt: now - 7 * 60 * 60 * 1000 },
+    b: { lastProbeAt: now - 60 * 60 * 1000 },
+    c: { nextRetryAt: now + 60_000 },
+    d: { lastProbeAt: now - 9 * 60 * 60 * 1000, nextRetryAt: now + 60_000 }
+  };
+  const info = computeDuePhones({ knownPhones: known, probes, now, config, phonesDiscoveredAt: now });
+  assert.strictEqual(info.needsDiscovery, false);
+  assert.deepStrictEqual(info.due.map(item => item.phoneId), ['a']);
+  const forced = computeDuePhones({ knownPhones: known, probes, now, config, phonesDiscoveredAt: now, forceAll: true });
+  assert.strictEqual(forced.due.length, 4);
+});
+
+test('cloudphone probe：平台列表已缺失的手机不再排期，重新出现后自动恢复', () => {
+  const config = parseProbeConfig({ CLOUDPHONE_LIFECYCLE_MODE: 'hourly' });
+  const now = 10_000_000;
+  const known = [
+    { phoneId: 'alive', platformType: '1' },
+    { phoneId: 'gone', platformType: '1', missingSince: now - 60_000 }
+  ];
+  const probes = {
+    alive: { lastProbeAt: now - 2 * 60 * 60 * 1000 },
+    gone: { lastProbeAt: now - 2 * 60 * 60 * 1000 }
+  };
+  const info = computeDuePhones({ knownPhones: known, probes, now, config, phonesDiscoveredAt: now });
+  assert.deepStrictEqual(info.due.map(item => item.phoneId), ['alive'], '缺失手机不得再排期，避免每轮“平台列表中未找到”');
+  const forcedOne = computeDuePhones({
+    knownPhones: known, probes, now, config, phonesDiscoveredAt: now, forcePhoneId: 'gone'
+  });
+  assert.deepStrictEqual(forcedOne.due.map(item => item.phoneId), ['gone'], '用户点名强制时必须放行一次');
+  assert.strictEqual(
+    computeNextDueAt({ knownPhones: known, probes, now, config }),
+    probes.alive.lastProbeAt + config.intervalMs,
+    '下次到期只能按仍存在的手机计算'
+  );
+  const merged = mergeKnownPhones(known, [{ phoneId: 'alive' }, { phoneId: 'gone' }], now);
+  assert.strictEqual(merged.knownPhones.find(item => item.phoneId === 'gone').missingSince, 0,
+    '手机重新出现在平台列表后必须清空 missingSince 并恢复排期');
+});
+
+testAsync('cloudphone probe：强制目标在失败早退后必须被消费，不得绕过 30 分钟阻断', async () => {
+  let now = 1_000_000;
+  const account = {
+    id: 'cp_force', name: 'force', platform: 'cloudphone', enabled: true,
+    nativeKeepAlive: true, browserStorageState: '{}', features: { keepAlive: true },
+    stats: {
+      cloudphoneKnownPhones: [{ phoneId: 'p1', platformType: '1' }],
+      cloudphoneProbes: {},
+      cloudphoneProbe: {}
+    }
+  };
+  const client = {
+    metrics: { sessionState: '' },
+    process: null,
+    workerRunning: false,
+    startKeepAliveWorker() { this.workerRunning = true; return true; },
+    async stopKeepAliveWorkerAsync() { this.workerRunning = false; },
+    waitForWorkerReady() { return { loginRequired: false }; },
+    async listPhonesForProbe() {
+      return { ok: false, message: '令牌失效，请重新登录', sessionExpired: true };
+    },
+    async probePhone() { throw new Error('列表失败时不得探针'); }
+  };
+  const logs = [];
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => client,
+    taskGate: () => true,
+    appendLog: (source, message) => logs.push(String(message)),
+    saveConfig: () => {},
+    sendNotification: () => {},
+    env: {},
+    now: () => now,
+    sleep: async () => {},
+    bootId: 'boot-force'
+  });
+  coordinator.start();
+  assert.strictEqual(coordinator.triggerNow(account.id), true);
+  await coordinator.runAccountSweep(account, 'manual');
+  assert.strictEqual(coordinator.forceTarget, null, '失败早退后必须清空 forceTarget');
+  assert.ok(account.stats.cloudphoneProbe.blockedUntil > now, '登录失效必须安排 30 分钟阻断');
+  const sweeps = logs.filter(message => message.includes('开始巡检')).length;
+  now += 30000;
+  await coordinator.tick('heartbeat');
+  assert.strictEqual(logs.filter(message => message.includes('开始巡检')).length, sweeps,
+    '阻断期内不得每 30 秒绕过阻断重试');
+});
+
+// ============================================================================
+// 组 · 云手机保活三类失效的根治（2026-11-24）
+//
+// 现场（tcp.40086.cn，14 个云手机账号）：
+//   ① 7 个账号 nToken 为空被 session_expired 阻断，每账号刷 80 条日志；
+//   ② 269 次「原生 API 请求已中止」——复位条件被 `!this.process` 挡住，
+//      原生 prepare 从未下发，手机在平台侧保持关机/离线；
+//   ③ 单台卡死 19 天无人发现（账号级 deadline 20 小时太长）。
+// 约束：修①要长阻断+去重+跳过 Chromium；修②必须无条件复位；修③要 2 小时
+// 设备级告警且绝不自动重启云手机。
+// ============================================================================
+group('cloudphone · 保活失效根治（原生中止 / 登录态 / 设备级告警）');
+
+test('原生探针 stopped 后必须无条件复位，不得再被浏览器 worker 挡住', () => {
+  const src = read('app/cloudphone/web_keepalive_client.js');
+  assert.ok(
+    /if \(driver\.stopped && !this\.stopping\) \{\s*\n\s*driver\.start\(\{ mode: 'probe' \}\);/.test(src),
+    '原生探针必须在 stopped 时无条件复位（只允许 this.stopping 阻止）'
+  );
+  assert.ok(
+    !/driver\.stopped && !this\.process && !this\.stopping/.test(src),
+    '不得再以 this.process 为空作为复位前提（巡检时 process 往往非空，原生链会被永久判死）'
+  );
+});
+
+test('登录态失效：长阻断 + 同原因去重 + 原生已判失效时跳过 Chromium', () => {
+  const src = stripLineComments(read('app/tasks/cloudphone_probe.js'));
+  assert.ok(/SESSION_EXPIRED_BLOCK_MS = 6 \* 60 \* 60 \* 1000/.test(src), '登录态失效必须使用 6 小时长阻断');
+  const blockRefs = (src.match(/SESSION_EXPIRED_BLOCK_MS/g) || []).length;
+  assert.ok(blockRefs >= 4, `三处 session_expired 阻断都必须使用长阻断（实际引用 ${blockRefs} 次）`);
+  assert.ok(!/loginIssue \? 30 \* 60 \* 1000/.test(src), '登录类列表失败不得再退回 30 分钟短阻断');
+  assert.ok(
+    /probe\.blocked === blocked && safeNumber\(probe\.blockedUntil\) > now/.test(src),
+    '同一原因仍在阻断窗口内时必须去重，不重复刷日志/通知'
+  );
+  assert.ok(
+    /if \(nativeKeepAlive && nativeKeepAlive\.sessionExpired === true\)/.test(src),
+    '原生探针已明确登录态失效时，本轮不得再拉起 Chromium'
+  );
+  assert.ok(/cloudphoneSessionExpiredNotifyAt/.test(src), '登录失效通知必须按账号 24 小时去重');
+});
+
+test('设备级持续失败 2 小时必须告警，且绝不自动重启云手机', () => {
+  const src = stripLineComments(read('app/tasks/cloudphone_probe.js'));
+  assert.ok(/STUCK_ALERT_AFTER_MS = 2 \* 60 \* 60 \* 1000/.test(src), '设备级卡死告警阈值为 2 小时');
+  assert.ok(/STUCK_ALERT_REPEAT_MS = 24 \* 60 \* 60 \* 1000/.test(src), '同一设备 24 小时内最多告警一次');
+  assert.ok(/_maybeAlertStuck\(account, phone/.test(src), '失败记录后必须检查设备级卡死告警');
+  assert.ok(/不会自动重启云手机/.test(src), '告警文案必须明确不会自动重启');
+  assert.ok(/stuckCount/.test(src), '账号视图必须下发 stuckCount 供卡片徽章使用');
+  const appJs = read('app/static/app.js');
+  assert.ok(/probeStuck/.test(appJs) && /持续失败需人工/.test(appJs), '云手机卡片必须展示持续失败徽章');
+});
+
+test('探针记录必须保留 failSince / stuckAlertAt（跨重启不清零）', () => {
+  const rec = normalizeProbeRecord('p1', { failSince: 111, stuckAlertAt: 222 });
+  assert.strictEqual(rec.failSince, 111, '连续失败起点必须保留');
+  assert.strictEqual(rec.stuckAlertAt, 222, '最近卡死告警时间必须保留');
+  const fresh = normalizeProbeRecord('p1', {});
+  assert.strictEqual(fresh.failSince, 0, '无失败记录时起点为 0');
+});
+
+testAsync('cloudphone probe：timestamp 失效按 5 分钟短阻断并告警，不要求重新登录', async () => {
+  let now = 2_000_000;
+  const account = {
+    id: 'cp_skew', name: 'skew', platform: 'cloudphone', enabled: true,
+    nativeKeepAlive: true, browserStorageState: '{}', features: { keepAlive: true },
+    stats: {
+      cloudphoneKnownPhones: [{ phoneId: 'p1', platformType: '1' }],
+      cloudphoneProbes: {},
+      cloudphoneProbe: {}
+    }
+  };
+  const client = {
+    metrics: { sessionState: '' },
+    process: null,
+    workerRunning: false,
+    startKeepAliveWorker() { this.workerRunning = true; return true; },
+    async stopKeepAliveWorkerAsync() { this.workerRunning = false; },
+    waitForWorkerReady() { return { loginRequired: false }; },
+    async listPhonesForProbe() {
+      return { ok: false, clockSkew: true, message: 'timestamp已失效', phones: [] };
+    },
+    async probePhone() { throw new Error('列表失败时不得探针'); }
+  };
+  const notifications = [];
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => client,
+    taskGate: () => true,
+    appendLog: () => {},
+    saveConfig: () => {},
+    sendNotification: (target, title, body) => { notifications.push({ title, body }); },
+    env: {},
+    now: () => now,
+    sleep: async () => {},
+    bootId: 'boot-skew'
+  });
+  coordinator.start();
+  await coordinator.runAccountSweep(account, 'manual');
+  const probe = account.stats.cloudphoneProbe;
+  assert.strictEqual(probe.blocked, 'clock_skew', '时钟不同步必须单独标记');
+  assert.ok(probe.blockedUntil > now && probe.blockedUntil <= now + 5 * 60 * 1000,
+    '时钟不同步只能用 5 分钟短阻断，NTP 校时后尽快恢复');
+  assert.strictEqual(notifications.length, 1, '必须发出一次时间不同步告警');
+  assert.ok(/时间不同步|NTP/.test(notifications[0].body), '告警必须提示检查 NTP 校时');
+  assert.ok(!/重新登录/.test(notifications[0].body), '时钟问题不得提示重新登录');
+
+  now += 6 * 60 * 1000;
+  await coordinator.runAccountSweep(account, 'manual');
+  assert.strictEqual(notifications.length, 1, '同一账号 1 小时内不得重复告警');
+  assert.strictEqual(account.stats.cloudphoneProbe.blocked, 'clock_skew');
+  assert.ok(!/重新登录/.test(account.stats.cloudphoneProbe.lastReason || ''));
+});
+
+test('cloudphone 保活修复：120 秒启动窗口、进度 1 快速重试、验证码成功码兼容', () => {
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  assert.ok(/readyTimeoutMs:\s*120000/.test(clientSource), '原生保活必须给平台 120 秒启动窗口');
+  const nativeSource = read('app/cloudphone/native_client.js');
+  assert.ok(/readyProgress === '1' \? 30000 : 60000/.test(nativeSource), '进度 1（prepare 被忽略）必须 30 秒快速重试');
+  const pySource = read('app/cloudphone/web_keepalive.py');
+  assert.ok(/"0000", "0", "200", "ok", "success"/.test(pySource), '验证码发送必须兼容站点多种成功码');
+  assert.ok(/message_value\.upper\(\) == "OK"/.test(pySource), 'status 缺失且 errMsg=OK 也必须视为成功');
+});
+
+test('cloudphone probe：列表合并保留暂缺手机并标记 missingSince', () => {
+  const now = 5_000;
+  const existing = [
+    { phoneId: 'a', platformType: '1', lockStatus: 1, firstSeenAt: 1, lastSeenAt: 1 },
+    { phoneId: 'b', firstSeenAt: 1, lastSeenAt: 1 }
+  ];
+  const merged = mergeKnownPhones(existing, [
+    { phoneId: 'a', phoneName: 'A', lockStatus: 1 },
+    {
+      phoneId: 'c',
+      phoneName: 'C',
+      lockStatus: 0,
+      specification: { name: '专业版' },
+      setMeal: { title: '旗舰版' },
+      attributes: [{ value: '4核' }],
+      startTime: '2026-10-01 00:00:00',
+      endTime: '2026-12-01 00:00:00',
+      orderType: 'TRY'
+    }
+  ], now);
+  assert.strictEqual(merged.knownPhones.length, 3);
+  assert.strictEqual(merged.added.length, 1);
+  assert.strictEqual(merged.removed.length, 1);
+  assert.strictEqual(merged.knownPhones.find(item => item.phoneId === 'a').lockStatus, '1');
+  const mergedC = merged.knownPhones.find(item => item.phoneId === 'c');
+  assert.strictEqual(mergedC.lockStatus, '0');
+  assert.strictEqual(mergedC.specification.name, '专业版', '已知列表必须持久化型号');
+  assert.strictEqual(mergedC.setMeal.title, '旗舰版', '已知列表必须持久化套餐');
+  assert.strictEqual(mergedC.endTime, '2026-12-01 00:00:00');
+  assert.strictEqual(mergedC.orderType, 'TRY');
+  assert.strictEqual(merged.knownPhones.find(item => item.phoneId === 'b').missingSince, now);
+  const restored = mergeKnownPhones(merged.knownPhones, [{ phoneId: 'a' }, { phoneId: 'b' }, { phoneId: 'c' }], now + 1);
+  assert.strictEqual(restored.knownPhones.find(item => item.phoneId === 'b').missingSince, 0);
+  const keptC = restored.knownPhones.find(item => item.phoneId === 'c');
+  assert.strictEqual(keptC.specification.name, '专业版', '平台漏返回字段时必须保留上次型号');
+  assert.strictEqual(keptC.setMeal.title, '旗舰版', '平台漏返回字段时必须保留上次套餐');
+});
+
+test('cloudphone probe：失败退避 30/60/120/240 分钟，封顶 4 小时', () => {
+  const config = parseProbeConfig({});
+  assert.strictEqual(nextRetryDelayMs(1, config), 30 * 60 * 1000);
+  assert.strictEqual(nextRetryDelayMs(2, config), 60 * 60 * 1000);
+  assert.strictEqual(nextRetryDelayMs(3, config), 120 * 60 * 1000);
+  assert.strictEqual(nextRetryDelayMs(4, config), 240 * 60 * 1000);
+  assert.strictEqual(nextRetryDelayMs(10, config), config.maxRetryMs);
+});
+
+test('cloudphone probe：日志脱敏去掉 token 与 URL 查询串', () => {
+  const out = sanitizeProbeText(
+    'POST https://cloud.139.com/#/instance?phoneId=x&token=SECRET nToken=ABC storageState={"a":1} 失败',
+    200
+  );
+  assert.ok(!out.includes('SECRET'), '不得泄露 URL 中的 token');
+  assert.ok(!out.includes('ABC'), '不得泄露 nToken');
+  assert.ok(out.length <= 200, '脱敏结果必须截断');
+  assert.ok(/\[redacted\]/.test(out), '敏感字段必须显式标记为 redacted');
+});
+
+test('cloudphone probe：bootId 变化清理 running 状态', () => {
+  const account = { stats: { cloudphoneProbe: { running: true, bootId: 'old' } } };
+  assert.strictEqual(reconcileProbeState(account, { now: 1, bootId: 'new' }), true);
+  assert.strictEqual(account.stats.cloudphoneProbe.running, false);
+  assert.strictEqual(account.stats.cloudphoneProbe.bootId, 'new');
+  assert.strictEqual(reconcileProbeState(account, { now: 2, bootId: 'new' }), false);
+});
+
+test('cloudphone probe：probe 模式禁止自动重启', () => {
+  assert.strictEqual(shouldAutoRestart({
+    wasStopping: false,
+    wasInteractive: false,
+    code: 1,
+    keepAliveWanted: true,
+    hasSavedSession: true,
+    probeMode: true
+  }), false);
+  assert.strictEqual(shouldAutoRestart({
+    wasStopping: false,
+    wasInteractive: false,
+    code: 1,
+    keepAliveWanted: true,
+    hasSavedSession: true
+  }), true);
+});
+
+test('cloudphone probe：服务端 / 调度器 / 侧车 / UI 接线完整', () => {
+  const server = read('server.js');
+  const scheduler = read('app/tasks/scheduler.js');
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const appJs = read('app/static/app.js');
+
+  // 【2026-10-29】hourly 为显式 opt-in：以下路径在 hourly 账号上生效，其余账号仍走 continuous。
+  assert.ok(/CLOUDPHONE_LIFECYCLE_MODE/.test(server), 'server 必须支持生命周期配置（见组 36）');
+  assert.ok(/CLOUDPHONE_PROBE_ACCOUNT_IDS/.test(server) && /isCloudphoneProbeAccount/.test(server), 'server 必须支持 hourly 灰度白名单（见组 36）');
+  assert.ok(/cloudphone[\\\/]+probe/.test(server) && /cloudphone[\\\/]+viewer[\\\/]+start/.test(server), 'server 必须提供重进与 viewer lease API');
+  assert.ok(/runCloudphonePower/.test(server), 'hourly 账号的电源操作必须走协调器');
+  assert.ok(/probeCoordinator/.test(scheduler) && /probeTick/.test(scheduler), 'TaskScheduler 必须驱动重进协调器（见组 36）');
+  assert.ok(/probePhone\(/.test(clientSource) && /stopKeepAliveWorkerAsync/.test(clientSource) && /_killProcessTree/.test(clientSource), '客户端必须支持单台巡检、等待退出与进程组回收');
+  assert.ok(/'probe_result'/.test(clientSource) && /worker_ready/.test(clientSource), '客户端必须处理巡检事件');
+  assert.ok(/probe_one/.test(worker) && /worker_ready/.test(worker) && /list_all_phones/.test(worker), 'Python 侧车必须支持单台巡检、就绪事件与分页列表');
+  assert.ok(!/emit_event\("error",\s*"/.test(worker), '不得保留 emit_event 位置参数 bug');
+  assert.ok(/triggerCloudphoneProbe/.test(appJs) && /定时重进/.test(appJs) && /立即重进/.test(appJs), 'UI 必须提供定时重进的进度与手动触发入口');
+  assert.ok(
+    /changeCloudphoneReentryInterval/.test(appJs) && /reentryIntervalSec/.test(appJs),
+    'UI 必须提供账号级重进间隔设置入口'
+  );
+  assert.ok(
+    /<option value="180"/.test(appJs),
+    'native 模式必须提供 3 分钟（180 秒）间隔选项'
+  );
+  assert.ok(
+    /body\.reentryIntervalSec !== undefined/.test(server) && /refreshAccountSchedule/.test(server),
+    '服务端必须持久化账号级重进间隔，并立即重算下次重进时间'
+  );
+});
+
+testAsync('cloudphone probe：45 台分批巡检且全局只有一个 worker', async () => {
+  const now = 20_000_000;
+  const phones = Array.from({ length: 45 }, (_, index) => ({
+    phoneId: `p${index}`,
+    platformType: '1',
+    phoneName: `云机-${index}`
+  }));
+  const account = {
+    id: 'probe-account',
+    platform: 'cloudphone',
+    name: '巡检账号',
+    enabled: true,
+    features: { keepAlive: true },
+    browserStorageState: 'encrypted-state',
+    stats: {
+      cloudphoneKnownPhones: phones.map(item => ({ ...item, firstSeenAt: now, lastSeenAt: now, missingSince: 0 })),
+      cloudphoneProbes: {},
+      cloudphoneProbe: { phonesDiscoveredAt: now }
+    }
+  };
+  let active = 0;
+  let maxActive = 0;
+  const events = [];
+  const client = {
+    process: null,
+    workerRunning: false,
+    workerMode: null,
+    metrics: { sessionState: 'stopped' },
+    startKeepAliveWorker({ mode = 'keepalive' } = {}) {
+      if (active > 0) throw new Error('overlapping worker');
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      this.process = { pid: 1 };
+      this.workerRunning = true;
+      this.workerMode = mode;
+      events.push('start');
+      return true;
+    },
+    async waitForWorkerReady() {
+      events.push('ready');
+      return { loginRequired: false, hasStorageState: true };
+    },
+    async listPhonesForProbe() {
+      events.push('list');
+      return { ok: true, message: '', phones };
+    },
+    async probePhone(phoneId) {
+      events.push(`probe:${phoneId}`);
+      return {
+        ok: true,
+        screenVerified: true,
+        wsState: 'websocket_active',
+        phoneStatus: 'running',
+        elapsedMs: 50
+      };
+    },
+    async stopKeepAliveWorkerAsync() {
+      events.push('stop');
+      active = 0;
+      this.process = null;
+      this.workerRunning = false;
+      this.workerMode = null;
+      events.push('exit');
+    },
+    async selectPhone() { return { ok: true }; },
+    async sendPowerAction() { return { ok: true }; }
+  };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => client,
+    taskGate: () => true,
+    appendLog: () => {},
+    saveConfig: () => {},
+    sendNotification: () => {},
+    isBusy: () => false,
+    env: {
+      CLOUDPHONE_LIFECYCLE_MODE: 'probe',
+      CLOUDPHONE_PROBE_BATCH_SIZE: '5',
+      CLOUDPHONE_PROBE_GAP_MS_MIN: '0',
+      CLOUDPHONE_PROBE_GAP_MS_MAX: '0',
+      CLOUDPHONE_PROBE_LIST_RETRY_DELAY_MS: '0'
+    },
+    now: () => now,
+    sleep: async () => {}
+  });
+  coordinator.start();
+  await coordinator.runAccountSweep(account, 'test');
+  assert.strictEqual(maxActive, 1, '同一时刻只能有一个 worker');
+  assert.strictEqual(Object.keys(account.stats.cloudphoneProbes).length, 45, '45 台都必须记录巡检结果');
+  const starts = events.filter(item => item === 'start');
+  assert.strictEqual(starts.length, 9, '45 台 / 每批 5 台 = 9 次 worker 启动');
+  for (let index = 1; index < events.length; index++) {
+    if (events[index] === 'start') {
+      assert.strictEqual(events[index - 1], 'exit', '下一次 start 必须发生在上一轮 exit 之后');
+    }
+  }
+  assert.strictEqual(events.filter(item => item === 'probe:p0').length, 1, '已成功的手机不得在同一轮重复巡检');
+});
+
+testAsync('cloudphone probe：ProbeMutex 串行交接', async () => {
+  const mutex = new ProbeMutex();
+  const releaseFirst = await mutex.acquire({ kind: 'probe', timeoutMs: 1000 });
+  let secondAcquired = false;
+  let releaseSecond = null;
+  const waiting = mutex.acquire({ kind: 'viewer', timeoutMs: 1000 }).then(release => {
+    secondAcquired = true;
+    releaseSecond = release;
+  });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.strictEqual(secondAcquired, false, '锁被占用时第二个 acquire 必须等待');
+  releaseFirst();
+  await waiting;
+  assert.strictEqual(secondAcquired, true, 'release 后必须把锁交给下一个等待者');
+  releaseSecond();
+  assert.strictEqual(mutex.isHeld(), false);
+});
+
+testAsync('cloudphone probe：暂停引用计数与 TTL', async () => {
+  let clock = 1000;
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [],
+    getClient: () => null,
+    taskGate: () => true,
+    appendLog: () => {},
+    saveConfig: () => {},
+    sendNotification: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'probe' },
+    now: () => clock,
+    sleep: async () => {}
+  });
+  await coordinator.pause('viewer:a:s1', { ttlMs: 1000 });
+  assert.strictEqual(coordinator.isPaused(), true);
+  clock += 1001;
+  assert.strictEqual(coordinator.isPaused(), false, 'pause TTL 到期后必须自动恢复');
+});
+
+testAsync('cloudphone probe：手动电源 power_on 只写 lastAttemptAt 并安排确认', async () => {
+  const now = 30_000_000;
+  const account = {
+    id: 'power-account',
+    platform: 'cloudphone',
+    name: '电源账号',
+    enabled: true,
+    features: { keepAlive: true },
+    browserStorageState: 'encrypted-state',
+    stats: { cloudphoneProbes: {} }
+  };
+  let powerCalls = 0;
+  const client = {
+    process: null,
+    workerRunning: false,
+    workerMode: null,
+    metrics: { sessionState: 'stopped' },
+    startKeepAliveWorker() {
+      this.process = { pid: 2 };
+      this.workerRunning = true;
+      this.workerMode = 'action';
+      return true;
+    },
+    async waitForWorkerReady() { return { loginRequired: false }; },
+    async sendPowerAction(action) {
+      powerCalls++;
+      assert.strictEqual(action, 'power_on');
+      return { ok: true, message: 'accepted' };
+    },
+    async stopKeepAliveWorkerAsync() {
+      this.process = null;
+      this.workerRunning = false;
+      this.workerMode = null;
+    }
+  };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => client,
+    taskGate: () => true,
+    appendLog: () => {},
+    saveConfig: () => {},
+    sendNotification: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'probe' },
+    now: () => now,
+    sleep: async () => {}
+  });
+  const result = await coordinator.runPower(account.id, 'power_on', 'p1', '1');
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(powerCalls, 1);
+  const record = account.stats.cloudphoneProbes.p1;
+  assert.ok(record.lastAttemptAt === now, '电源受理必须记录 lastAttemptAt');
+  assert.ok(!record.lastProbeAt, '电源受理不能直接记成功');
+  assert.ok(record.nextRetryAt > now, '必须安排后续巡检确认');
+});
+
+// ============================================================================
+// 组 35 · 移动云手机独立配额 + 云手机卡片按钮收敛（2026-10-22 用户要求）
+// ----------------------------------------------------------------------------
+// 用户要求：
+//   1) 超级管理员可以单独修改"移动云手机"的添加上限（配额），与云电脑配额互不影响；
+//   2) 云手机页面不再显示账号级保活 / 自动化任务两个开关。
+// 契约：
+//   user.maxCloudphoneQuota 独立落库；云手机新增只按该配额校验；
+//   云电脑配额只统计非 cloudphone 账号；管理员用户管理表可分别修改两项配额。
+// ============================================================================
+test('行为：移动云手机配额独立于云电脑配额（用户列表/默认注册/单独更新）', () => {
+  const { AuthManager, hashPassword } = require(path.join(ROOT, 'app/auth_manager.js'));
+  let saved = 0;
+  const cfg = {
+    config: {
+      users: [
+        { id: 'u_admin', username: 'admin', passwordHash: hashPassword('admin123'), role: 'admin', maxQuota: 999 },
+        { id: 'u1', username: 'alice', passwordHash: hashPassword('alice123'), role: 'user', maxQuota: 2, maxCloudphoneQuota: 1 }
+      ],
+      settings: { allowRegistration: true, defaultQuota: 3, defaultCloudphoneQuota: 4 },
+      accounts: [
+        { id: 'ct1', ownerId: 'u1', platform: 'ctyun' },
+        { id: 'yd1', ownerId: 'u1', platform: 'ydpc' },
+        { id: 'cp1', ownerId: 'u1', platform: 'cloudphone' }
+      ]
+    },
+    saveConfig: () => { saved++; }
+  };
+  const am = new AuthManager(cfg);
+  const alice = am.getUsers().find(u => u.id === 'u1');
+  assert.strictEqual(alice.accountsCount, 2, '云电脑计数必须排除云手机账号');
+  assert.strictEqual(alice.cloudphoneCount, 1, '云手机计数必须单独返回');
+  assert.strictEqual(alice.maxCloudphoneQuota, 1, '云手机配额必须单独返回');
+
+  assert.strictEqual(am.updateUserCloudphoneQuota('u1', 6), true);
+  assert.strictEqual(am.getUserById('u1').maxCloudphoneQuota, 6, '管理员必须能单独修改云手机配额');
+  assert.strictEqual(am.getUserById('u1').maxQuota, 2, '修改云手机配额不得改动云电脑配额');
+  assert.ok(saved >= 1, '修改配额必须持久化');
+
+  const reg = am.register('bob1', 'bob12345');
+  assert.ok(reg.success, '开放注册时必须能注册');
+  // 【2026-10-30 用户拍板】注册用户固定为普通用户 + 三项配额 0，不再沿用设置里的默认配额。
+  assert.strictEqual(reg.user.maxQuota, 0, '新用户云电脑配额必须固定为 0');
+  assert.strictEqual(reg.user.maxCloudphoneQuota, 0, '新用户云手机配额必须固定为 0');
+});
+
+// ============================================================================
+// 组 36 · 咪咕云电脑独立配额（2026-10-27 用户要求）
+// ----------------------------------------------------------------------------
+// 用户要求：咪咕云电脑配额单独控制，用户注册时默认为 0。
+// 契约：user.maxMiguQuota 独立落库；咪咕新增只按该配额校验；
+//       云电脑配额与云手机配额都不统计咪咕账号；管理端可单独修改。
+// ============================================================================
+test('行为：咪咕云电脑配额独立于云电脑/云手机配额（列表/默认注册/单独更新）', () => {
+  const { AuthManager, hashPassword } = require(path.join(ROOT, 'app/auth_manager.js'));
+  let saved = 0;
+  const cfg = {
+    config: {
+      users: [
+        { id: 'u_admin', username: 'admin', passwordHash: hashPassword('admin123'), role: 'admin', maxQuota: 999, maxCloudphoneQuota: 999 },
+        { id: 'u1', username: 'alice', passwordHash: hashPassword('alice123'), role: 'user', maxQuota: 2, maxCloudphoneQuota: 1, maxMiguQuota: 0 }
+      ],
+      settings: { allowRegistration: true, defaultQuota: 3, defaultCloudphoneQuota: 4, defaultMiguQuota: 0 },
+      accounts: [
+        { id: 'ct1', ownerId: 'u1', platform: 'ctyun' },
+        { id: 'cp1', ownerId: 'u1', platform: 'cloudphone' },
+        { id: 'mg1', ownerId: 'u1', platform: 'migu' }
+      ]
+    },
+    saveConfig: () => { saved++; }
+  };
+  const am = new AuthManager(cfg);
+  const alice = am.getUsers().find(u => u.id === 'u1');
+  assert.strictEqual(alice.accountsCount, 1, '云电脑计数必须排除云手机与咪咕账号');
+  assert.strictEqual(alice.miguCount, 1, '咪咕计数必须单独返回');
+  assert.strictEqual(alice.maxMiguQuota, 0, '咪咕配额必须单独返回且默认 0');
+
+  assert.strictEqual(am.updateUserMiguQuota('u1', 2), true);
+  assert.strictEqual(am.getUserById('u1').maxMiguQuota, 2, '管理员必须能单独修改咪咕配额');
+  assert.strictEqual(am.getUserById('u1').maxQuota, 2, '修改咪咕配额不得改动云电脑配额');
+  assert.strictEqual(am.getUserById('u1').maxCloudphoneQuota, 1, '修改咪咕配额不得改动云手机配额');
+  assert.ok(saved >= 1, '修改配额必须持久化');
+
+  const reg = am.register('carol1', 'carol12345');
+  assert.ok(reg.success, '开放注册时必须能注册');
+  assert.strictEqual(reg.user.maxMiguQuota, 0, '新用户咪咕配额默认必须为 0');
+  // 【2026-10-30 用户拍板】注册用户固定三项配额 0。
+  assert.strictEqual(reg.user.maxQuota, 0, '新用户云电脑配额必须固定为 0');
+});
+
+test('静态：咪咕配额全链路（新增拦截 + 云电脑计数排除 + 管理端三配额）', () => {
+  const serverJs = stripLineComments(read('server.js'));
+  const authJs = read('app/auth_manager.js');
+  const appJs = read('app/static/app.js');
+  const html = read('app/static/index.html');
+
+  // ① 咪咕新增只按 maxMiguQuota 校验，且对所有角色生效
+  const addStart = serverJs.indexOf("pathname === '/api/accounts/migu/add'");
+  const addEnd = serverJs.indexOf('const body = await parseJsonBody(req);', addStart);
+  const addQuota = addStart >= 0 && addEnd > addStart ? serverJs.slice(addStart, addEnd) : '';
+  assert.ok(addQuota, '必须能定位咪咕新增配额校验代码');
+  assert.ok(/a\.platform === 'migu'\)\.length/.test(addQuota), '咪咕配额必须只统计 migu 账号');
+  assert.ok(/currentUser\.maxMiguQuota/.test(addQuota), '咪咕新增必须按 maxMiguQuota 校验');
+  assert.ok(!/currentUser\.role !== 'admin'/.test(addQuota), '咪咕配额不得对超级管理员豁免');
+
+  // ② 云电脑配额不得统计咪咕账号
+  const desktopChecks = serverJs.match(/a\.platform !== 'cloudphone' && a\.platform !== 'migu'/g) || [];
+  assert.ok(desktopChecks.length >= 4, `云电脑配额必须同时排除云手机与咪咕（实际 ${desktopChecks.length} 处）`);
+
+  // ③ 管理员独立端点和导入校验
+  assert.ok(
+    /pathname\.endsWith\('\/migu-quota'\)/.test(serverJs) &&
+      /authManager\.updateUserMiguQuota\(userId, body\.maxMiguQuota\)/.test(serverJs),
+    '必须有独立的管理员咪咕配额更新端点'
+  );
+  assert.ok(/ownedMigu \+ importedMigu > miguQuota/.test(serverJs), '导入配置必须单独校验咪咕配额');
+  assert.ok(/defaultMiguQuota: 0/.test(serverJs), '默认设置必须包含咪咕配额 0');
+
+  // ④ AuthManager
+  assert.ok(/maxMiguQuota: u\.maxMiguQuota \|\| 0/.test(authJs), '用户列表必须返回咪咕配额');
+  assert.ok(/miguCount/.test(authJs), '用户列表必须返回咪咕已添加数量');
+  assert.ok(/updateUserMiguQuota\(userId, maxMiguQuota\)/.test(authJs), '必须有独立的咪咕配额更新方法');
+
+  // ⑤ 管理端 UI
+  // 【2026-10-30】注册配额固定为 0，设置页不再提供默认配额开关。
+  assert.ok(!/id="set-default-migu-quota"/.test(html), '设置页不应再提供默认咪咕配额（注册固定 0）');
+  assert.ok(/migu-quota-input-\$\{u\.id\}/.test(appJs), '用户管理表必须提供咪咕配额输入框');
+  assert.ok(/async function saveUserMiguQuota\(/.test(appJs), '用户管理表必须有保存咪咕配额的方法');
+});
+
+test('静态：云手机配额与按钮收敛全链路（服务端分流 + 管理端双配额 + 卡片无账号级开关）', () => {
+  const serverJs = stripLineComments(read('server.js'));
+  const authJs = read('app/auth_manager.js');
+  const appJs = read('app/static/app.js');
+  const html = read('app/static/index.html');
+
+  // ① 服务端：云手机新增只按 maxCloudphoneQuota 校验，且不再占用云电脑配额
+  assert.ok(
+    /appConfig\.accounts\.filter\(a => a\.ownerId === currentOwnerId && a\.platform === 'cloudphone'\)\.length[\s\S]{0,220}currentUser\.maxCloudphoneQuota/.test(serverJs),
+    '云手机新增必须按独立配额 maxCloudphoneQuota 校验'
+  );
+  // 【2026-10-22 修订】云手机配额对超级管理员同样生效（配额 0 时必须拦住，包括 admin 自己）
+  const cpAddStart = serverJs.indexOf("pathname === '/api/accounts/cloudphone/add'");
+  const cpAddEnd = serverJs.indexOf('const newAccount = {', cpAddStart);
+  const cpAddQuota = cpAddStart >= 0 && cpAddEnd > cpAddStart ? serverJs.slice(cpAddStart, cpAddEnd) : '';
+  assert.ok(cpAddQuota, '必须能定位云手机新增配额校验代码');
+  assert.ok(!/currentUser\.role !== 'admin'/.test(cpAddQuota), '云手机新增配额不得再对超级管理员豁免');
+  assert.ok(/if \(currentUser\) \{/.test(cpAddQuota), '云手机新增配额必须对所有已登录用户校验');
+  // 2026-10-27：云电脑配额同时排除云手机与咪咕账号。
+  const desktopQuotaChecks = serverJs.match(/appConfig\.accounts\.filter\(a => a\.ownerId === currentOwnerId && a\.platform !== 'cloudphone' && a\.platform !== 'migu'\)\.length/g) || [];
+  assert.ok(
+    desktopQuotaChecks.length >= 4,
+    `移动爱家/移动公众/天翼云等新增入口的云电脑配额必须排除云手机与咪咕（实际 ${desktopQuotaChecks.length} 处）`
+  );
+  assert.ok(
+    /pathname\.endsWith\('\/cloudphone-quota'\)/.test(serverJs) &&
+      /authManager\.updateUserCloudphoneQuota\(userId, body\.maxCloudphoneQuota\)/.test(serverJs),
+    '必须有独立的管理员云手机配额更新端点'
+  );
+  // 导入也必须分别校验两项配额
+  assert.ok(
+    /ownedCloudphones \+ importedCloudphones > cloudphoneQuota/.test(serverJs),
+    '导入配置必须单独校验云手机配额'
+  );
+  assert.ok(
+    /currentUser\.role !== 'admin' && ownedDesktops \+ importedDesktops > desktopQuota/.test(serverJs),
+    '导入时云手机配额不得对超级管理员豁免；管理员豁免只能作用于云电脑配额'
+  );
+
+  // ② AuthManager：用户列表与更新方法
+  assert.ok(/maxCloudphoneQuota: u\.maxCloudphoneQuota \|\| 0/.test(authJs), '用户列表必须返回云手机配额');
+  assert.ok(/cloudphoneCount/.test(authJs), '用户列表必须返回云手机已添加数量');
+  assert.ok(/updateUserCloudphoneQuota\(userId, maxCloudphoneQuota\)/.test(authJs), '必须有独立的云手机配额更新方法');
+
+  // ③ 管理端 UI：双配额列 + 保存函数
+  assert.ok(!/id="set-default-cloudphone-quota"/.test(html), '设置页不应再提供默认云手机配额（注册固定 0）');
+  assert.ok(/cloudphone-quota-input-\$\{u\.id\}/.test(appJs), '用户管理表必须提供云手机配额输入框');
+  assert.ok(/async function saveUserCloudphoneQuota\(/.test(appJs), '用户管理表必须有保存云手机配额的方法');
+
+  // 用户名搜索：输入框 + 前端过滤（不重复请求后端）
+  assert.ok(/id="admin-users-search"/.test(html), '用户管理页必须提供用户名搜索框');
+  assert.ok(/oninput="filterAdminUsers\(\)"/.test(html), '搜索框输入时必须触发过滤');
+  assert.ok(
+    /function adminUserMatchesKeyword\(user, keyword\)/.test(appJs) &&
+      /\.toLowerCase\(\)\.includes\(keyword\)/.test(appJs),
+    '用户名匹配必须不区分大小写并按包含关系过滤'
+  );
+  assert.ok(
+    /adminUsersCache\.filter\(u =>\s*adminUserMatchesKeyword\(u, keyword\) && adminUserMatchesLevel\(u, levelFilter\)\s*\)/.test(appJs),
+    '搜索与会员筛选必须基于已加载用户列表做前端过滤'
+  );
+
+  // 会员等级筛选：VIP / SVIP / 无会员
+  assert.ok(
+    /id="admin-users-level-filter"/.test(html) &&
+      /<option value="vip">VIP<\/option>/.test(html) &&
+      /<option value="svip">SVIP<\/option>/.test(html) &&
+      /<option value="none">无会员<\/option>/.test(html),
+    '用户管理页必须提供 VIP / SVIP / 无会员 三档筛选下拉'
+  );
+  assert.ok(
+    /onchange="filterAdminUsers\(\)"/.test(html),
+    '切换会员筛选时必须触发过滤'
+  );
+  assert.ok(
+    /function adminUserMatchesLevel\(user, level\)/.test(appJs) &&
+      /m\.effectiveLevel \|\|/.test(appJs),
+    '会员筛选必须按当前生效等级（effectiveLevel）匹配，过期归入无会员'
+  );
+
+  // ④ 云手机卡片：账号级保活 / 自动化任务开关必须删除
+  const cpStart = appJs.indexOf("if (acc.platform === 'cloudphone') {");
+  const cpEnd = appJs.indexOf('if (isEcloud) {', cpStart);
+  assert.ok(cpStart >= 0 && cpEnd > cpStart, '必须能定位云手机卡片渲染分支');
+  const cpCard = appJs.slice(cpStart, cpEnd);
+  assert.ok(!/onchange="toggleFeature\(/.test(cpCard), '云手机卡片不得再渲染账号级保活/自动化任务开关');
+  assert.ok(!/账号级保活/.test(cpCard), '云手机卡片不得再显示「账号级保活」文字');
+  assert.ok(!/自动化任务/.test(cpCard), '云手机卡片不得再显示「自动化任务」文字');
+});
+
+// ============================================================================
+// 组 36 · hourly 每小时重进是显式 opt-in（2026-10-29 用户要求）
+// ----------------------------------------------------------------------------
+// 用户要求：移动云手机 24 小时未拉起会被平台关机；需要每台云手机按自己的
+// 上次重进时间独立计时、每小时后台重进一次，查看画面时才临时调取。
+// 契约：只有显式 CLOUDPHONE_LIFECYCLE_MODE=hourly 才启用；旧部署残留的
+//       probe 值必须继续归一为 continuous，避免意外激活。
+// ============================================================================
+test('静态：hourly 每小时重进是显式 opt-in，旧 probe 配置不得意外激活', () => {
+  const serverJs = stripLineComments(read('server.js'));
+  const schedulerJs = stripLineComments(read('app/tasks/scheduler.js'));
+  const compose = read('docker-compose.yml');
+
+  assert.ok(
+    /process\.env\.CLOUDPHONE_LIFECYCLE_MODE/.test(serverJs),
+    '服务端必须读取显式生命周期配置'
+  );
+  assert.ok(
+    /CLOUDPHONE_HOURLY_MODE = CLOUDPHONE_LIFECYCLE_MODE === 'hourly'/.test(serverJs),
+    '只有显式 hourly 才能启用定时重进'
+  );
+  assert.ok(
+    /function isCloudphoneProbeAccount\(account\) \{[\s\S]{0,400}account\.nativeKeepAlive === true\) return true;[\s\S]{0,200}if \(!CLOUDPHONE_HOURLY_MODE\) return false;/.test(serverJs),
+    '只有显式 hourly 或账号级 nativeKeepAlive 才启用协调器调度'
+  );
+  assert.ok(
+    /process\.env\.CLOUDPHONE_PROBE_ACCOUNT_IDS/.test(serverJs),
+    '服务端必须支持灰度白名单'
+  );
+  assert.ok(
+    /requestedLifecycle === 'hourly' \? 'hourly' : 'continuous'/.test(schedulerJs),
+    'TaskScheduler 必须把旧 probe 值归一为 continuous，只放行 hourly'
+  );
+  assert.ok(/CLOUDPHONE_LIFECYCLE_MODE=hourly/.test(compose), '灰度期部署必须显式启用 hourly');
+  const probeLine = (compose.split('\n').find(l => /^\s*-\s*CLOUDPHONE_PROBE_ACCOUNT_IDS=/.test(l)) || '').trim();
+  const probeIds = (probeLine.split('=')[1] || '').split(',').filter(Boolean);
+  assert.ok(probeIds.length > 0 && probeIds.every(id => /^cp_[a-z0-9]+$/.test(id)),
+    '灰度白名单必须为显式账号 ID 列表（其余账号保持 continuous）');
+  assert.ok(probeIds.length <= 3, '白名单只允许浏览器型账号（当前 3 个），不得把原生账号也纳入');
+});
+
+// ============================================================================
+// 组 37 · 超级管理员完整数据备份/还原（2026-10-22 用户要求）
+// ----------------------------------------------------------------------------
+// 用户要求：在“配置导出与备份还原”页，超级管理员可导出 data 下所有天翼云账号、
+// 分辨率、自动兑换与系统设置的完整 JSON；并可恢复所有数据文件；日志不参与。
+// 契约：备份包含 users/settings/accounts/devices 的完整字段；恢复保留 ownerId；
+//       导出/恢复均不触碰 logs；登录会话不参与备份。
+// ============================================================================
+test('静态：超级管理员完整数据备份/还原（完整字段、保留归属、不含日志）', () => {
+  const serverJs = stripLineComments(read('server.js'));
+  const appJs = read('app/static/app.js');
+  const html = read('app/static/index.html');
+
+  assert.ok(/pathname === '\/api\/admin\/backup\/export'/.test(serverJs), '必须有完整备份导出接口');
+  assert.ok(/pathname === '\/api\/admin\/backup\/restore'/.test(serverJs), '必须有完整备份恢复接口');
+  assert.ok(/FULL_BACKUP_FORMAT = 'ctyun-dashboard-full-backup'/.test(serverJs), '完整备份必须有独立格式标识');
+  assert.ok(
+    /pathname === '\/api\/admin\/backup\/export'[\s\S]{0,500}session\.role !== 'admin'/.test(serverJs) &&
+      /pathname === '\/api\/admin\/backup\/restore'[\s\S]{0,500}session\.role !== 'admin'/.test(serverJs),
+    '完整备份导出/恢复都必须仅限超级管理员'
+  );
+
+  const exportStart = serverJs.indexOf("pathname === '/api/admin/backup/export'");
+  const restoreStart = serverJs.indexOf("pathname === '/api/admin/backup/restore'", exportStart);
+  const exportEnd = restoreStart;
+  const restoreEnd = serverJs.indexOf("pathname === '/api/config/export'", restoreStart);
+  assert.ok(exportStart >= 0 && restoreStart > exportStart && restoreEnd > restoreStart, '必须能定位完整备份两个路由');
+  const exportBlock = serverJs.slice(exportStart, exportEnd);
+  const restoreBlock = serverJs.slice(restoreStart, restoreEnd);
+
+  // 导出：完整对象直接落盘，不做标准化裁剪；显式排除日志与会话
+  assert.ok(/settings: appConfig\.settings \|\| \{\}/.test(exportBlock), '备份必须包含系统设置');
+  assert.ok(/users: appConfig\.users \|\| \[\]/.test(exportBlock), '备份必须包含全部用户');
+  assert.ok(/accounts: appConfig\.accounts \|\| \[\]/.test(exportBlock), '备份必须包含全部账号的完整字段（含分辨率/自动兑换）');
+  assert.ok(/devices: collectDeviceFilesForBackup\(\)/.test(exportBlock), '备份必须包含设备数据文件');
+  assert.ok(/excluded: \['logs', 'auth_sessions'\]/.test(exportBlock), '必须显式声明日志与登录会话不参与备份');
+  assert.ok(!/LOG_DIR/.test(exportBlock), '完整备份不得读取日志目录');
+
+  // 恢复：覆盖用户/账号/设置/设备，保留 ownerId，绝不写日志
+  assert.ok(/appConfig\.users = backupUsers/.test(restoreBlock), '恢复必须覆盖用户列表');
+  assert.ok(/appConfig\.accounts = backupAccounts/.test(restoreBlock), '恢复必须覆盖账号列表');
+  assert.ok(/appConfig\.settings = \{ \.\.\.getDefaultConfig\(\)\.settings, \.\.\.body\.settings \}/.test(restoreBlock), '恢复必须覆盖系统设置');
+  assert.ok(/account\.ownerId = session\.userId/.test(restoreBlock), '缺失归属的账号必须回落到当前管理员，保留原有 ownerId');
+  assert.ok(/restoreDeviceFilesFromBackup\(body\.devices\)/.test(restoreBlock), '恢复必须还原设备数据文件');
+  assert.ok(/saveConfig\(appConfig\)/.test(restoreBlock) && /initAllKeepAlive\(\)/.test(restoreBlock), '恢复后必须落盘并重启保活');
+  assert.ok(!/LOG_DIR/.test(restoreBlock), '完整恢复不得触碰日志目录');
+
+  // 前端：只保留超级管理员完整备份区块；旧的标准导出/导入入口必须删除
+  assert.ok(!/导出配置备份 \(JSON\)/.test(html), '旧「导出配置备份 (JSON)」区块必须删除');
+  assert.ok(!/导入还原配置 \(JSON\)/.test(html), '旧「导入还原配置 (JSON)」区块必须删除');
+  assert.ok(!/exportConfigJson|handleFileSelected|import-file-input|import-mode-select/.test(appJs + html), '旧标准导入/导出前端入口与函数必须删除');
+  assert.ok(/id="admin-full-backup-section"/.test(html), '备份弹窗必须有超级管理员完整备份区块');
+  assert.ok(/id="full-backup-file-input"/.test(html), '必须有完整备份文件选择入口');
+  assert.ok(/async function exportFullBackup\(/.test(appJs), '前端必须有完整备份导出函数');
+  assert.ok(/function handleFullBackupSelected\(/.test(appJs), '前端必须有完整备份恢复函数');
+  assert.ok(/json\.format !== "ctyun-dashboard-full-backup"/.test(appJs), '恢复前必须校验完整备份格式标识');
+});
+
+// ============================================================================
+// 组 38 · AI 对话连接超时回退（2026-10-23 天翼云电脑公版网络异常）
+// ----------------------------------------------------------------------------
+// 现象：gwyilian.ctyun.cn:443 在 Cloud PC 上 10s ConnectTimeout，报 fetch failed。
+// 根因候选：IPv6 有解析但无路由；undici 默认 10s 连接超时。
+// 契约：进程优先 IPv4；连接层失败时按 IPv4→IPv6 直连回退，且必须保留 SNI/证书校验。
+// ============================================================================
+test('行为：AI 对话连接失败判定与 IPv4 优先排序', () => {
+  const { isConnectLevelFailure, orderAddressesForFallback } = require(path.join(ROOT, 'app/tasks/native_tasks.js'));
+
+  assert.strictEqual(isConnectLevelFailure('[0] TypeError → [1] ConnectTimeoutError code=UND_ERR_CONNECT_TIMEOUT'), true);
+  assert.strictEqual(isConnectLevelFailure('code=ETIMEDOUT syscall=connect'), true);
+  assert.strictEqual(isConnectLevelFailure('code=ENETUNREACH'), true);
+  assert.strictEqual(isConnectLevelFailure('CERT_HAS_EXPIRED'), false, 'TLS 证书错误不得触发直连回退');
+  assert.strictEqual(isConnectLevelFailure('HTTP 500'), false, '业务 HTTP 错误不得触发直连回退');
+
+  const ordered = orderAddressesForFallback([
+    { address: '240e:981:93ec:8701::1', family: 6 },
+    { address: '121.229.168.226', family: 4 }
+  ]);
+  assert.deepStrictEqual(ordered.map(a => a.family), [4, 6], '回退必须 IPv4 优先');
+  assert.deepStrictEqual(orderAddressesForFallback(null), []);
+});
+
+test('静态：AI 对话 netFetch 连接超时 → IPv4 直连回退（保留 SNI 与证书校验）', () => {
+  const nativeJs = stripLineComments(read('app/tasks/native_tasks.js'));
+  assert.ok(/dns\.setDefaultResultOrder\('ipv4first'\)/.test(nativeJs), '必须进程级优先 IPv4，避免 IPv6 无路由拖到 10s 超时');
+  assert.ok(/isConnectLevelFailure\(detail\)/.test(nativeJs), '连接层失败必须触发回退');
+  assert.ok(/httpsFetchCompat\(/.test(nativeJs), '必须提供指定 IP 的 HTTPS 直连回退');
+  assert.ok(/servername: target\.hostname/.test(nativeJs), '直连回退必须保留 SNI，否则 WAF/证书校验会失败');
+  assert.ok(/rejectUnauthorized: true/.test(nativeJs), '直连回退绝不能关闭证书校验');
+  assert.ok(/onLog\(src, `\[网络诊断\] 直连尝试 /.test(nativeJs), '回退必须逐地址记录诊断日志');
+});
+
+// ============================================================================
+// 组 39 · 云手机画面“连接异常”诊断与浏览器内自愈（2026-10-24 修订）
+// ----------------------------------------------------------------------------
+// 现象：进入云手机画面提示“连接异常，请检查网络后重试”，sidecar 长期
+//       frames=[chrome-error://..., cloud.139.com]、sockets=[]。
+// 契约：记录失败请求 origin（不含查询串）；现场截图；连续 3 分钟 chrome-error
+//       且无平台 WS 时，先关闭平台提示框，再重新进入云手机；不得退出侧车
+//       重建浏览器（用户会看到画面被“重启”）。
+// ============================================================================
+test('静态：云手机画面连接异常诊断与浏览器内自愈', () => {
+  const py = read('app/cloudphone/web_keepalive.py');
+  assert.ok(/page\.on\("requestfailed", on_request_failed\)/.test(py), '必须监听失败请求，定位具体子域名');
+  assert.ok(/emit_event\("request_failed", url=key\[0\], failure=key\[1\]\)/.test(py), '失败请求必须写入诊断事件（仅 origin）');
+  assert.ok(/cloudphone-page-diag\.png/.test(py), 'page_diag 必须留现场截图');
+  assert.ok(/chrome-error:\/\//.test(py), '必须识别 chrome-error 卡死帧');
+  assert.ok(!/sys\.exit\(7\)/.test(py), '连接异常不得退出侧车/重建浏览器');
+  assert.ok(
+    /diag_stuck_count >= 3[\s\S]{0,1800}?try_dismiss_connection_error\(page\)[\s\S]{0,1800}?await reenter_phone_page\(page, session_url\)/.test(py),
+    '连续 3 分钟 chrome-error 必须先关闭提示框，再重新进入云手机'
+  );
+  assert.ok(
+    /CONNECTION_ERROR_CLOSE_SELECTORS[\s\S]{0,600}?van-icon-cross[\s\S]{0,400}?\[class\*=close\]/.test(py),
+    '必须能识别平台“温馨提示”右上角的 X（含 van-icon-cross / close class）'
+  );
+  assert.ok(/button:has-text\('重试'\)/.test(py), '必须支持“重试”兜底');
+  assert.ok(
+    !/button:has-text\('联系客服'\)/.test(py) && !/:text-is\('联系客服'\)/.test(py),
+    '绝不能自动点击“联系客服”'
+  );
+  assert.ok(
+    /bounding_box\(\)[\s\S]{0,600}?:corner/.test(py),
+    '自定义 X 没有可识别 class/text 时必须按弹窗右上角位置兜底点击'
+  );
+  assert.ok(
+    /async def reenter_phone_page\(page, session_url\)/.test(py) && /page\.reload\(/.test(py),
+    '同一 SPA 路由重进必须 reload，否则 page.goto 只是同文档导航，提示框不会消失'
+  );
+  assert.ok(!/重启浏览器侧车/.test(py), '连接异常恢复不得再使用“重启浏览器侧车”文案');
+  assert.ok(/if socket_connected:\s*\n\s*diag_stuck_count = 0/.test(py), 'WS 恢复健康后必须清零卡死计数');
+});
+
+test('静态：H5 巡检进入实例必须自动点重试/重进，失败 60 秒后再试', () => {
+  const py = read('app/cloudphone/web_keepalive.py');
+  assert.ok(
+    /PROBE_RETRY_AFTER_MS/.test(py) && /retryAfterMs=\(0 if ok else PROBE_RETRY_AFTER_MS\)/.test(py),
+    '巡检失败必须回报 retryAfterMs，Node 才能按 60 秒快速重试'
+  );
+  assert.ok(
+    /phase == "wait"[\s\S]{0,1600}?try_dismiss_connection_error\(page, prefer_retry=True\)/.test(py),
+    '等待进入云机时必须自动点掉「连接异常/温馨提示」并优先点「重试」'
+  );
+  assert.ok(
+    /phase == "wait"[\s\S]{0,2200}?try_click_reentry\(page\)/.test(py),
+    '弹窗关闭后仍进不去时必须自动点 H5 自带的「重连/进入云机」入口'
+  );
+  assert.ok(/phase="dismiss_dialog"/.test(py) && /phase="click_reentry"/.test(py),
+    '自动点击动作必须写入巡检进度事件，便于日志追查'
+  );
+  assert.ok(/phase="verify_retry"/.test(py), '画面校验阶段被异常弹窗挡住时也必须自动点重试');
+});
+
+test('静态：H5 进入云机内部后保持 10 秒再关闭，进入下一轮', () => {
+  const py = read('app/cloudphone/web_keepalive.py');
+  assert.ok(
+    /PROBE_DWELL_SEC = max\(5, int\(os\.environ\.get\("CLOUDPHONE_PROBE_DWELL_SEC", "10"\)/.test(py),
+    '必须提供 10 秒保持窗口，并可用 CLOUDPHONE_PROBE_DWELL_SEC 覆盖'
+  );
+  assert.ok(
+    /screen_ok[\s\S]{0,4000}?probe_state\["phase"\] = "dwell"/.test(py)
+      && /phase="dwell"/.test(py),
+    '画面校验通过后必须先进入 dwell 阶段，不能立刻结束巡检'
+  );
+  assert.ok(
+    /phase == "dwell"[\s\S]{0,2200}?page\.goto\("about:blank"[\s\S]{0,1200}?finish_probe\(\s*True/.test(py),
+    '保持满 10 秒后必须关闭本次 H5 页面，再上报成功进入下一台/下一轮'
+  );
+  assert.ok(/dwellSeconds=PROBE_DWELL_SEC/.test(py), 'dwell 进度必须带保持秒数，便于日志核对');
+});
+
+// ============================================================================
+// 组 40 · 咪咕 union-access 原生协议（2026-10-26 实测）
+// ----------------------------------------------------------------------------
+// 契约：帧格式 [0x0D][uint32 LE 命令码][protobuf]；命令 5 心跳的字段顺序必须与
+//       实测逐字节一致；命令 6 必须解析出 5000ms；join 必须解析出 token/gid/
+//       指纹/启动参数。任何“猜 saasSocket/235”的回退都在这里被拦住。
+// ============================================================================
+group('组 40 · 咪咕 union-access 原生协议（2026-10-26 实测）');
+
+test('migu：心跳帧与实测字节结构一致', () => {
+  const token = '2-100000000-2000_abcdefghij';
+  const frame = miguProtocol.buildHeartbeat(token, 'AbC123');
+  assert.strictEqual(miguProtocol.frameCommand(frame), miguConstants.CMD.HEARTBEAT_REQ);
+  assert.strictEqual(frame.readUInt32LE(1), 5);
+  // 5 字节帧头 + 5 字节固定头 + field3/field1 长度（本 token 长度对应 0x27）
+  assert.strictEqual(frame.slice(0, 12).toString('hex'), '0d0500000015060000001a27');
+  const parsed = miguProtocol.parseFrame(frame);
+  const f2 = miguProtocol.findField(parsed.fields, 2);
+  assert.strictEqual(f2.wire, 5);
+  assert.strictEqual(f2.value, 6);
+  const f3 = miguProtocol.decodeFields(miguProtocol.findFieldBytes(parsed.fields, 3));
+  const f1 = miguProtocol.decodeFields(miguProtocol.findFieldBytes(f3, 1));
+  assert.strictEqual(miguProtocol.findFieldBytes(f1, 2).toString('utf8'), token);
+  assert.strictEqual(miguProtocol.findFieldBytes(f1, 3).toString('utf8'), 'AbC123');
+});
+
+test('migu：心跳响应解析出 5000ms 与 ok', () => {
+  const token = '2-100000000-2000_abcdefghij';
+  const nonce = 'k3zFCk';
+  const inner = Buffer.concat([
+    miguProtocol.encodeVarintField(1, 1792991907),
+    miguProtocol.encodeBytesField(2, Buffer.from(token)),
+    miguProtocol.encodeBytesField(3, Buffer.from(nonce))
+  ]);
+  const status = miguProtocol.encodeBytesField(2, Buffer.from('ok'));
+  const f3 = Buffer.concat([
+    miguProtocol.encodeBytesField(1, inner),
+    miguProtocol.encodeBytesField(2, status),
+    miguProtocol.encodeVarintField(3, 5000)
+  ]);
+  const payload = Buffer.concat([
+    miguProtocol.encodeFixed32Field(2, 6),
+    miguProtocol.encodeBytesField(3, f3)
+  ]);
+  const frame = miguProtocol.buildFrame(miguConstants.CMD.HEARTBEAT_RESP, payload);
+  const parsed = miguProtocol.parseHeartbeatResponse(frame);
+  assert.strictEqual(parsed.ok, 'ok');
+  assert.strictEqual(parsed.intervalMs, 5000);
+  assert.strictEqual(parsed.token, token);
+  assert.strictEqual(parsed.nonce, nonce);
+});
+
+test('migu：join 帧解析出 token/gid/指纹/启动参数', () => {
+  const token = '2-123-2000_abcdefghij';
+  const nonce = 'JntJvc';
+  const fingerprint = Buffer.from(JSON.stringify({ uid: 'u', gameId: '7000000000', network: 3 }), 'utf8')
+    .toString('base64');
+  const launch = Buffer.from(JSON.stringify({ gid: 3783, clientType: 'web-pc' }), 'utf8');
+  const f1 = miguProtocol.encodeBytesField(1, Buffer.concat([
+    miguProtocol.encodeBytesField(2, Buffer.from(token)),
+    miguProtocol.encodeBytesField(3, Buffer.from(nonce))
+  ]));
+  const f3 = Buffer.concat([
+    f1,
+    miguProtocol.encodeVarintField(2, 3783),
+    miguProtocol.encodeVarintField(3, 1),
+    miguProtocol.encodeVarintField(4, 0),
+    miguProtocol.encodeBytesField(5, Buffer.from(fingerprint)),
+    miguProtocol.encodeBytesField(7, Buffer.from('UA')),
+    miguProtocol.encodeBytesField(8, launch),
+    miguProtocol.encodeVarintField(10, 65535)
+  ]);
+  const frame = miguProtocol.buildFrame(miguConstants.CMD.JOIN_REQ, Buffer.concat([
+    miguProtocol.encodeFixed32Field(2, 6),
+    miguProtocol.encodeBytesField(3, f3)
+  ]));
+  const parsed = miguProtocol.parseJoinFrame(frame);
+  assert.strictEqual(parsed.token, token);
+  assert.strictEqual(parsed.nonce, nonce);
+  assert.strictEqual(parsed.gid, 3783);
+  assert.strictEqual(parsed.fingerprint.gameId, '7000000000');
+  assert.strictEqual(parsed.launchParams.gid, 3783);
+  assert.strictEqual(parsed.userAgent, 'UA');
+});
+
+test('migu：command 37 续期帧与 command 38 TTL 解析', () => {
+  const frame = miguProtocol.buildRenew('AbC123');
+  assert.strictEqual(frame.length, 24, '续期帧长度必须与实测一致');
+  assert.strictEqual(frame.readUInt32LE(1), miguConstants.CMD.RENEW_REQ);
+  const inner = Buffer.concat([
+    miguProtocol.encodeVarintField(1, 1792991289),
+    miguProtocol.encodeBytesField(3, Buffer.from('AbC123'))
+  ]);
+  const status = Buffer.concat([
+    miguProtocol.encodeBytesField(2, Buffer.from('ok')),
+    miguProtocol.encodeVarintField(3, 4300000)
+  ]);
+  const f3 = Buffer.concat([
+    miguProtocol.encodeBytesField(1, inner),
+    miguProtocol.encodeBytesField(2, status)
+  ]);
+  const response = miguProtocol.buildFrame(
+    miguConstants.CMD.RENEW_RESP,
+    Buffer.concat([miguProtocol.encodeFixed32Field(2, 6), miguProtocol.encodeBytesField(3, f3)])
+  );
+  const parsed = miguProtocol.parseRenewResponse(response);
+  assert.strictEqual(parsed.ok, 'ok');
+  assert.strictEqual(parsed.nonce, 'AbC123');
+  assert.strictEqual(parsed.ttlHintMs, 4300000);
+});
+
+test('migu：token 解析与脱敏', () => {
+  assert.deepStrictEqual(
+    miguProtocol.tokenInfo('2-100000000-2000_demoflow01'),
+    { userId: '100000000', flowId: '2000_demoflow01' }
+  );
+  const redacted = miguProtocol.redactToken('2-100000000-2000_demoflow01');
+  assert.ok(!redacted.includes('demoflow'), '脱敏不能保留 flowId 主体');
+});
+
+test('静态：server.js 已接入咪咕平台且会话加密落盘', () => {
+  assert.ok(/platform === 'migu'/.test(server), 'getClient/序列化必须识别 migu');
+  assert.ok(/new MiguClient\(/.test(server), '必须实例化 MiguClient');
+  assert.ok(/if \(a\.miguSession\)[\s\S]{0,120}encryptPassword/.test(server), 'miguSession 必须加密落盘');
+  assert.ok(/appendLog\('MIGU'/.test(server), '日志 source 统一为 MIGU');
+});
+
+test('静态：咪咕不得回退到未实测的 saasSocket/235', () => {
+  const client = read('app/migu/migu_client.js');
+  const protocolSource = read('app/migu/migu_protocol.js');
+  const combined = `${client}\n${protocolSource}`;
+  assert.ok(!/saasSocket/i.test(combined), '不得使用未实测的 saasSocket');
+  assert.ok(!/updateStandbyDuration/i.test(combined), '不得使用未实测的 235 续时');
+  assert.ok(/mg-union-access/.test(read('app/migu/migu_constants.js')), '必须指向实测的 union-access 主机');
+});
+
+test('静态：咪咕 4000 / game over 必须按终态处理，不得重试旧 token', () => {
+  const client = read('app/migu/migu_client.js');
+  assert.ok(/code === 4000 \|\| \/game\\s\*over\/i\.test\(reasonText\)/.test(client), '必须识别 4000 / game over');
+  assert.ok(
+    /_handleSessionExpired\(reason\)[\s\S]{0,700}?this\.session = null;[\s\S]{0,250}?delete this\.account\.miguSession/.test(client),
+    '非画面场景的终态必须清空会话，避免拿旧 token 反复重连'
+  );
+  assert.ok(
+    /if \(this\.viewerActive\)[\s\S]{0,600}?画面在线/.test(client),
+    '画面浏览器仍在线时不得清空会话'
+  );
+  const expiredBody = client.slice(
+    client.indexOf('_handleSessionExpired(reason)'),
+    client.indexOf('_onSocketClosed(')
+  );
+  assert.ok(!/_bootstrap\(/.test(expiredBody), '会话终态不得自动重新启动浏览器/新会话');
+});
+
+test('静态：咪咕侧车必须先保存 storage_state 再发 launch_ready', () => {
+  const py = read('app/migu/migu_launch.py');
+  const saveAt = py.indexOf('context.storage_state(path=args.save_storage_state)');
+  const readyAt = py.indexOf('"event": "launch_ready"');
+  assert.ok(saveAt > 0, '必须保存 Playwright storage_state');
+  assert.ok(readyAt > 0, '必须发 launch_ready');
+  assert.ok(saveAt < readyAt, '保存登录态必须早于 launch_ready，否则父进程收尾会删掉临时文件');
+});
+
+test('静态：咪咕查看画面必须直接导航到云电脑页面', () => {
+  const constants = read('app/migu/migu_constants.js');
+  const py = read('app/migu/migu_launch.py');
+  const client = read('app/migu/migu_client.js');
+  assert.ok(/gameplay\\\/700000000|gameplay\/700000000/.test(constants), '缺少实测云电脑页面地址');
+  assert.ok(/--cloud-url/.test(py), 'Python 侧车必须接受 --cloud-url');
+  assert.ok(/page\.goto\(args\.cloud_url/.test(py), '登录后必须直接 goto 云电脑页面');
+  assert.ok(/cloudUrl: this\.config\.cloudUrl/.test(client), '客户端必须把 cloudUrl 传给侧车');
+});
+
+test('静态：咪咕添加弹窗与天翼云同款扫码/密码页签', () => {
+  const html = read('app/static/index.html');
+  const js = read('app/static/app.js');
+  assert.ok(/id="migu-add-tab-qr"/.test(html) && /id="migu-add-tab-pwd"/.test(html), '缺少咪咕登录方式页签');
+  assert.ok(/id="migu-add-qr-img"/.test(html) && /id="migu-add-qr-status"/.test(html), '缺少二维码区域');
+  assert.ok(/id="migu-password"/.test(html) && /id="migu-add-captcha"/.test(html), '缺少密码/验证码字段');
+  assert.ok(/function switchMiguAddLoginTab\(/.test(js) && /function startMiguAddQr\(/.test(js), '缺少添加弹窗扫码逻辑');
+  assert.ok(/function submitMiguAddPassword\(/.test(js), '缺少添加弹窗密码登录逻辑');
+});
+
+test('静态：咪咕面板内 Passport 登录接线完整', () => {
+  const html = read('app/static/index.html');
+  const js = read('app/static/app.js');
+  const py = read('app/migu/migu_login.py');
+  const login = read('app/migu/migu_login.js');
+  assert.ok(/id="migu-login-modal"/.test(html), '缺少登录弹窗');
+  assert.ok(/function openMiguLogin\(/.test(js) && /function submitMiguPasswordLogin\(/.test(js), '缺少扫码/密码前端逻辑');
+  assert.ok(/migu[\\\/]+login[\\\/]+qr/.test(server) && /migu[\\\/]+login[\\\/]+password/.test(server), '缺少登录接口');
+  assert.ok(/qrcLogin\?sourceid=206071/.test(py), 'Python 必须保留实测二维码接口');
+  // 2026-10-27：改为在 passport 登录页内使用官方微信组件（WxLogin）。
+  // 独立标签页打开 qrconnect 时，扫码确认只会停在 wechatWebLogin 空白页，
+  // passport 主页面收不到登录完成，面板会一直等待。
+  assert.ok(/wechat_qr/.test(py) && /J_WeixinLogin/.test(py), '必须走 passport 页内微信组件扫码');
+  assert.ok(/J_mobileReadPrivacy/.test(py), '微信/短信按钮点击前必须重新置位协议标记');
+  assert.ok(/startWechatQr\(/.test(login), 'Node 必须提供微信二维码命令');
+  assert.ok(/微信扫码登录/.test(html), '前端必须显示微信扫码登录');
+  assert.ok(/#J_AccountPsd/.test(py) && /#J_PasswordPsd/.test(py), 'Python 必须填写 passport 密码表单');
+  assert.ok(/class MiguLoginSession/.test(login), '缺少 Node 登录会话');
+  assert.ok(/PASSPORT_LOGIN_SOURCE_ID/.test(read('app/migu/migu_constants.js')), '缺少 passport sourceid 常量');
+});
+
+test('静态：微信 SDK 偶发失败必须自动重载重试，且浮层不得挡住其它登录方式', () => {
+  const loginPy = read('app/migu/migu_login.py');
+  // 【2026-10-27 线上故障】容器内 res.wx.qq.com 的 wxLogin.js 约 20% 概率超时，
+  // window.WxLogin 未定义 → 微信浮层空白，并拦截密码/短信页签点击。
+  // 实测 --disable-ipv6 在 headed 模式下反而必现超时，不得使用。
+  assert.ok(!/--disable-ipv6/.test(loginPy), '不得使用 --disable-ipv6（headed 模式下会必现 wxLogin.js 超时）');
+  assert.ok(
+    /typeof window\.WxLogin === 'function'/.test(loginPy),
+    '必须先探测微信 SDK 是否就绪，再决定点击/重载'
+  );
+  assert.ok(
+    /typeof window\.WxLogin === 'function'[\s\S]{0,900}?page\.reload\(/.test(loginPy),
+    'SDK 未就绪时必须重载登录页再试，不能只重复点击空白浮层'
+  );
+  const overlayCalls = loginPy.match(/close_wechat_overlay\(page\)/g) || [];
+  assert.ok(
+    overlayCalls.length >= 3,
+    `密码登录、短信发码、短信登录前必须收起微信浮层（实际 ${overlayCalls.length} 处）`
+  );
+  assert.ok(
+    /page\.fill\("#J_AccountPsd"[\s\S]{0,700}?unlock_privacy\(page\)[\s\S]{0,250}?login-submit/.test(loginPy),
+    '密码提交前必须重新置位协议标记（切换页签会把它重置为 0）'
+  );
+  assert.ok(
+    /if frame is None:[\s\S]{0,200}?close_wechat_overlay\(page\)/.test(loginPy),
+    '微信二维码加载失败时也必须收起浮层，避免挡住其它登录方式'
+  );
+});
+
+test('静态：咪咕短信验证码登录接线完整', () => {
+  const html = read('app/static/index.html');
+  const js = read('app/static/app.js');
+  const py = read('app/migu/migu_login.py');
+  const login = read('app/migu/migu_login.js');
+  assert.ok(/id="migu-login-tab-sms"/.test(html) && /id="migu-login-panel-sms"/.test(html), '缺少短信登录页签/面板');
+  assert.ok(/id="migu-add-panel-sms"/.test(html), '添加账号也必须支持短信登录');
+  assert.ok(/function sendMiguSmsCode\(/.test(js) && /function submitMiguSmsLogin\(/.test(js), '缺少短信发送/登录前端逻辑');
+  assert.ok(/function requestMiguAddSmsCode\(/.test(js) && /function submitMiguAddSmsLogin\(/.test(js), '缺少添加账号的短信逻辑');
+  assert.ok(/migu[\\\/]+login[\\\/]+sms[\\\/]+send/.test(server) && /migu[\\\/]+login[\\\/]+sms\b/.test(server), '缺少短信登录接口');
+  assert.ok(/action == "sms_send"/.test(py) && /action == "sms_login"/.test(py), 'Python 必须支持短信发送/登录命令');
+  assert.ok(/#J_PhoneOne/.test(py) && /#J_MsgCodeOne/.test(py) && /#J_GetMsgCodeOne/.test(py), 'Python 必须驱动 passport 短信表单');
+  assert.ok(/sendSmsCode\(/.test(login) && /smsLogin\(/.test(login), 'Node 必须提供短信命令');
+  assert.ok(/async sendSmsCode\(/.test(read('app/migu/migu_client.js')) && /async smsLogin\(/.test(read('app/migu/migu_client.js')), '客户端必须暴露短信登录方法');
+});
+
+test('静态：咪咕内置查看器（截图/输入）接线完整', () => {
+  const html = read('app/static/index.html');
+  const js = read('app/static/app.js');
+  const py = read('app/migu/migu_launch.py');
+  const viewer = read('app/migu/migu_viewer.js');
+  assert.ok(/id="migu-viewer-modal"/.test(html), '缺少内置查看器弹窗');
+  assert.ok(/function openMiguViewer\(/.test(js) && /function refreshMiguViewer\(/.test(js), '缺少查看器打开/刷新逻辑');
+  assert.ok(/migu[\\\/]+screen/.test(server) && /migu[\\\/]+input/.test(server), '缺少截图/输入接口');
+  assert.ok(/action == "screenshot"/.test(py), 'Python 侧车必须支持截图命令');
+  assert.ok(/requestScreenshot\(/.test(viewer) && /sendClick\(/.test(viewer) && /sendText\(/.test(viewer), '侧车必须支持截图/点击/文本');
+});
+
+test('静态：咪咕查看画面只走 noVNC，不得再自动打开内置查看器', () => {
+  const js = read('app/static/app.js');
+  assert.ok(/查看画面（noVNC）/.test(js), '卡片必须提供 noVNC 查看入口');
+  assert.ok(/miguVncUrl/.test(js) && /vnc\.html/.test(js), 'noVNC 链接必须来自账号独立 token');
+  assert.ok(/function openMiguVnc\(/.test(js), '缺少按需启动 noVNC 的前端逻辑');
+  assert.ok(/migu\\?\/vnc\\?\/open/.test(js), '前端必须调用按需启动 noVNC 接口');
+  assert.ok(!/onMiguAddLoginSuccess[\s\S]{0,900}?openMiguViewer\(accId\);/.test(js), '添加账号登录成功后不得自动打开内置查看器');
+  assert.ok(!/onMiguLoginSuccess[\s\S]{0,900}?openMiguViewer\(accId\);/.test(js), '重新登录成功后不得自动打开内置查看器');
+  assert.ok(/onclick="openMiguVnc\('\$\{acc\.id\}'\)/.test(js), 'noVNC 按钮必须调用按需接口');
+  assert.ok(!/启动画面（会重置桌面）/.test(js), '不得再提供会重置桌面的独立启动按钮');
+});
+
+test('静态：咪咕 noVNC 按需启动 x11vnc，且绝不新建会话', () => {
+  const server = read('server.js');
+  const vnc = read('app/vnc_manager.js');
+  const client = read('app/migu/migu_client.js');
+  assert.ok(/async ensureDisplay\(/.test(vnc), 'vnc_manager 必须支持只启动 Xvfb');
+  assert.ok(/async ensure\(/.test(vnc) && /_ensureX11vnc/.test(vnc), 'vnc_manager 必须支持按需启动 x11vnc');
+  assert.ok(/vncStarted/.test(vnc), '必须记录 x11vnc 是否已启动，避免重复拉起');
+  assert.ok(/ensureDisplay\(this\.account\.id\)/.test(client), '有头浏览器只申请显示，不预启动 x11vnc');
+  assert.ok(!/vncManager\.ensure\(this\.account\.id\)/.test(client), '客户端不得再无条件启动 x11vnc');
+  const startAt = server.indexOf('// 咪咕云电脑 noVNC');
+  const endAt = server.indexOf('client.startViewer()', startAt);
+  assert.ok(startAt > 0 && endAt > startAt, '缺少咪咕 noVNC 路由');
+  const block = server.slice(startAt, endAt);
+  assert.ok(/vncManager\.ensure\(account\.id\)/.test(block), 'noVNC 路由必须按需启动显示');
+  assert.ok(/buildAccountVncUrl\(account\)/.test(block), '必须返回账号独立 noVNC 链接');
+  assert.ok(!/client\.startViewer\(/.test(block), 'noVNC 路由绝不能调用 startViewer');
+});
+
+test('静态：咪咕关闭画面必须保留原生链（viewer/stop 而非 session/stop）', () => {
+  const js = read('app/static/app.js');
+  const server = read('server.js');
+  assert.ok(/function closeMiguViewerKeepNative\(/.test(js), '缺少关闭画面但保留原生链的前端逻辑');
+  assert.ok(/关闭画面（保留原生链）/.test(js), '卡片缺少关闭画面按钮');
+  assert.ok(/migu\/viewer\/stop/.test(js), '关闭画面必须调用 viewer/stop');
+  const start = js.indexOf('async function closeMiguViewerKeepNative');
+  const end = js.indexOf('// 【2026-10-30 用户要求】', start);
+  const block = start > 0 && end > start ? js.slice(start, end) : '';
+  assert.ok(block && !/migu\/session\/stop/.test(block), '关闭画面绝不能调用 session/stop');
+  assert.ok(/原生链单独最多维持约 2 小时/.test(js), '关闭画面必须提示原生链约 2 小时上限');
+  assert.ok(/flow inactive timeout 回收会话/.test(js), '必须说明超过 2 小时会被平台回收');
+  assert.ok(!/当前只有原生链，平台约 2 小时后会回收/.test(js), '卡片不得再渲染原生链 2 小时提示');
+  assert.ok(/migu[\\\/]+viewer[\\\/]+stop/.test(server), '服务端必须提供 viewer/stop');
+  assert.ok(/client\.stopViewer\(\)/.test(server), 'viewer/stop 必须调用 stopViewer');
+});
+
+test('静态：咪咕 viewer 空闲切换必须默认关闭，避免自动重启', () => {
+  const server = read('server.js');
+  assert.ok(/MIGU_VIEWER_IDLE_SEC/.test(server), '必须提供空闲阈值');
+  assert.ok(/function startViewerIdleMonitor\(/.test(server), '缺少 viewer 空闲监测');
+  assert.ok(/if \(!Number\.isFinite\(idleSec\) \|\| idleSec <= 0\)/.test(server), 'MIGU_VIEWER_IDLE_SEC=0 必须禁用自动切换');
+  assert.ok(/viewer 保持常开，避免重新进入导致桌面重启/.test(server), '默认关闭时必须说明原因');
+  assert.ok(/\/proc\/net\/tcp/.test(server), '必须检测 x11vnc 连接');
+  const refs = (server.match(/viewerLastAccess\.set\(/g) || []).length;
+  assert.ok(refs >= 4, '截图/输入/启动/noVNC 路由都必须刷新观看活跃时间');
+  const start = server.indexOf('function startViewerIdleMonitor');
+  const end = server.indexOf('function startAccountAutomation', start);
+  const block = start > 0 && end > start ? server.slice(start, end) : '';
+  assert.ok(block && /client\.stopViewer\(\)/.test(block), '启用后空闲必须关闭 viewer');
+  assert.ok(block && !/session\/stop/.test(block), '空闲切换绝不能结束会话');
+  assert.ok(/startViewerIdleMonitor\(\);/.test(server), '启动时必须调用空闲监测入口');
+});
+
+test('静态：viewer 空闲计时不得在等待期间自我刷新', () => {
+  const server = read('server.js');
+  assert.ok(/if \(connections > 0\) \{[\s\S]{0,160}?viewerLastAccess\.set\(id, now\)/.test(server), '只有存在连接时才刷新活跃时间');
+  assert.ok(/if \(\(now - last\) < idleMs\) continue;/.test(server), '未到阈值时只等待，不得刷新活跃时间');
+  assert.ok(!/connections > 0 \|\| \(now - last\) < idleMs/.test(server), '不得把等待条件与活动条件合并后一起刷新');
+});
+
+test('静态：咪咕启动画面确认框必须提示会重启桌面', () => {
+  const js = read('app/static/app.js');
+  const html = read('app/static/index.html');
+  assert.ok(/id="migu-start-confirm-modal"/.test(html), '缺少面板内启动确认弹窗');
+  assert.ok(/openModal\('migu-start-confirm-modal'\)/.test(js), '启动前必须打开面板内确认弹窗');
+  assert.ok(/ok\.onclick = \(\) =>/.test(js), '确认按钮必须触发启动');
+  assert.ok(/启动画面会重新进入云电脑，导致桌面重启/.test(js), '必须明确警告会重启桌面');
+  assert.ok(/只有保持 viewer 常开、用 noVNC 查看才不会重启/.test(js), '必须说明唯一不重启的方式');
+  assert.ok(!/附着当前会话（flowId 不变）/.test(js), '不得再宣称 flowId 不变就不会重启');
+});
+
+test('静态：咪咕保活流默认降质到 640x360@12，且不改变会话', () => {
+  const py = read('app/migu/migu_launch.py');
+  assert.ok(/"MIGU_STREAM_WIDTH", 640/.test(py), '缺少默认宽度 640');
+  assert.ok(/"MIGU_STREAM_HEIGHT", 360/.test(py), '缺少默认高度 360');
+  assert.ok(/"MIGU_STREAM_FPS", 12/.test(py), '缺少默认帧率 12');
+  assert.ok(/context\.route\("\*\*\/launch"/.test(py), '必须拦截页面自己的 /launch 请求');
+  assert.ok(/desiredWidth/.test(py) && /desiredHeight/.test(py) && /maxFps/.test(py), '必须覆盖流编码参数');
+  assert.ok(/route\.continue_\(post_data=/.test(py), '必须以修改后的请求体继续，而不是重新导航');
+});
+
+test('静态：咪咕实时画面接线完整', () => {
+  const viewer = read('app/migu/migu_viewer.js');
+  const client = read('app/migu/migu_client.js');
+  const py = read('app/migu/migu_launch.py');
+  const js = read('app/static/app.js');
+  assert.ok(/class MiguViewer/.test(viewer), '缺少 MiguViewer');
+  assert.ok(/async startViewer\(/.test(client) && /async stopViewer\(/.test(client), '缺少开始/关闭画面');
+  assert.ok(/_attachNativeSession\(\)/.test(client), '常驻画面就绪后必须同时连接原生链');
+  assert.ok(!/_pauseNativeForViewer/.test(client), '不得暂停原生链');
+  assert.ok(!/viewerStarting \|\| this\.viewerActive/.test(client), '画面期间不得抑制原生链重连');
+  assert.ok(/viewerLost = true/.test(client), '画面意外关闭必须标记 viewerLost');
+  assert.ok(/stopSession\(/.test(client) && /migu[\\\/]+session[\\\/]+stop/.test(server), '必须支持显式结束会话');
+  assert.ok(/--keep-open/.test(py) && /viewer_ready/.test(py), 'Python 侧车必须支持 keep-open');
+  assert.ok(/migu[\\\/]+viewer[\\\/]+start/.test(server), '缺少画面接口');
+  assert.ok(/function endMiguSession\(/.test(js), '缺少结束会话逻辑');
+  assert.ok(/查看画面（noVNC）/.test(js), '卡片必须提供 noVNC 查看入口');
+  assert.ok(/onclick="openMiguVnc\('\$\{acc\.id\}'\)/.test(js), 'noVNC 按钮必须调用按需接口');
+  assert.ok(!/启动画面（会重置桌面）/.test(js), '不得再提供会重置桌面的独立启动按钮');
+});
+
+test('静态：咪咕前端 Tab/面板/卡片/重新登录接线完整', () => {
+  const html = read('app/static/index.html');
+  const js = read('app/static/app.js');
+  assert.ok(/id="view-tab-migu"/.test(html), '缺少平台视图 Tab');
+  assert.ok(/id="panel-add-migu"/.test(html), '缺少新增账号面板');
+  assert.ok(/id="btn-save-account-migu"/.test(html), '缺少保存按钮');
+  assert.ok(/function saveMiguAccount\(/.test(js), '缺少 saveMiguAccount');
+  assert.ok(/function relaunchMiguAccount\(/.test(js), '缺少重新登录入口');
+  assert.ok(/acc\.platform === 'migu'/.test(js), '卡片必须识别 migu 平台');
+});
+
+// ============================================================================
+// 组 37 · 每账号独立 noVNC（2026-10-27 用户要求）
+// ----------------------------------------------------------------------------
+// 线上问题：容器里只有一块 Xvfb :99，所有账号的有头浏览器都画在同一屏幕，
+// 不同账号打开同一个 6080 链接看到的是同一画面。
+// 契约：
+//   1) app/vnc_manager.js 按账号分配独立 display / x11vnc 端口；
+//   2) websockify 用 TokenFile 插件按 token 路由，token = 账号 ID；
+//   3) 咪咕登录/查看器、云手机交互登录都使用账号自己的 DISPLAY；
+//   4) 面板 noVNC 链接必须带 token=账号ID。
+// ============================================================================
+group('组 37 · 每账号独立 noVNC（独立 display + token 路由）');
+
+testAsync('行为：VNC 管理器为不同账号分配互不冲突的显示与 token', async () => {
+  const { VncDisplayManager } = require(path.join(ROOT, 'app/vnc_manager.js'));
+  const tokenFile = '/tmp/novnc-tokens-test';
+  const store = new Map([[tokenFile, 'default: 127.0.0.1:5900\n']]);
+  const fakeFs = {
+    existsSync: (p) => (p.includes('/tmp/.X11-unix/') ? true : store.has(p)),
+    readFileSync: (p) => {
+      if (!store.has(p)) throw new Error('ENOENT');
+      return store.get(p);
+    },
+    writeFileSync: (p, data) => { store.set(p, String(data)); },
+    renameSync: (from, to) => {
+      if (!store.has(from)) throw new Error('ENOENT');
+      store.set(to, store.get(from));
+      store.delete(from);
+    },
+    mkdirSync: () => {},
+    unlinkSync: () => {}
+  };
+  const fakeChild = { exitCode: null, on: () => {} };
+  const mgr = new VncDisplayManager({
+    tokenFile,
+    spawnImpl: () => fakeChild,
+    fs: fakeFs,
+    probePort: async () => true,
+    log: () => {}
+  });
+  const a = await mgr.ensure('accA');
+  const b = await mgr.ensure('accB');
+  assert.strictEqual(a.display, ':100', '第一个账号必须分配 :100');
+  assert.strictEqual(a.rfbPort, 5901, '第一个账号必须使用 5901');
+  assert.strictEqual(b.display, ':101', '第二个账号必须分配 :101');
+  assert.strictEqual(b.rfbPort, 5902, '第二个账号必须使用 5902');
+  const again = await mgr.ensure('accA');
+  assert.strictEqual(again.display, ':100', '同一账号必须复用同一显示');
+  const tokens = store.get(tokenFile);
+  assert.ok(/accA: 127\.0\.0\.1:5901/.test(tokens), 'token 文件必须包含账号 A 的映射');
+  assert.ok(/accB: 127\.0\.0\.1:5902/.test(tokens), 'token 文件必须包含账号 B 的映射');
+  assert.ok(/default: 127\.0\.0\.1:5900/.test(tokens), '必须保留 default 映射');
+});
+
+test('静态：websockify 必须按 token 路由，账号链接必须带 token', () => {
+  const entry = read('docker/entrypoint.sh');
+  const js = read('app/static/app.js');
+  const serverJs = read('server.js');
+  assert.ok(/--token-plugin=TokenFile/.test(entry), 'websockify 必须启用 TokenFile 插件');
+  assert.ok(/--token-source="?\$VNC_TOKEN_FILE"?/.test(entry), 'websockify 必须读取 token 文件');
+  assert.ok(/default: 127\.0\.0\.1:5900/.test(entry), 'token 文件必须保留 default → :99 映射');
+  const patch = read('docker/patch_novnc.py');
+  assert.ok(/novnc-token-shim/.test(patch), '必须为 noVNC 注入 token 转发 shim');
+  assert.ok(/searchParams\.set\('token'/.test(patch) || /searchParams\.set\("token"/.test(patch), 'shim 必须把 token 追加到 WebSocket URL');
+  assert.ok(/\/vnc\/websockify/.test(patch), 'HTTPS 同源路径下 WebSocket 必须改走 /vnc/websockify');
+  assert.ok(/patch_novnc\.py/.test(entry), '容器入口必须执行 noVNC shim 注入');
+  assert.ok(/\/usr\/share\/novnc\/index\.html/.test(entry), '根路径必须用 index.html 隐藏 noVNC 目录列表');
+  assert.ok(
+    !/location\.protocol === 'https:'[\s\S]{0,200}?\/vnc\/vnc\.html/.test(js),
+    'noVNC 链接不得走 HTTPS /vnc/ 反代（实测 WebSocket 数秒后断开），必须使用 6080 HTTP 端口'
+  );
+  assert.ok(/function buildVncUrl\(/.test(js) && /&token=\$\{encodeURIComponent\(acc\.vncToken\)\}/.test(js.replace(/\s+/g, '')), '前端 noVNC 链接必须带 token');
+  assert.ok(/vncToken: acc\.id/.test(serverJs) && /vncToken: account\.id/.test(serverJs), '服务端必须下发账号 token');
+  assert.ok(/NOVNC_PUBLIC_BASE/.test(serverJs), '必须支持 NOVNC_PUBLIC_BASE 配置每账号 HTTPS 入口');
+  assert.ok(/buildAccountVncUrl\(acc\)/.test(serverJs), '账号视图必须使用每账号 HTTPS 链接（含 token）');
+});
+
+test('静态：有头浏览器必须全屏，noVNC 只显示页面内容', () => {
+  for (const file of ['app/migu/migu_launch.py', 'app/migu/migu_login.py', 'app/cloudphone/web_keepalive.py']) {
+    const code = read(file);
+    assert.ok(/enter_fullscreen/.test(code), `${file} 必须实现有头全屏`);
+    assert.ok(/Browser\.setWindowBounds/.test(code), `${file} 必须通过 CDP 设置窗口全屏`);
+    assert.ok(/windowState.*fullscreen/.test(code), `${file} 必须设置 fullscreen 状态`);
+  }
+});
+
+test('静态：咪咕/云手机交互式浏览器必须使用账号独立 DISPLAY', () => {
+  const client = read('app/migu/migu_client.js');
+  const login = read('app/migu/migu_login.js');
+  const viewer = read('app/migu/migu_viewer.js');
+  const launcher = read('app/migu/migu_launcher.js');
+  const cloudphone = read('app/cloudphone/web_keepalive_client.js');
+  assert.ok(/vncManager\.(ensureDisplay|ensure)\(this\.account\.id\)/.test(client), '咪咕登录/查看器必须申请账号显示');
+  assert.ok(/display: this\.loginDisplay/.test(client) && /display: this\.viewerDisplay/.test(client), '必须把显示传给侧车');
+  for (const [name, code] of [['migu_login.js', login], ['migu_viewer.js', viewer], ['migu_launcher.js', launcher]]) {
+    assert.ok(/DISPLAY: this\.display/.test(code), `${name} 必须把 DISPLAY 传给子进程`);
+  }
+  assert.ok(/childEnv\.DISPLAY = this\.vncDisplay/.test(cloudphone), '云手机交互式登录必须使用账号独立 DISPLAY');
+  assert.ok(/display = await vncManager\.ensure/.test(read('server.js')) || /await vncManager\.ensure\(/.test(read('server.js')), '云手机登录路由必须申请账号显示');
+});
+
+// 组 38 · 云手机有头查看（账号独立显示 + kiosk + noVNC 租约）
+group('组 38 · 云手机有头查看（账号独立显示 + kiosk + noVNC 租约）');
+
+test('静态：侧车必须支持 headful 查看模式（保留已保存登录态）', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  assert.ok(/headful = startup\.get\("headful"\) is True/.test(worker), '侧车必须解析 headful 启动参数');
+  assert.ok(
+    /bool\(storage_state\) and not interactive_login and not headful/.test(worker),
+    '有头查看必须覆盖“有登录态就无头”的默认判断'
+  );
+  assert.ok(
+    /panel_login and not headful/.test(worker),
+    '面板内短信登录必须无头运行，不得弹出可见浏览器'
+  );
+  assert.ok(
+    /headful=bool\(headful\),[\s\S]{0,200}?phoneId=active_phone_id or None,/.test(worker),
+    'worker_ready 必须回报 headful 与固定云手机 ID'
+  );
+  assert.ok(/launch_args\.append\("--kiosk"\)/.test(worker), '有头查看必须使用 kiosk 全屏');
+  assert.ok(/await enter_fullscreen\(page\)/.test(worker), '有头查看必须通过 CDP 进入全屏');
+});
+
+test('静态：Node 侧必须把 headful 透传到侧车并注入账号 DISPLAY', () => {
+  const client = read('app/cloudphone/web_keepalive_client.js');
+  assert.ok(/startKeepAliveWorker\(\{[^}]*headful = false[^}]*sessionUrl = ''/.test(client), '启动参数必须支持 headful 与固定 sessionUrl');
+  assert.ok(/\(this\.interactiveLogin \|\| this\.workerHeadful\) && this\.vncDisplay/.test(client), '有头查看必须使用账号独立 DISPLAY');
+  assert.ok(/headful: this\.workerHeadful/.test(client), '启动指令必须把 headful 传给侧车');
+  assert.ok(
+    /await this\.stopKeepAliveWorkerAsync\(\{ timeoutMs: 15000 \}\)[\s\S]{0,900}?mode: 'viewer',\s*headful: true/.test(client),
+    '有头查看必须先等无头 worker 退出，再以 viewer+headful 启动（同一账号只允许一个浏览器会话）'
+  );
+  assert.ok(/_restartHeadlessKeepAlive\(/.test(client), '查看结束必须恢复无头保活');
+  assert.ok(/_scheduleHeadfulRecovery\('查看窗口异常退出'\)/.test(client), '查看进程异常退出必须只做一次无头恢复');
+});
+
+test('静态：服务端必须提供有头查看路由且不得回退共享 :99', () => {
+  const server = read('server.js');
+  assert.ok(
+    /headful\\\/start/.test(server) && /headful\\\/heartbeat/.test(server) &&
+    /headful\\\/stop/.test(server) && /headful\\\/status/.test(server),
+    '必须提供启动/心跳/停止/状态四个路由'
+  );
+  const startAt = server.indexOf('cloudphone\\/headful\\/start');
+  assert.ok(startAt > 0, '必须存在 headful/start 路由');
+  const block = server.slice(startAt, startAt + 3500);
+  assert.ok(/canUserAccessAccount\(session, account\)/.test(block), '有头查看必须做账号权限校验');
+  assert.ok(/vncManager\.ensure\(account\.id\)/.test(block), '必须为账号分配独立显示');
+  assert.ok(
+    /isCloudphoneProbeAccount\(account\)/.test(block) && /PROBE_MODE_USE_INLINE_VIEWER/.test(block),
+    'hourly 重进账号必须拒绝有头查看，统一改走按需 JPEG 查看'
+  );
+  assert.ok(!/':99'/.test(block), '显示分配失败时绝不能回退到共享 :99');
+  assert.ok(/buildHeadfulVncUrl\(account\)/.test(block) && /vncToken: account\.id/.test(block), '必须返回带账号 token 的 noVNC 地址');
+  assert.ok(/headfulViewer: typeof client\.getHeadfulViewerStatus/.test(server), '账号视图必须下发有头查看状态');
+  assert.ok(
+    /if \(activeViewer && \(activeViewer\.active \|\| activeViewer\.starting\)\) \{\s*\n\s*jsonResponse\(res, \{ error: '有头查看窗口进行中/.test(server),
+    '查看进行中必须阻止重连/重新登录抢占会话'
+  );
+});
+
+test('静态：前端必须先同步开标签再启动查看，并用心跳回收', () => {
+  const appJs = read('app/static/app.js');
+  assert.ok(/function openCloudphoneHeadful\(/.test(appJs), '必须实现有头查看入口');
+  assert.ok(
+    /window\.open\('about:blank', '_blank'\)[\s\S]{0,1500}?authFetch\(`\/api\/accounts\/\$\{accId\}\/cloudphone\/headful\/start`/.test(appJs),
+    '必须同步打开标签页，避免 await 后被弹窗拦截'
+  );
+  assert.ok(/tab\.location\.replace\(data\.vncUrl\)/.test(appJs), '启动成功后必须把标签页跳到 noVNC 地址');
+  assert.ok(/cloudphone\/headful\/heartbeat/.test(appJs) && /tab\.closed/.test(appJs), '必须用心跳续租并在标签关闭后停止查看');
+  assert.ok(/pagehide[\s\S]{0,700}?headful\/stop/.test(appJs), '面板卸载时必须兜底停止查看');
+  assert.ok(/stopCloudphoneHeadfulIfActive\(accId\)/.test(appJs), '重连/重新登录前必须先结束有头查看');
+  assert.ok(/acc\.hasStorageState \|\| acc\.hasSavedSession/.test(appJs), '没有保存登录态时必须禁用有头查看');
+});
+
+test('行为：有头查看租约续期受最长时限约束', () => {
+  const now = 1000000;
+  assert.strictEqual(computeViewerExpiry(now, 180000, now + 7200000), now + 180000, '续租必须按租约时长顺延');
+  assert.strictEqual(computeViewerExpiry(now, 180000, now + 60000), now + 60000, '续租不得超过单次查看最长时限');
+  assert.strictEqual(computeViewerExpiry(now, 0, 0), now + 1000, '非法租约时长必须回退为最小安全值');
+});
+
+test('行为：启动时必须清掉上次进程遗留的 noVNC token 映射', () => {
+  const { VncDisplayManager } = require(path.join(ROOT, 'app/vnc_manager.js'));
+  const os = require('os');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'novnc-reset-'));
+  const file = path.join(dir, 'tokens');
+  fs.writeFileSync(file, 'default: 127.0.0.1:5900\nold-account: 127.0.0.1:5901\n');
+  const mgr = new VncDisplayManager({ tokenFile: file });
+  assert.strictEqual(mgr.resetTokenFile(), true, '必须能重置 token 文件');
+  const text = fs.readFileSync(file, 'utf8');
+  assert.ok(/^default: 127\.0\.0\.1:5900$/m.test(text), '必须保留 default 映射');
+  assert.ok(!/old-account/.test(text), '必须删除上次进程遗留的账号映射，避免旧 token 连到别的账号显示');
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('静态：服务启动时必须调用 resetTokenFile 清理旧映射', () => {
+  const server = read('server.js');
+  const vnc = read('app/vnc_manager.js');
+  assert.ok(/resetTokenFile\(\) \{/.test(vnc), 'VNC 管理器必须提供 token 文件重置');
+  assert.ok(/vncManager\.resetTokenFile\(\)/.test(server), '服务启动时必须清理旧 noVNC token 映射');
+});
+
+// ============================================================================
+// 组 38 · 有头显示回收 + 僵尸进程回收（2026-10-29 线上 CPU 打满）
+// ----------------------------------------------------------------------------
+// 线上现象：8 核机器 load 36、CPU 90%+，容器内 8 条 Xvfb 各挂一个有头 Chromium，
+// 单个渲染进程吃 40–80% CPU；另有 161 个 <defunct> 子进程。
+// 根因：
+//   1) vnc_manager 只分配显示、从不释放，查看窗口关掉后 Xvfb/x11vnc 常驻；
+//   2) 容器 PID 1 是 node，被 reparent 的 Chromium 孙进程无人 wait，全部变僵尸。
+// 契约：会话结束要释放显示；PID 1 必须有 init 回收子进程。
+// ============================================================================
+group('组 38 · 有头显示回收 + 僵尸进程回收');
+
+function makeFakeDisplayChild() {
+  const listeners = new Map();
+  const child = {
+    exitCode: null,
+    signals: [],
+    on: (ev, fn) => { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+    once: (ev, fn) => { if (!listeners.has(ev)) listeners.set(ev, []); listeners.get(ev).push(fn); },
+    kill(signal) {
+      this.signals.push(signal);
+      this.exitCode = 0;
+      const pending = listeners.get('exit') || [];
+      listeners.set('exit', []);
+      pending.forEach((fn) => fn(0, signal));
+      return true;
+    }
+  };
+  return child;
+}
+
+function makeFakeDisplayFs() {
+  const store = new Map();
+  return {
+    store,
+    existsSync: (p) => (String(p).includes('/tmp/.X11-unix/') ? true : store.has(p)),
+    readFileSync: (p) => {
+      if (!store.has(p)) throw new Error('ENOENT');
+      return store.get(p);
+    },
+    writeFileSync: (p, data) => { store.set(p, String(data)); },
+    renameSync: (from, to) => {
+      if (!store.has(from)) throw new Error('ENOENT');
+      store.set(to, store.get(from));
+      store.delete(from);
+    },
+    mkdirSync: () => {},
+    unlinkSync: () => {}
+  };
+}
+
+testAsync('行为：会话结束后释放显示，归还 display 并删除 token', async () => {
+  const { VncDisplayManager } = require(path.join(ROOT, 'app/vnc_manager.js'));
+  const tokenFile = '/tmp/novnc-tokens-release-test';
+  const fakeFs = makeFakeDisplayFs();
+  fakeFs.store.set(tokenFile, 'default: 127.0.0.1:5900\n');
+  const children = [];
+  const mgr = new VncDisplayManager({
+    tokenFile,
+    fs: fakeFs,
+    spawnImpl: () => {
+      const child = makeFakeDisplayChild();
+      children.push(child);
+      return child;
+    },
+    probePort: async () => true,
+    log: () => {},
+    killTimeoutMs: 50
+  });
+
+  const a = await mgr.ensure('accA');
+  await mgr.ensure('accB');
+  assert.ok(/accA: 127\.0\.0\.1:5901/.test(fakeFs.store.get(tokenFile)), '前置：token 必须已写入');
+
+  const released = await mgr.release('accA', { reason: 'viewer-stopped' });
+  assert.strictEqual(released, true, '有分配时 release 必须返回 true');
+  assert.strictEqual(mgr.get('accA'), null, '释放后不得再持有该账号的显示');
+  assert.ok(!/accA:/.test(fakeFs.store.get(tokenFile)), '释放后必须删除该账号 token，否则 noVNC 会连到已关闭的显示');
+  assert.ok(/accB: 127\.0\.0\.1:5902/.test(fakeFs.store.get(tokenFile)), '不得影响其它账号的 token 映射');
+  assert.ok(!mgr.list().some((item) => item.token === 'accA'), 'list() 不得再列出已释放的账号');
+  assert.ok(children.some((c) => c.signals.includes('SIGTERM')), '必须先 SIGTERM 让 x11vnc/Xvfb 自行收尾');
+
+  // 归还 display 后，同一账号重新查看应能重新拿到显示（复用最小号 :100）
+  const again = await mgr.ensure('accA');
+  assert.strictEqual(again.display, ':100', '释放后重新分配必须复用归还的显示号');
+  assert.strictEqual(await mgr.release('nobody'), false, '未分配的账号 release 必须是无害的 no-op');
+});
+
+testAsync('行为：空闲回收必须跳过仍在跑浏览器的账号', async () => {
+  const { VncDisplayManager } = require(path.join(ROOT, 'app/vnc_manager.js'));
+  const tokenFile = '/tmp/novnc-tokens-sweep-test';
+  const fakeFs = makeFakeDisplayFs();
+  fakeFs.store.set(tokenFile, 'default: 127.0.0.1:5900\n');
+  const mgr = new VncDisplayManager({
+    tokenFile,
+    fs: fakeFs,
+    spawnImpl: () => makeFakeDisplayChild(),
+    probePort: async () => true,
+    log: () => {},
+    killTimeoutMs: 50
+  });
+
+  await mgr.ensure('busyAcc');
+  await mgr.ensure('idleAcc');
+  mgr.lastUsedAt.set('busyAcc', 0);
+  mgr.lastUsedAt.set('idleAcc', 0);
+
+  const released = await mgr.sweep({ idleMs: 1000, isBusy: (id) => id === 'busyAcc', now: Date.now() });
+  assert.deepStrictEqual(released, ['idleAcc'], '只回收空闲且不忙的显示');
+  assert.ok(mgr.get('busyAcc'), '仍在使用显示的账号绝不能被回收');
+  assert.strictEqual(mgr.get('idleAcc'), null, '空闲账号的显示必须被回收');
+});
+
+test('行为：按 /proc cmdline 回捞残留 Xvfb（参数是 NUL 分隔）', () => {
+  const { VncDisplayManager } = require(path.join(ROOT, 'app/vnc_manager.js'));
+  const fakeFs = {
+    readdirSync: (dir) => (dir === '/proc' ? ['1', '99', '4242', 'self'] : []),
+    readFileSync: (file) => {
+      if (file === '/proc/1/cmdline') return 'node\x00server.js\x00';
+      if (file === '/proc/4242/cmdline') return 'Xvfb\x00:100\x00-screen\x000\x001280x800x24\x00-nolisten\x00tcp\x00';
+      if (file === '/proc/99/cmdline') return 'Xvfb\x00:1000\x00-screen\x000\x001280x800x24\x00';
+      throw new Error('ENOENT');
+    }
+  };
+  const mgr = new VncDisplayManager({ fs: fakeFs, log: () => {}, platform: 'linux' });
+  assert.deepStrictEqual(mgr._findPidsByCmdline('Xvfb :100 '), [4242], '必须能匹配 NUL 分隔的 cmdline，且不能误伤 :1000');
+  assert.deepStrictEqual(mgr._findPidsByCmdline('-display :100 '), [], '没有匹配时必须返回空数组');
+});
+
+test('静态：容器 PID 1 必须是 init，负责回收被 reparent 的僵尸进程', () => {
+  const dockerfile = read('Dockerfile');
+  const flat = dockerfile.replace(/\s*\\\n\s*/g, ' ').replace(/\n\s*/g, ' ');
+  assert.ok(/apt-get install[^&]*\btini\b/.test(flat), '镜像必须安装 tini');
+  assert.ok(/ENTRYPOINT \["\/usr\/bin\/tini", "--", /.test(dockerfile), 'tini 必须作为 PID 1 启动入口，否则 Chromium 孙进程会堆积为 <defunct>');
+  assert.ok(/exec "\$@"/.test(read('docker/entrypoint.sh')), '入口脚本必须 exec 主进程，保持 tini 为 PID 1');
+});
+
+test('静态：各平台会话结束时必须释放账号显示', () => {
+  const migu = read('app/migu/migu_client.js');
+  const cloudphone = read('app/cloudphone/web_keepalive_client.js');
+  const server = read('server.js');
+  assert.ok(/vncManager\.release\(this\.account\.id/.test(migu), '咪咕关闭画面/结束会话必须释放显示');
+  assert.ok(/_releaseDisplayIfIdle\(/.test(migu), '咪咕必须按“无浏览器占用”判断后再释放');
+  assert.ok(/vncManager\.release\(this\.account\.id/.test(cloudphone), '云手机有头查看结束必须释放显示');
+  assert.ok(/releaseDisplay = true/.test(cloudphone), '释放必须可通过参数关闭（接管场景复用同一块显示）');
+  assert.ok(/startVncDisplayReaper\(\)/.test(server), '服务启动时必须启用空闲显示兜底回收');
+  assert.ok(/releaseDisplay: false/.test(server), '接管场景不得释放正在复用的显示');
+});
+
+testAsync('行为：没有账号独立显示或登录态时不得启动有头查看', async () => {
+  const account = { id: 'acc_test', name: 'test', platform: 'cloudphone', enabled: true, features: { keepAlive: true } };
+  const client = new CloudPhoneClient(account, {});
+  await assert.rejects(
+    () => client.startHeadfulViewer({ display: '', phoneId: 'p1' }),
+    /独立显示/,
+    '没有账号显示时必须拒绝'
+  );
+  await assert.rejects(
+    () => client.startHeadfulViewer({ display: ':100', phoneId: 'p1' }),
+    /登录态/,
+    '没有保存登录态时必须拒绝'
+  );
+  assert.strictEqual(client.process, null, '拒绝时不得拉起任何浏览器进程');
+});
+
+test('静态：咪咕画面在线时不得再拉起/重连原生链（同设备顶号）', () => {
+  const client = read('app/migu/migu_client.js');
+  assert.ok(
+    /_attachNativeSession\(\)[\s\S]{0,900}?if \(this\.viewerActive\)/.test(client),
+    '画面在线时 _attachNativeSession 必须跳过并关闭已有原生链'
+  );
+  assert.ok(
+    /if \(this\.viewerActive\) return true;/.test(client),
+    '画面在线时 startKeepAliveWorker 不得重新拉起原生链'
+  );
+  assert.ok(
+    /_onSocketClosed[\s\S]{0,2200}?if \(this\.viewerActive\)[\s\S]{0,300}?不再重连/.test(client),
+    '画面在线时原生链断开不得自动重连（4002 same dev connected 会中断游戏会话）'
+  );
+});
+
+test('静态：咪咕长链必须无限重连，短暂断网不得判死会话', () => {
+  const client = read('app/migu/migu_client.js');
+  const constants = read('app/migu/migu_constants.js');
+  assert.ok(
+    /reconnectForever: env\.MIGU_RECONNECT_FOREVER !== '0'/.test(constants),
+    '默认必须无限重连，否则一次短断网就会终结会话并重置云电脑'
+  );
+  assert.ok(
+    /DEFAULT_RECONNECT_BACKOFF_MS = \[1000, 3000, 5000, 10000, 20000, 30000, 60000\]/.test(constants),
+    '退避序列必须在 60 秒封顶后持续重试，不能 5 次就放弃'
+  );
+  assert.ok(/RECONNECT_MAX_DELAY_MS = 60 \* 1000/.test(constants), '必须定义重连延迟上限');
+  assert.ok(
+    /_onSocketClosed[\s\S]{0,2600}?this\._shouldReconnect\(\)/.test(client),
+    '断开后必须走无限重连判断，而不是直接按次数用尽判死'
+  );
+  assert.ok(
+    /_scheduleReconnect\(reason = ''\)[\s\S]{0,1600}?this\._connect\(this\.session\)/.test(client),
+    '必须定义 _scheduleReconnect（同步建连失败路径也会调用）'
+  );
+  assert.ok(
+    /_shouldReconnect\(\)[\s\S]{0,400}?this\.config\.reconnectForever[\s\S]{0,120}?return true/.test(client),
+    '无限模式下即使重试很多次也必须返回 true'
+  );
+  assert.ok(
+    /_sessionUsable\(\)[\s\S]{0,500}?本地不做 TTL 判死/.test(client),
+    '不得按 capturedAt 本地判死会话，否则面板重启后无法用原 join 帧续命'
+  );
+});
+
+test('行为：咪咕普通断链只重连、不清会话', () => {
+  const { MiguClient } = require('../app/migu/migu_client');
+  const client = new MiguClient({ id: 't_migu_1', name: 't_migu_1', platform: 'migu' }, {
+    launcher: {},
+    config: {
+      reconnectForever: true,
+      reconnectBackoffMs: [1000, 3000, 5000, 10000, 20000, 30000, 60000],
+      reconnectMaxDelayMs: 60000,
+      reconnectJitterRatio: 0
+    }
+  });
+  client.session = { wsUrl: 'wss://example.invalid/v1/endpoint', joinFrame: Buffer.alloc(5), capturedAt: 1 };
+  client.state = 'active';
+  client._onSocketClosed(1006, '');
+  assert.ok(client.session, '普通断链必须保留会话，不得判死');
+  assert.strictEqual(client.state, 'reconnecting', '普通断链必须进入重连状态');
+  assert.ok(client.reconnectTimer, '普通断链必须安排重连');
+  assert.strictEqual(client._sessionUsable(), true, '长跑会话不得因 capturedAt 过期被本地判死');
+  client.stopping = true;
+  client._clearTimers();
+});
+
+test('行为：咪咕重连退避封顶且无限模式下永不放弃', () => {
+  const { MiguClient } = require('../app/migu/migu_client');
+  const client = new MiguClient({ id: 't_migu_2', name: 't_migu_2', platform: 'migu' }, {
+    launcher: {},
+    config: {
+      reconnectForever: true,
+      reconnectBackoffMs: [1000, 3000, 5000, 10000, 20000, 30000, 60000],
+      reconnectMaxDelayMs: 60000,
+      reconnectJitterRatio: 0
+    }
+  });
+  client.session = { wsUrl: 'wss://example.invalid/v1/endpoint', joinFrame: Buffer.alloc(5), capturedAt: 1 };
+  client.reconnectAttempts = 0;
+  assert.strictEqual(client._reconnectDelay(), 1000, '首次重连 1 秒');
+  client.reconnectAttempts = 3;
+  assert.strictEqual(client._reconnectDelay(), 10000, '按退避序列递增');
+  client.reconnectAttempts = 99;
+  assert.strictEqual(client._reconnectDelay(), 60000, '超过序列后必须封顶 60 秒');
+  assert.strictEqual(client._shouldReconnect(), true, '无限模式下重试很多次也必须继续');
+});
+
+test('行为：咪咕续期间隔按 command 38 的 TTL 自适应', () => {
+  const { MiguClient } = require('../app/migu/migu_client');
+  const client = new MiguClient({ id: 't_migu_3', name: 't_migu_3', platform: 'migu' }, {
+    launcher: {},
+    config: { renewIntervalMs: 50 * 60 * 1000, renewTtlRatio: 0.5 }
+  });
+  assert.strictEqual(client._renewIntervalMs(), 50 * 60 * 1000, '没有 TTL 时使用兜底间隔');
+
+  const token = '2-100000000-2000_demoflow01';
+  const inner = Buffer.concat([
+    miguProtocol.encodeVarintField(1, 1792991907),
+    miguProtocol.encodeBytesField(2, Buffer.from(token)),
+    miguProtocol.encodeBytesField(3, Buffer.from('AbC123'))
+  ]);
+  const status = Buffer.concat([
+    miguProtocol.encodeBytesField(2, Buffer.from('ok')),
+    miguProtocol.encodeVarintField(3, 4300000)
+  ]);
+  const f3 = Buffer.concat([
+    miguProtocol.encodeBytesField(1, inner),
+    miguProtocol.encodeBytesField(2, status)
+  ]);
+  const payload = Buffer.concat([
+    miguProtocol.encodeFixed32Field(2, 6),
+    miguProtocol.encodeBytesField(3, f3)
+  ]);
+  client.state = 'active';
+  client._onMessage(miguProtocol.buildFrame(miguConstants.CMD.RENEW_RESP, payload));
+  assert.strictEqual(client.ttlHintMs, 4300000, '必须记录 command 38 的 TTL');
+  assert.ok(client.sessionExpiresAt > Date.now(), '必须按 TTL 更新会话到期时间');
+  assert.strictEqual(client._renewIntervalMs(), 2150000, '拿到 TTL 后必须取一半作为续期间隔');
+  client._clearTimers();
+});
+
+test('静态：咪咕查看器必须会话续期、模拟真人操作并按保数据策略处理 2007', () => {
+  const py = read('app/migu/migu_launch.py');
+  const viewer = read('app/migu/migu_viewer.js');
+  const client = read('app/migu/migu_client.js');
+  assert.ok(
+    /WS_CAPTURE_INIT/.test(py) && /context\.add_init_script\(WS_CAPTURE_INIT\)/.test(py),
+    '必须在页面脚本前注入 WebSocket 捕获，才能拿到页面自己的 union-access 连接'
+  );
+  assert.ok(
+    /CMD_RENEW_REQ = 37/.test(py) && /def build_renew_frame/.test(py),
+    '必须实现 command 37 续期帧（与 migu_protocol.buildRenew 字节一致）'
+  );
+  assert.ok(
+    /MIGU_RENEW_INTERVAL_MS/.test(py) && /pg\.evaluate\(RENEW_JS/.test(py),
+    '画面在线期间必须定期在页面 WS 上补发续期，避免 71.7 分钟会话 TTL 到期'
+  );
+  assert.ok(
+    /游戏已退出/.test(py) && /游戏开小差了/.test(py) && /99999/.test(py),
+    '必须同时识别「游戏已退出 / 2007」与「游戏开小差了 / 99999」'
+  );
+  assert.ok(
+    /CLICK_TEXT_JS/.test(py) && /clickedRestart/.test(py) && /action/.test(py),
+    '必须保留「重启 / 继续游戏」的识别与点击代码'
+  );
+  assert.ok(
+    /继续游戏/.test(py) && /hasTip/.test(py),
+    '出现「温馨提示」时必须自动点「继续游戏」（不新建会话）'
+  );
+  assert.ok(
+    /_env_flag\("MIGU_AUTO_RESTART", False\)/.test(py),
+    '保数据策略：2007「游戏已退出」默认不得自动重启'
+  );
+  assert.ok(
+    /should_click = \(\s*auto_restart if action == "重启"\s*else \(auto_continue and action == "继续游戏"\)/.test(py),
+    '「继续游戏」会真正开始游戏会话，必须由调用方显式开启才自动点（手动查看时交给用户）'
+  );
+  assert.ok(
+    /_env_flag\("MIGU_AUTO_CONTINUE", False\)/.test(py),
+    'MIGU_AUTO_CONTINUE 默认必须是关闭的：自动点击会顶掉正在使用的会话并重启桌面'
+  );
+  assert.ok(
+    /event\.event === 'game_exit'/.test(viewer) && /this\.onGameExit\(info\)/.test(viewer),
+    'MiguViewer 必须处理 game_exit，并在未自动重启时触发告警'
+  );
+  assert.ok(
+    /onGameExit: \(info\) => this\._onViewerGameExit\(info\)/.test(client)
+      && /保数据策略未自动重启/.test(client),
+    'MiguClient 必须把未自动重启的游戏退出推送通知给用户'
+  );
+  assert.ok(
+    /dialog_reloaded/.test(py) && /pg\.reload\(wait_until="domcontentloaded"/.test(py),
+    '刷新页面兜底代码仍需保留，但必须默认关闭'
+  );
+  assert.ok(
+    /_env_flag\("MIGU_AUTO_RELOAD", False\)/.test(py)
+      && /auto_reload and not state\.get\("dialog_reloaded"\)/.test(py),
+    '刷新会重新进入云电脑并重置现场，必须只在显式 MIGU_AUTO_RELOAD=1 时执行'
+  );
+  assert.ok(
+    /MIGU_ACTIVITY_SEC/.test(py) && /def simulate_user_activity/.test(py),
+    '长时间挂机必须周期性模拟真人操作，而不是只按一次 F15'
+  );
+  assert.ok(
+    /page\.mouse\.move\(/.test(py) && /page\.mouse\.wheel\(/.test(py)
+      && /page\.keyboard\.press\(key\)/.test(py),
+    '模拟操作必须包含平滑鼠标移动、滚轮与安全按键'
+  );
+  assert.ok(
+    /USER_ACTIVITY_INIT/.test(py) && /add_init_script\(USER_ACTIVITY_INIT\)/.test(py)
+      && /activity_quiet_sec/.test(py),
+    '真人正在操作画面时模拟动作必须让路'
+  );
+  assert.ok(
+    /MIGU_ACTIVITY_CLICK/.test(py) && /activity_page_ready/.test(py),
+    '点击必须可配置且只在云电脑画面上执行，登录/错误弹窗期间不得动鼠标'
+  );
+  assert.ok(
+    !/anti_idle_key/.test(py) && /activity_sec/.test(py),
+    '旧的单一 F15 防挂机必须被真人操作模拟取代'
+  );
+  assert.ok(
+    /disable-background-timer-throttling/.test(py) && /disable-backgrounding-occluded-windows/.test(py),
+    'Xvfb 下的查看器必须关闭后台节流，避免页面计时器/WebRTC 停摆'
+  );
+  assert.ok(
+    /browser\.is_connected\(\)/.test(py) && /咪咕画面页面已关闭/.test(py),
+    '页面/浏览器关闭必须退出侧车，不能永久空转并锁死 viewerActive'
+  );
+});
+
+test('静态：咪咕查看器必须上报模拟真人操作状态', () => {
+  const viewer = read('app/migu/migu_viewer.js');
+  const client = read('app/migu/migu_client.js');
+  assert.ok(
+    /event\.event === 'activity'/.test(viewer) && /this\.activityCount \+= 1/.test(viewer),
+    'MiguViewer 必须处理 activity 事件并累计次数'
+  );
+  assert.ok(
+    /viewerActivityAt: this\.viewer/.test(client) && /viewerActivityCount: this\.viewer/.test(client),
+    'getStatus 必须暴露最近一次模拟操作时间与次数'
+  );
+  assert.ok(
+    /lastActivityAt: this\.viewer/.test(client) && /lastActivity: this\.viewer/.test(client),
+    'getViewerStatus 必须暴露模拟操作详情'
+  );
+});
+
+// 组 39 · 移动端账号平台筛选栏横向滑动
+group('组 39 · 移动端账号平台筛选栏横向滑动');
+
+test('静态：移动端筛选栏必须可横向滑动且不影响桌面布局', () => {
+  const html = read('app/static/index.html');
+  const css = read('app/static/style.css');
+  assert.ok(/class="section-actions"/.test(html), '筛选栏容器必须有可定位的 class');
+  assert.ok(
+    /#account-view-tabs-group\s*\{[^}]*flex:\s*1 1 auto;[\s\S]{0,240}?overflow-x:\s*auto;/.test(css),
+    '移动端筛选栏必须可横向滑动，不能被视口裁掉'
+  );
+  assert.ok(
+    /#account-view-tabs-group \.btn-sm\s*\{[^}]*flex:\s*0 0 auto;/.test(css),
+    '筛选按钮不得被压缩，必须保持单行可滑动'
+  );
+  assert.ok(/-webkit-overflow-scrolling:\s*touch/.test(css), '手机端必须启用惯性滑动');
+});
+
+// ============================================================================
+// 组 40 · 重试风暴抑制（2026-10-29 线上实测）
+// ----------------------------------------------------------------------------
+// 线上两个账号在一天内刷出：mxs1528412 8404 次 TLS 握手失败（数据面 2–4 秒
+// 一轮重拨）、13938959419.w79f6f 2381 次「交互登录被限流拦截」（桌面刷新失败
+// 后每个 20s tick 都重试登录）。两者机理相同：失败路径不推进时间戳、不设封禁。
+// 契约：
+//   1) 桌面列表刷新失败也必须推进刷新时间戳，不得跟随 tick 重试；
+//   2) 登录被限流/需要人工验证时必须进入封禁窗口，窗口内一次登录接口都不打；
+//   3) 数据面切片提前中断必须指数退避，跑满的切片不引入延迟。
+// ============================================================================
+group('组 40 · 重试风暴抑制（失败路径必须推进时间戳 / 进入封禁窗口）');
+
+function makeEcloudClient() {
+  const { EcloudClient } = require(path.join(ROOT, 'app/ecloud/ecloud_client.js'));
+  return new EcloudClient(
+    { id: 'ec_storm_test', platform: 'ecloud', name: '风暴账号', features: {} },
+    {
+      appendLog: () => {}, sendNotification: () => {}, saveConfig: () => {},
+      resolveTaskEnabled: () => ({ enabled: true, reason: '' })
+    }
+  );
+}
+
+testAsync('行为：桌面列表刷新失败也必须推进刷新时间戳（否则每 tick 重试登录）', async () => {
+  const client = makeEcloudClient();
+  client.ensureSession = async () => { throw new Error('登录被限流：账号已锁定'); };
+  const before = client._lastDesktopRefreshAt;
+
+  const list = await client.refreshDesktops();
+  assert.deepStrictEqual(list, [], '失败时返回已有列表（不得抛到调用方）');
+  assert.ok(client._lastDesktopRefreshAt > before, '失败也必须推进刷新时间戳');
+  assert.ok(
+    Date.now() - client._lastDesktopRefreshAt < 1000,
+    '刷新时间戳必须落在本次失败时刻，而不是保持 0'
+  );
+});
+
+testAsync('行为：登录封禁窗口内不得调用任何登录接口', async () => {
+  const client = makeEcloudClient();
+  let calls = 0;
+  client.startEngine = async () => { calls += 1; };
+  client.engine = {
+    request: async () => { calls += 1; return { restored: false }; },
+    loginBegin: async () => { calls += 1; return { status: 'success' }; }
+  };
+  client._loginBlockedUntil = Date.now() + 60000;
+  client._loginBlockedReason = '登录被平台限流';
+
+  await assert.rejects(() => client.ensureSession(), /限流/, '封禁窗口内必须直接拒绝');
+  assert.strictEqual(calls, 0, '封禁窗口内一次登录接口都不许打 —— 这正是 20s 一轮刷屏的成因');
+});
+
+testAsync('行为：平台返回锁定必须按 unlockInSec 设置封禁窗口', async () => {
+  const client = makeEcloudClient();
+  client.startEngine = async () => {};
+  client.engine = {
+    request: async () => ({ restored: false }),
+    loginBegin: async () => ({ status: 'locked', error: '10 分钟内重登不得超过 3 次', unlockInSec: 300 })
+  };
+
+  await assert.rejects(() => client.ensureSession(), /限流/);
+  const waitMs = client._loginBlockedUntil - Date.now();
+  assert.ok(waitMs > 250000 && waitMs <= 300000, `封禁窗口必须贴合 unlockInSec（实际 ${Math.round(waitMs / 1000)}s）`);
+  assert.ok(/限流/.test(client._loginBlockedReason), '封禁原因必须可读');
+});
+
+testAsync('行为：数据面切片提前中断必须指数退避，跑满的切片不退避', async () => {
+  const { YdpcClient } = require(path.join(ROOT, 'app', 'ydpc', 'ydpc_client.js'));
+  const client = new YdpcClient({ id: 'yd_storm', name: '测试账号', vms: [], features: {} }, {
+    appendLog: () => {}, sendNotification: () => {}, saveConfig: () => {}
+  });
+  const task = { running: true, stopFlag: false };
+
+  assert.strictEqual(
+    client._sliceRedialDelayMs(task, { elapsedSec: 900, healthy: true, holdSec: 900 }),
+    0,
+    '跑满 15 分钟的切片不得引入任何延迟'
+  );
+  const ladder = [];
+  for (let i = 0; i < 6; i += 1) {
+    ladder.push(client._sliceRedialDelayMs(task, { elapsedSec: 2, healthy: false, holdSec: 900 }));
+  }
+  assert.deepStrictEqual(
+    ladder,
+    [60000, 120000, 240000, 480000, 960000, 1800000],
+    '提前中断必须指数退避并封顶 30 分钟 —— 否则稳定失败账号仍会每分钟重拨一次'
+  );
+  assert.strictEqual(
+    client._sliceRedialDelayMs(task, { elapsedSec: 900, healthy: true, holdSec: 900 }),
+    0,
+    '恢复健康后必须清零退避计数'
+  );
+  assert.strictEqual(task._sliceRetry, 0, '退避计数必须真的被清零');
+
+  // 健康切片走异步入口也不得真的 sleep
+  const t0 = Date.now();
+  const waited = await client._sliceRedialBackoff(task, { elapsedSec: 900, healthy: true, holdSec: 900, name: 'x' });
+  assert.strictEqual(waited, 0);
+  assert.ok(Date.now() - t0 < 200, '健康切片不得产生等待');
+});
+
+testAsync('YDPC：SOHO 账号密码/验证码错误必须熔断，不能按 60s 反复登录刷屏', async () => {
+  const { YdpcClient } = require(path.join(ROOT, 'app', 'ydpc', 'ydpc_client.js'));
+  const logs = [];
+  const acc = { name: 'auth-test', user: 'user1', password: 'bad-pass', features: {}, stats: {}, vms: [] };
+  const client = new YdpcClient(acc, {
+    appendLog: (src, msg, level) => logs.push({ src, msg, level }),
+    sendNotification: () => {},
+    saveConfig: () => {}
+  });
+  let loginCalls = 0;
+  client.sohoClient.login = async () => { loginCalls++; throw new Error('账号或密码错误'); };
+
+  const first = await client.login();
+  assert.strictEqual(first.success, false);
+  assert.strictEqual(first.blocked, true);
+  assert.strictEqual(first.fatal, true);
+  assert.ok(Number(acc.stats.ydpcAuthBlockedUntil) > Date.now(), '必须写入 6 小时熔断截止时间');
+  assert.ok(/账号或密码错误/.test(acc.stats.lastYdpcAuthError || ''), '必须保存可读失败原因');
+
+  const second = await client.login();
+  assert.strictEqual(second.blocked, true);
+  assert.strictEqual(loginCalls, 1, '熔断期内不得再次调用 SOHO 登录接口');
+  assert.ok(logs.filter(l => /SOHO 登录失败/.test(l.msg)).length === 1, '熔断期不得刷重复失败日志');
+
+  client.clearAuthBlock();
+  assert.ok(!acc.stats.ydpcAuthBlockedUntil, '解除熔断必须清理 stats 截止时间');
+  client.sohoClient.login = async () => ({ userId: 'u1' });
+  const recovered = await client.login();
+  assert.strictEqual(recovered.success, true, '重新验证/修改凭据后必须恢复登录');
+});
+
+test('静态：两条数据面分支都必须接上重拨退避', () => {
+  const code = stripComments(read('app/ydpc/ydpc_client.js'));
+  const hits = code.match(/await this\._sliceRedialBackoff\(task, \{/g) || [];
+  assert.strictEqual(hits.length, 2, 'TLS 与 raw 两条分支都必须接上退避');
+  assert.ok(/_sliceRedialDelayMs\(/.test(code), '退避阶梯必须是可单测的纯函数');
+});
+
+// ============================================================================
+// 组 41 · 云手机 Node 原生 API 保活（native 模式）
+// ----------------------------------------------------------------------------
+// 账号级 opt-in：不用浏览器，Node 直接签名调用平台接口做日常重进。
+// 关键契约：列表级 401 才算登录失效；单端点 auth 失败不升级；成功必须有平台确认。
+// ============================================================================
+function nativeStorageState() {
+  const now = Math.floor(Date.now() / 1000);
+  return JSON.stringify({
+    cookies: [
+      { name: 'smidV2', value: 'dev-cookie', domain: '.139.com', expires: now + 3600 },
+      { name: 'expired', value: 'x', domain: 'cloud.139.com', expires: now - 10 },
+      { name: 'other', value: 'y', domain: 'example.com', expires: now + 3600 }
+    ],
+    origins: [{
+      origin: 'https://cloud.139.com',
+      localStorage: [
+        { name: 'nToken', value: 'token-abc' },
+        { name: 'smidV2', value: 'dev-abc' }
+      ]
+    }]
+  });
+}
+
+function nativeAccount(extra = {}) {
+  return {
+    id: 'cp_native',
+    platform: 'cloudphone',
+    name: '原生测试',
+    user: '13900000000',
+    enabled: true,
+    features: { keepAlive: true },
+    nativeKeepAlive: true,
+    browserStorageState: nativeStorageState(),
+    ...extra
+  };
+}
+
+function fakeResponse(status, body) {
+  return { status, text: async () => JSON.stringify(body) };
+}
+
+const okEnvelope = data => ({ header: { status: '200' }, data });
+
+test('cloudphone native：签名算法与 Python 侧车一致', () => {
+  const crypto = require('crypto');
+  const worker = read('app/cloudphone/web_keepalive.py');
+  const pick = name => {
+    const hit = new RegExp(`${name} = "([^"]+)"`).exec(worker);
+    assert.ok(hit, `Python 侧车必须保留 ${name}`);
+    return hit[1];
+  };
+  assert.strictEqual(nativeClient.PLATFORM_API.appId, pick('PLATFORM_APP_ID'));
+  assert.strictEqual(nativeClient.PLATFORM_API.appSecret, pick('PLATFORM_APP_SECRET'));
+  assert.strictEqual(nativeClient.PLATFORM_API.clientId, pick('PLATFORM_CLIENT_ID'));
+  assert.strictEqual(nativeClient.PLATFORM_API.clientKey, pick('PLATFORM_CLIENT_KEY'));
+
+  const headers = nativeClient.buildSignedHeaders(
+    { token: 't', deviceId: 'd', cookieHeader: 'a=b' },
+    { requestId: 'rid', timestamp: 1700000000000 }
+  );
+  const expected = crypto.createHash('md5')
+    .update('rid' + nativeClient.PLATFORM_API.appId + 't'
+      + nativeClient.PLATFORM_API.appSecret + '1700000000000')
+    .digest('hex');
+  assert.strictEqual(headers.sign, expected, '签名串必须是 requestId+appId+token+secret+timestamp');
+  assert.strictEqual(headers.token, 't');
+  assert.strictEqual(headers.deviceId, 'd');
+  assert.strictEqual(headers.Cookie, 'a=b');
+  assert.strictEqual(headers['x-kpcc-clientid'], nativeClient.PLATFORM_API.clientId);
+  assert.strictEqual(headers.platform, 'h5');
+});
+
+test('cloudphone native：storageState 解析 nToken / smidV2 / 139 cookie', () => {
+  const auth = nativeClient.parseStorageState(nativeStorageState());
+  assert.strictEqual(auth.ok, true);
+  assert.strictEqual(auth.token, 'token-abc');
+  assert.strictEqual(auth.deviceId, 'dev-abc');
+  assert.ok(auth.cookieHeader.includes('smidV2=dev-cookie'));
+  assert.ok(!auth.cookieHeader.includes('expired='), '过期 cookie 必须丢弃');
+  assert.ok(!auth.cookieHeader.includes('other='), '非 139 域 cookie 必须丢弃');
+
+  const missing = nativeClient.parseStorageState(JSON.stringify({ cookies: [], origins: [] }));
+  assert.strictEqual(missing.ok, false);
+  assert.strictEqual(missing.sessionExpired, true);
+});
+
+test('cloudphone native：鉴权失败/瞬时错误/成功三态区分', () => {
+  const expired = nativeClient.classifyResponse({ http: 401, json: { header: { status: '401', errMsg: '登录态失效' } } });
+  assert.strictEqual(expired.sessionExpired, true);
+  assert.strictEqual(expired.transient, false);
+
+  const transient = nativeClient.classifyResponse({ http: 200, json: { header: { status: '50008', message: 'Overprovisioning backup in progress. Please try again later.' } } });
+  assert.strictEqual(transient.sessionExpired, false, '50008 不得触发重新登录');
+  assert.strictEqual(transient.transient, true);
+
+  const ok = nativeClient.classifyResponse({ http: 200, json: okEnvelope({ x: 1 }) });
+  assert.strictEqual(ok.ok, true);
+  assert.strictEqual(ok.sessionExpired, false);
+
+  const skew = nativeClient.classifyResponse({ http: 200, json: { header: { status: '500', errMsg: 'timestamp已失效' } } });
+  assert.strictEqual(skew.clockSkew, true, 'timestamp 失效必须识别为主机时间不同步');
+  assert.strictEqual(skew.sessionExpired, false, '时间不同步不能要求重新登录');
+});
+
+testAsync('cloudphone native：probePhone 平台确认成功并刷新每机 token', async () => {
+  const account = nativeAccount();
+  let saves = 0;
+  const calls = [];
+  const fetchImpl = async (url) => {
+    const pathname = new URL(url).pathname;
+    calls.push(pathname);
+    if (pathname.endsWith('/instancePrepareV2')) {
+      return fakeResponse(200, okEnvelope({ devicePrepareInfos: [{ status: '0' }] }));
+    }
+    if (pathname.endsWith('/user/instance/auth')) {
+      return fakeResponse(200, okEnvelope({
+        deviceToken: 'dt-1',
+        resource: {
+          token: 'rt-1',
+          deviceId: 'rd-1',
+          rtc: { iceSignaling: { signaling_url: 'https://cpcommunication.buy.139.com:3000/' } }
+        }
+      }));
+    }
+    if (pathname.endsWith('/queryLastStreamInfo')) {
+      return fakeResponse(200, okEnvelope({ streamInfoList: [{ lastStreamTime: 123456 }] }));
+    }
+    if (pathname.endsWith('/device/prepareProgress')) {
+      return fakeResponse(200, okEnvelope({ status: 0 }));
+    }
+    return fakeResponse(500, { header: { status: '500' } });
+  };
+  const driver = new nativeClient.CloudphoneNativeClient({
+    account,
+    fetchImpl,
+    saveConfig: () => { saves++; },
+    now: () => 1700000000000
+  });
+  const result = await driver.probePhone('p1', '1', {
+    phone: { phoneId: 'p1', platformType: '1', lockStatus: 0, validStatus: 'NORMAL' }
+  });
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.source, 'native');
+  assert.strictEqual(result.platformConfirmed, true);
+  assert.strictEqual(result.screenVerified, false, '原生探针没有画面校验，不能谎报 true');
+  assert.strictEqual(result.progressBeforePrepare, '0', '运行中的机器 prepare 前应为 0');
+  assert.strictEqual(result.validStatus, 'NORMAL');
+  assert.strictEqual(result.lastStreamTime, 123456);
+  assert.ok(calls.some(item => item.endsWith('/instancePrepareV2')));
+  assert.ok(calls.some(item => item.endsWith('/user/instance/auth')));
+
+  const stored = JSON.parse(account.cloudphonePhoneSessions);
+  assert.strictEqual(stored.p1.deviceToken, 'dt-1');
+  assert.strictEqual(stored.p1.signalingUrl, 'https://cpcommunication.buy.139.com:3000/');
+  assert.ok(saves >= 1, '新 token 必须触发加密落盘');
+
+  // 同一 token 再探一次不得重复写盘。
+  const before = saves;
+  await driver.probePhone('p1', '1', {
+    phone: { phoneId: 'p1', platformType: '1', lockStatus: 0, validStatus: 'NORMAL' }
+  });
+  assert.strictEqual(saves, before, 'token 未变化时不得重复 saveConfig');
+});
+
+testAsync('cloudphone native：prepareProgress 2→0 才记平台确认', async () => {
+  const account = nativeAccount();
+  let progressCalls = 0;
+  const fetchImpl = async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname.endsWith('/device/prepareProgress')) {
+      progressCalls++;
+      // prepare 前是 1（已关机），prepare 后先 2（启动中），再 0（就绪）。
+      const status = progressCalls === 1 ? 1 : (progressCalls === 2 ? 2 : 0);
+      return fakeResponse(200, okEnvelope({ status }));
+    }
+    if (pathname.endsWith('/instancePrepareV2')) {
+      return fakeResponse(200, okEnvelope({ devicePrepareInfos: [{ status: '1' }] }));
+    }
+    if (pathname.endsWith('/user/instance/auth')) {
+      return fakeResponse(200, okEnvelope({ deviceToken: 'dt', resource: {} }));
+    }
+    return fakeResponse(200, okEnvelope({ streamInfoList: [] }));
+  };
+  const driver = new nativeClient.CloudphoneNativeClient({ account, fetchImpl, saveConfig: () => {} });
+  const result = await driver.probePhone('p1', '1', {
+    phone: { phoneId: 'p1', platformType: '1', lockStatus: 0 },
+    readyTimeoutMs: 10000
+  });
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.platformConfirmed, true);
+  assert.strictEqual(result.prepareProgress, '0');
+  assert.strictEqual(result.progressBeforePrepare, '1', '必须记录 prepare 前是“已关机”');
+  assert.ok(progressCalls >= 3, '必须轮询 prepareProgress 直到 0');
+});
+
+testAsync('cloudphone native：auth 50008 不影响已完成的拉起，只标记 token 未刷新', async () => {
+  const account = nativeAccount();
+  let authCalls = 0;
+  const fetchImpl = async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname.endsWith('/instancePrepareV2')) {
+      return fakeResponse(200, okEnvelope({ devicePrepareInfos: [{ status: '0' }] }));
+    }
+    if (pathname.endsWith('/user/instance/auth')) {
+      authCalls++;
+      return fakeResponse(200, { header: { status: '50008', message: 'Overprovisioning backup in progress. Please try again later.' } });
+    }
+    if (pathname.endsWith('/device/prepareProgress')) {
+      return fakeResponse(200, okEnvelope({ status: 0 }));
+    }
+    return fakeResponse(200, okEnvelope({ streamInfoList: [] }));
+  };
+  const driver = new nativeClient.CloudphoneNativeClient({
+    account, fetchImpl, saveConfig: () => {}, retries: 1
+  });
+  const result = await driver.probePhone('p1', '1', {
+    phone: { phoneId: 'p1', platformType: '1', lockStatus: 0, validStatus: 'NORMAL' }
+  });
+  // 平台的“拉起”已经成功（prepareProgress=0）；auth 只是 token 刷新。
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(result.platformConfirmed, true);
+  assert.strictEqual(result.prepareProgress, '0');
+  assert.strictEqual(result.authOk, false);
+  assert.ok(/Overprovisioning/.test(result.authMessage));
+  assert.strictEqual(result.sessionExpired, false, '50008 不得触发重新登录');
+  assert.strictEqual(result.transient, false);
+  assert.strictEqual(result.retryAfterMs, undefined);
+  assert.strictEqual(authCalls, 2, '50008 必须重试一次后放弃');
+  assert.ok(!account.cloudphonePhoneSessions, 'auth 失败时不得写入 deviceToken');
+});
+
+testAsync('cloudphone native：列表 401 才是账号级登录失效', async () => {
+  const account = nativeAccount();
+  const fetchImpl = async () => fakeResponse(401, { header: { status: '401', errMsg: '请重新登录' } });
+  const driver = new nativeClient.CloudphoneNativeClient({ account, fetchImpl, saveConfig: () => {} });
+  const listed = await driver.listPhones();
+  assert.strictEqual(listed.ok, false);
+  assert.strictEqual(listed.sessionExpired, true);
+});
+
+test('cloudphone native：协调器只按平台确认记成功，保留 null 语义', () => {
+  const now = 20_000_000;
+  const account = nativeAccount();
+  account.stats = { cloudphoneKnownPhones: [], cloudphoneProbes: {}, cloudphoneProbe: {} };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => null,
+    appendLog: () => {},
+    saveConfig: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'continuous' },
+    now: () => now
+  });
+  const phone = { phoneId: 'p1', platformType: '1', lockStatus: 0 };
+
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'native', platformConfirmed: true, screenVerified: false,
+    validStatus: 'NORMAL', prepareStatus: '0', authOk: true, lastStreamTime: 111, elapsedMs: 10
+  });
+  let record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.lastOk, true);
+  assert.strictEqual(record.source, 'native');
+  assert.strictEqual(record.screenVerified, false);
+  assert.strictEqual(record.platformConfirmed, true);
+  assert.strictEqual(record.lastProbeAt, now);
+  assert.strictEqual(record.nextRetryAt, 0);
+
+  // 原生驱动说 ok 但平台未确认 → 不得记成功。
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'native', platformConfirmed: false, screenVerified: false, validStatus: null
+  });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.lastOk, false);
+  assert.strictEqual(record.validStatus, null, 'validStatus=null 不得被转成空字符串');
+
+  // 原生确认成功后再走 H5 失败：画面失败不得把“平台已确认”覆盖成未确认。
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'native', platformConfirmed: true, screenVerified: false,
+    validStatus: 'NORMAL', prepareStatus: '0', prepareProgress: '0', authOk: true
+  });
+  coordinator._recordResult(account, phone, { ok: true, source: 'browser', screenVerified: false });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.lastOk, false, 'H5 未校验画面仍不能算完整成功');
+  assert.strictEqual(record.platformConfirmed, true, 'H5 失败不得覆盖原生平台确认');
+
+  // 浏览器探针原有契约不变：没有 screenVerified 不算成功。
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'native', platformConfirmed: false, screenVerified: false, validStatus: null
+  });
+  coordinator._recordResult(account, phone, { ok: true, source: 'browser', screenVerified: false });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.lastOk, false);
+  assert.strictEqual(record.platformConfirmed, false);
+});
+
+test('cloudphone probe：H5 进不去时 60 秒快速重试，多次失败后再退避（浏览器账号）', () => {
+  const now = 30_000_000;
+  const account = nativeAccount({ nativeKeepAlive: false });
+  account.stats = { cloudphoneKnownPhones: [], cloudphoneProbes: {}, cloudphoneProbe: {} };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => null,
+    appendLog: () => {},
+    saveConfig: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'hourly' },
+    now: () => now
+  });
+  const phone = { phoneId: 'p1', platformType: '1', lockStatus: 0 };
+  const fail = { ok: false, source: 'browser', screenVerified: false, retryAfterMs: 60000, message: '等待画面完全进入超时' };
+
+  coordinator._recordResult(account, phone, fail);
+  let record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.failCount, 1);
+  assert.strictEqual(record.nextRetryAt - now, 60000, '首次进不去必须 60 秒后重试');
+
+  for (let i = 2; i <= 5; i++) coordinator._recordResult(account, phone, fail);
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.failCount, 5);
+  assert.strictEqual(record.nextRetryAt - now, 60000, '前 5 次失败保持 60 秒快速重试');
+
+  coordinator._recordResult(account, phone, fail); // 6
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.failCount, 6);
+  assert.strictEqual(record.nextRetryAt - now, 5 * 60 * 1000, '第 6 次起放宽到 5 分钟');
+
+  for (let i = 7; i <= 10; i++) coordinator._recordResult(account, phone, fail);
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.failCount, 10);
+  assert.strictEqual(record.nextRetryAt - now, 5 * 60 * 1000);
+
+  coordinator._recordResult(account, phone, fail); // 11
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.failCount, 11);
+  assert.strictEqual(record.nextRetryAt - now, 30 * 60 * 1000, '连续 10 次失败后回到 30 分钟退避');
+
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'browser', screenVerified: true, wsState: 'websocket_active'
+  });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.failCount, 0, '进入云机内部后失败计数必须清零');
+  assert.strictEqual(record.nextRetryAt, 0);
+  assert.strictEqual(record.lastOk, true);
+});
+
+test('cloudphone probe：浏览器确认间隔跟随账号重进间隔（浏览器账号）', () => {
+  let now = 40_000_000;
+  const account = nativeAccount({ nativeKeepAlive: false });
+  account.stats = { cloudphoneKnownPhones: [], cloudphoneProbes: {}, cloudphoneProbe: {} };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => null,
+    appendLog: () => {},
+    saveConfig: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'hourly' },
+    now: () => now
+  });
+  const phone = { phoneId: 'p1', platformType: '1', lockStatus: 0 };
+
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'native', platformConfirmed: true, prepareProgress: '0', progressBeforePrepare: '0'
+  });
+  let record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.lastBrowserConfirmedAt, 0, '原生成功不得冒充浏览器确认');
+  assert.strictEqual(record.browserDueAt, 0);
+  assert.strictEqual(coordinator._browserConfirmationDue(account, phone), true, '从未浏览器确认必须排一次');
+
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'browser', screenVerified: true, wsState: 'websocket_active'
+  });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.lastBrowserConfirmedAt, now);
+  assert.strictEqual(coordinator._browserConfirmationDue(account, phone), false);
+
+  now += 60 * 60 * 1000 - 1000;
+  assert.strictEqual(coordinator._browserConfirmationDue(account, phone), false, '一个重进间隔内不重复拉起浏览器');
+  now += 2000;
+  assert.strictEqual(coordinator._browserConfirmationDue(account, phone), true, '满一个重进间隔必须重新确认');
+
+  // 【2026-11-17 CPU 优化】账号级重进间隔改 10 分钟只加速原生探针；
+  // 浏览器 H5 确认有独立下限（默认 1 小时），不得因此变成每 10 分钟启停一次 Chromium。
+  account.reentryIntervalSec = 600;
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'browser', screenVerified: true, wsState: 'websocket_active'
+  });
+  const confirmedAt = now;
+  now = confirmedAt + 600 * 1000 - 1000;
+  assert.strictEqual(coordinator._browserConfirmationDue(account, phone), false, 'H5 最小间隔内不得重复确认');
+  now = confirmedAt + 60 * 60 * 1000 - 1000;
+  assert.strictEqual(coordinator._browserConfirmationDue(account, phone), false,
+    '原生间隔 10 分钟时，H5 确认仍受 1 小时下限保护');
+  now += 2000;
+  assert.strictEqual(coordinator._browserConfirmationDue(account, phone), true,
+    '满 H5 最小间隔（1 小时）才重新拉起浏览器');
+
+  // 原生发现被关机：立刻排一次浏览器补确认。
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'native', platformConfirmed: true, prepareProgress: '0', progressBeforePrepare: '1'
+  });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.ok(record.browserDueAt > now, '关机后必须排浏览器补确认');
+  now += 1000;
+  assert.strictEqual(coordinator._browserConfirmationDue(account, phone), true);
+});
+
+test('cloudphone native：H5 失败不得拖住原生保活，画面异常独立计数', () => {
+  let now = 60_000_000;
+  const account = nativeAccount({ reentryIntervalSec: 300 });
+  account.stats = { cloudphoneKnownPhones: [], cloudphoneProbes: {}, cloudphoneProbe: {} };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => null,
+    appendLog: () => {},
+    saveConfig: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'continuous' },
+    now: () => now
+  });
+  const phone = { phoneId: 'p1', platformType: '1', lockStatus: 0 };
+
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'native', platformConfirmed: true, screenVerified: false,
+    prepareProgress: '0', prepareStatus: '0', progressBeforePrepare: '0', authOk: true
+  });
+  let record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.nextRetryAt, 0);
+  assert.strictEqual(record.platformConfirmed, true);
+
+  now += 5 * 60 * 1000;
+  coordinator._recordResult(account, phone, {
+    ok: false, source: 'browser', screenVerified: false, retryAfterMs: 60000,
+    message: '云机正在加载，video=0x0'
+  });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.nextRetryAt - now, 5 * 60 * 1000,
+    'H5 失败后原生保活仍按账号 5 分钟间隔重试，不得被 1 小时浏览器退避拖住');
+  assert.strictEqual(record.browserNextAt - now, 6 * 60 * 60 * 1000,
+    'H5 画面确认必须独立冷却 6 小时');
+  assert.strictEqual(record.platformConfirmed, true, 'H5 失败不得覆盖原生平台确认');
+  assert.strictEqual(record.streamFailCount, 1, '画面失败必须独立计数');
+  assert.strictEqual(record.streamFailSince, now, '从未成功确认过画面时从本次失败开始计时');
+
+  // 原生下一次成功只清平台失败计数，不清画面失败计数。
+  now += 5 * 60 * 1000;
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'native', platformConfirmed: true, screenVerified: false,
+    prepareProgress: '0', prepareStatus: '0', progressBeforePrepare: '0', authOk: true
+  });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.nextRetryAt, 0);
+  assert.strictEqual(record.streamFailCount, 1, '原生成功不得清零画面异常计数');
+
+  // H5 画面真正成功后才清空画面异常。
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'browser', screenVerified: true, wsState: 'websocket_active'
+  });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.streamFailCount, 0);
+  assert.strictEqual(record.streamFailSince, 0);
+  assert.strictEqual(record.lastBrowserConfirmedAt, now);
+  assert.strictEqual(record.browserNextAt, 0);
+  assert.strictEqual(record.platformConfirmed, true, 'H5 成功也不得清掉原生平台确认');
+
+  // 原生账号 H5 降频到 6 小时；原生 5 分钟探针不受影响。
+  assert.strictEqual(coordinator._browserConfirmationDue(account, phone), false);
+  now += 6 * 60 * 60 * 1000 - 1000;
+  assert.strictEqual(coordinator._browserConfirmationDue(account, phone), false,
+    '6 小时冷却期内不得拉起 Chromium');
+  now += 2000;
+  assert.strictEqual(coordinator._browserConfirmationDue(account, phone), true,
+    '满 6 小时才允许再次 H5 确认');
+});
+
+test('cloudphone probe：手动立即重进必须清除 H5 冷却窗口', () => {
+  const now = 80_000_000;
+  const account = nativeAccount();
+  account.stats = {
+    cloudphoneKnownPhones: [],
+    cloudphoneProbes: { p1: { browserNextAt: now + 6 * 60 * 60 * 1000 } },
+    cloudphoneProbe: {}
+  };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => null,
+    appendLog: () => {},
+    saveConfig: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'continuous' },
+    now: () => now
+  });
+  assert.strictEqual(coordinator.triggerNow(account.id, 'p1'), true);
+  const record = coordinator._probes(account).p1;
+  assert.strictEqual(record.browserNextAt, 0, '手动触发必须跳过 H5 冷却');
+  assert.strictEqual(record.browserDueAt, now, '手动触发必须安排一次 H5 真实验证');
+});
+
+test('cloudphone native：查看器出画面后，H5 网页失败不得再判画面卡死', () => {
+  let now = 90_000_000;
+  const account = nativeAccount({ reentryIntervalSec: 300 });
+  account.stats = {
+    cloudphoneKnownPhones: [{ phoneId: 'p1', platformType: '1' }],
+    cloudphoneProbes: {
+      p1: {
+        phoneId: 'p1', platformType: '1', lastOk: false, source: 'browser',
+        platformConfirmed: true, streamFailCount: 3, streamFailSince: now - 3 * 60 * 60 * 1000,
+        updating: true, updatingSince: now - 3 * 60 * 60 * 1000,
+        browserNextAt: now + 60 * 60 * 1000, prepareProgress: '0'
+      }
+    },
+    cloudphoneProbe: {}
+  };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => null,
+    appendLog: () => {},
+    saveConfig: () => {},
+    sendNotification: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'continuous' },
+    now: () => now
+  });
+  assert.strictEqual(coordinator.markViewerScreenOk(account, 'p1'), true);
+  let record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.lastOk, true);
+  assert.strictEqual(record.screenVerified, true);
+  assert.strictEqual(record.platformConfirmed, true);
+  assert.strictEqual(record.lastViewerOkAt, now);
+  assert.strictEqual(record.streamFailCount, 0);
+  assert.strictEqual(record.streamFailSince, 0);
+  assert.strictEqual(record.updating, false);
+  assert.strictEqual(record.browserNextAt, 0);
+
+  // 6 小时内查看器出过画面，H5 网页即使仍显示“更新中/加载中”，也只算网页自检失败。
+  now += 60 * 60 * 1000;
+  coordinator._recordResult(account, account.stats.cloudphoneKnownPhones[0], {
+    ok: false, source: 'browser', screenVerified: false,
+    message: '云机更新中，请稍后再试；video=0x0'
+  });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.platformConfirmed, true, '查看器健康证据必须保留平台确认');
+  assert.strictEqual(record.streamFailCount, 0, '查看器已出画面时 H5 失败不得累计画面卡死');
+  assert.strictEqual(record.streamFailSince, 0);
+  assert.strictEqual(record.updating, false, '查看器能出画面时不得标记平台更新中');
+  assert.strictEqual(record.lastH5ErrorAt, now, 'H5 网页失败只记录为网页自检错误');
+  assert.strictEqual(record.browserNextAt - now, 6 * 60 * 60 * 1000);
+
+  const server = read('server.js');
+  assert.ok(/markViewerScreenOk\(account, phoneId\)/.test(server), '查看器截图成功后必须刷新探针健康状态');
+  assert.ok(/CLOUDPHONE_VIEWER_FRAME_MIN_BYTES/.test(server) && /buffer\.length >= CLOUDPHONE_VIEWER_FRAME_MIN_BYTES/.test(server), '加载页/黑屏小图不得当作真实画面健康证据');
+});
+
+test('cloudphone native：云机更新中按 10 分钟复查，不误判为画面卡死', () => {
+  let now = 70_000_000;
+  const account = nativeAccount({ reentryIntervalSec: 300 });
+  account.stats = { cloudphoneKnownPhones: [], cloudphoneProbes: {}, cloudphoneProbe: {} };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => null,
+    appendLog: () => {},
+    saveConfig: () => {},
+    sendNotification: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'continuous' },
+    now: () => now
+  });
+  const phone = { phoneId: 'p1', platformType: '1', lockStatus: 0 };
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'native', platformConfirmed: true, prepareProgress: '0', authOk: true
+  });
+  now += 5 * 60 * 1000;
+  coordinator._recordResult(account, phone, {
+    ok: false, source: 'browser', screenVerified: false,
+    message: '云机更新中，请稍后再试'
+  });
+  let record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.updating, true);
+  assert.strictEqual(record.updatingSince, now);
+  assert.strictEqual(record.browserNextAt - now, 10 * 60 * 1000, '更新中必须 10 分钟后复查');
+  assert.strictEqual(record.nextRetryAt - now, 5 * 60 * 1000, '更新中仍按原生 5 分钟保活');
+  assert.strictEqual(record.streamFailSince, now, '更新状态从本次检测开始计时，不能沿用旧的画面失败时间');
+  assert.strictEqual(record.platformConfirmed, true);
+
+  // 原生成功不能把“更新中”误清掉；只有 H5 画面成功才清除。
+  now += 5 * 60 * 1000;
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'native', platformConfirmed: true, prepareProgress: '0', authOk: true
+  });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.updating, true);
+
+  coordinator._recordResult(account, phone, {
+    ok: true, source: 'browser', screenVerified: true, wsState: 'websocket_active'
+  });
+  record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.updating, false);
+  assert.strictEqual(record.updatingSince, 0);
+  assert.strictEqual(record.streamFailCount, 0);
+});
+
+testAsync('cloudphone probe：60 分钟内只走原生 API，不启动浏览器 worker', async () => {
+  const now = 50_000_000;
+  const account = {
+    id: 'cp_native_only',
+    platform: 'cloudphone',
+    name: 'native-only',
+    enabled: true,
+    features: { keepAlive: true },
+    nativeKeepAlive: true,
+    browserStorageState: '{}',
+    stats: {
+      cloudphoneKnownPhones: [{ phoneId: 'p1', platformType: '1' }],
+      cloudphoneProbes: {
+        p1: {
+          phoneId: 'p1',
+          lastProbeAt: now - 2 * 60 * 60 * 1000,
+          lastBrowserConfirmedAt: now - 60 * 1000,
+          nextRetryAt: 0
+        }
+      },
+      cloudphoneProbe: { phonesDiscoveredAt: now - 1000 }
+    }
+  };
+  let workerStarts = 0;
+  let nativeCalls = 0;
+  const client = {
+    metrics: { sessionState: '' },
+    process: null,
+    workerRunning: false,
+    startKeepAliveWorker() { workerStarts++; this.workerRunning = true; return true; },
+    async stopKeepAliveWorkerAsync() { this.workerRunning = false; },
+    waitForWorkerReady() { return { loginRequired: false }; },
+    async listPhonesForProbe() { return { ok: true, phones: [{ phoneId: 'p1', platformType: '1' }] }; },
+    async probePhoneBrowser() { throw new Error('60 分钟内不得打开浏览器'); },
+    async nativeKeepAliveProbe() {
+      nativeCalls++;
+      return {
+        ok: true, source: 'native', platformConfirmed: true,
+        prepareProgress: '0', progressBeforePrepare: '0', validStatus: 'NORMAL', elapsedMs: 10
+      };
+    }
+  };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => client,
+    taskGate: () => true,
+    appendLog: () => {},
+    saveConfig: () => {},
+    sendNotification: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'hourly' },
+    now: () => now,
+    sleep: async () => {},
+    bootId: 'boot-native-only'
+  });
+  await coordinator.runAccountSweep(account, 'manual');
+  assert.strictEqual(workerStarts, 0, '60 分钟内只走原生，不得启动 Chromium');
+  assert.strictEqual(nativeCalls, 1, '必须执行原生 prepare/auth');
+  const record = account.stats.cloudphoneProbes.p1;
+  assert.strictEqual(record.source, 'native');
+  assert.strictEqual(record.lastOk, true);
+});
+
+test('cloudphone native：continuous 模式下的 native 账号也由协调器调度', () => {
+  const account = nativeAccount();
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => null,
+    appendLog: () => {},
+    saveConfig: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'continuous' }
+  });
+  assert.strictEqual(coordinator.isProbeAccount(account), true);
+  assert.strictEqual(coordinator.isEnabled(), true, '账号级 native 不得依赖全局 hourly');
+  assert.strictEqual(coordinator.getAccountMode(account), 'native');
+  const view = coordinator.getAccountView(account);
+  assert.strictEqual(view.lifecycleMode, 'native');
+  assert.strictEqual(view.intervalSec, 3600, 'native 默认 1 小时一次');
+});
+
+testAsync('cloudphone native：协调器 probe 不 spawn Python，且 keepalive 必须被拒绝', async () => {
+  const client = new CloudPhoneClient(nativeAccount(), { probeLifecycle: true, saveConfig: () => {} });
+  assert.strictEqual(client.startKeepAliveWorker({ mode: 'keepalive' }), false);
+  assert.strictEqual(client.process, null);
+
+  assert.strictEqual(client.startKeepAliveWorker({ mode: 'probe' }), true);
+  assert.strictEqual(client.process, null, '原生探针不得 spawn Python 子进程');
+  assert.strictEqual(client.workerRunning, true);
+  const ready = await client.waitForWorkerReady(1000);
+  assert.strictEqual(ready.native, true);
+  assert.strictEqual(client.metrics.sessionState, 'native_ready');
+  assert.strictEqual(client._headlessAllowed(), false);
+
+  await client.stopKeepAliveWorkerAsync({ timeoutMs: 50 });
+  assert.strictEqual(client.workerRunning, false);
+});
+
+test('静态：native 开关、服务端热切换与前端接线完整', () => {
+  const server = stripLineComments(read('server.js'));
+  const appJs = read('app/static/app.js');
+  const driver = read('app/cloudphone/native_client.js');
+
+  assert.ok(/nativeKeepAlive/.test(server), '服务端必须持久化账号级 nativeKeepAlive');
+  assert.ok(/setNativeEnabled\(/.test(server), 'PUT 开关必须热切换原生驱动');
+  assert.ok(/handleCloudphoneAuthRefreshed/.test(server), '登录成功必须解除 session_expired 阻断');
+  assert.ok(/lifecycleMode: nativeMode \? 'native'/.test(server), '账号视图必须给出 native 模式');
+  assert.ok(/changeCloudphoneNativeKeepalive/.test(appJs), '前端必须提供原生保活开关');
+  assert.ok(/isCloudphoneCoordinatorMode/.test(appJs), '门禁与 viewer lease 必须识别 native');
+  assert.ok(/平台已确认/.test(appJs), '原生探针徽章必须显示平台确认');
+  assert.ok(!/setInterval\s*\(/.test(driver), '原生驱动不得内置第二个调度器');
+});
+
+test('cloudphone 状态：0=开机运行中，非 0=云机已关机；浏览器回退 WS', () => {
+  assert.strictEqual(resolveCloudphonePowerState({ prepareProgress: '0' }), 'running');
+  assert.strictEqual(resolveCloudphonePowerState({ prepareProgress: '1' }), 'stopped');
+  assert.strictEqual(resolveCloudphonePowerState({ prepareProgress: '2' }), 'stopped');
+  assert.strictEqual(resolveCloudphonePowerState({ prepareProgress: '3' }), 'stopped');
+  assert.strictEqual(resolveCloudphonePowerState({ wsState: 'websocket_active' }), 'running');
+  assert.strictEqual(resolveCloudphonePowerState({ wsState: 'websocket_idle' }), 'running');
+  assert.strictEqual(resolveCloudphonePowerState({ wsState: 'closed' }), 'stopped');
+  assert.strictEqual(resolveCloudphonePowerState({ phoneStatus: 'offline' }), 'stopped');
+  assert.strictEqual(resolveCloudphonePowerState({}), 'unknown');
+
+  const appJs = read('app/static/app.js');
+  assert.ok(/开机运行中/.test(appJs), 'UI 必须展示“开机运行中”');
+  assert.ok(/云机已关机/.test(appJs), 'UI 必须展示“云机已关机”');
+  assert.ok(/powerState/.test(appJs) && /powerBadge/.test(appJs), 'UI 必须按平台开关机状态渲染徽章');
+  const server = stripLineComments(read('server.js'));
+  assert.ok(/resolveCloudphonePowerState\(/.test(server), '服务端必须统一计算云手机开关机状态');
+  assert.ok(/powerState,/.test(server) && /probe: phoneProbe/.test(server), '账号视图必须下发每台手机的 powerState');
+});
+
+testAsync('cloudphone 调度：查看 A 账号不得暂停 B 账号的探针', async () => {
+  const makeAccount = (id, user) => ({
+    id,
+    platform: 'cloudphone',
+    name: user,
+    user,
+    enabled: true,
+    features: { keepAlive: true },
+    nativeKeepAlive: true,
+    browserStorageState: 'x',
+    stats: {
+      cloudphoneKnownPhones: [{ phoneId: `p_${id}`, platformType: '1' }],
+      cloudphoneProbes: {},
+      cloudphoneProbe: { phonesDiscoveredAt: 1 }
+    }
+  });
+  const accountA = makeAccount('cp_a', 'A');
+  const accountB = makeAccount('cp_b', 'B');
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [accountA, accountB],
+    getClient: () => null,
+    taskGate: () => true,
+    appendLog: () => {},
+    saveConfig: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'continuous' },
+    now: () => 1_000_000,
+    sleep: async () => {}
+  });
+  await coordinator.pause('viewer:cp_a:view_1', { abort: true, ttlMs: 60_000 });
+  assert.strictEqual(coordinator.isAccountPaused(accountA), true);
+  assert.strictEqual(coordinator.isAccountPaused(accountB), false);
+  const eligible = coordinator._eligibleAccounts();
+  assert.ok(eligible.some(item => item.id === 'cp_b'), 'B 账号必须仍可调度');
+  assert.ok(!eligible.some(item => item.id === 'cp_a'), 'A 账号查看期间必须暂停');
+  coordinator.resume('viewer:cp_a:view_1');
+  assert.strictEqual(coordinator.isAccountPaused(accountA), false);
+});
+
+test('cloudphone native：发现已关机并拉起必须写入可检索日志', () => {
+  const logs = [];
+  const account = nativeAccount();
+  account.stats = { cloudphoneKnownPhones: [], cloudphoneProbes: {}, cloudphoneProbe: {} };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => null,
+    appendLog: (source, message, level) => logs.push({ source, message, level }),
+    saveConfig: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'continuous' }
+  });
+  coordinator._recordResult(account, { phoneId: 'p1', platformType: '1' }, {
+    ok: true,
+    source: 'native',
+    platformConfirmed: true,
+    screenVerified: false,
+    validStatus: 'NORMAL',
+    prepareStatus: '1',
+    prepareProgress: '0',
+    progressBeforePrepare: '1',
+    authOk: true,
+    elapsedMs: 12000
+  });
+  assert.ok(
+    logs.some(item => item.message.includes('检测到云机已关机')),
+    '日志必须明确记录“已关机 -> 原生 API 拉起”，便于事后检索'
+  );
+});
+
+test('静态：云手机「打开」独立窗口复用 JPEG 画面与输入转发', () => {
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+  const cpStart = appJs.indexOf("if (acc.platform === 'cloudphone') {");
+  const cpEnd = appJs.indexOf('if (isEcloud)', cpStart);
+  const cpCard = appJs.slice(cpStart, cpEnd);
+  assert.ok(
+    /launchCloudphoneWebView\('\$\{acc\.id\}', '\$\{pid\}'\)/.test(cpCard),
+    '每台云手机必须提供「打开」按钮'
+  );
+  assert.ok(/🚀 打开/.test(cpCard), '打开按钮文案必须与天翼云电脑一致');
+  assert.ok(/function launchCloudphoneWebView/.test(appJs), '必须实现独立窗口打开函数');
+  assert.ok(/\/cloudphone-view\?/.test(appJs), '打开函数必须指向独立画面窗口');
+
+  const routeStart = server.indexOf("if (pathname === '/cloudphone-view')");
+  assert.ok(routeStart > 0, '服务端必须提供 /cloudphone-view 页面');
+  const routeEnd = server.indexOf('// 1. 静态资源', routeStart);
+  const block = server.slice(routeStart, routeEnd > routeStart ? routeEnd : routeStart + 16000);
+  assert.ok(/canUserAccessAccount\(session, account\)/.test(block), '独立画面窗口必须校验账号权限');
+  assert.ok(/cloudphone\/screen/.test(block), '画面窗口必须复用云手机 JPEG 画面接口');
+  assert.ok(/cloudphone\/input/.test(block), '画面窗口必须复用云手机输入转发接口');
+  assert.ok(
+    /cloudphone\/viewer\/start/.test(block) && /cloudphone\/viewer\/stop/.test(block),
+    '画面窗口必须管理临时查看租约'
+  );
+});
+
+testAsync('cloudphone native：viewer 预取原生会话并注入侧车直接 player.open', async () => {
+  const account = nativeAccount();
+  const fetchImpl = async (url) => {
+    const pathname = new URL(url).pathname;
+    if (pathname.endsWith('/user/instance/auth')) {
+      return fakeResponse(200, okEnvelope({
+        deviceToken: 'dt-view',
+        resource: {
+          deviceId: 'box-1',
+          roomSession: 'room-1',
+          token: 'rt-1',
+          rtc: { iceSignaling: { signaling_url: 'https://sig.example' } }
+        }
+      }));
+    }
+    return fakeResponse(200, okEnvelope({}));
+  };
+  const client = new CloudPhoneClient(account, { probeLifecycle: true, saveConfig: () => {} });
+  client.native = new nativeClient.CloudphoneNativeClient({ account, fetchImpl, saveConfig: () => {} });
+  const session = await client.fetchNativeViewerSession('p1', '1');
+  assert.ok(session, '必须能预取原生 viewer 会话');
+  assert.strictEqual(session.boxid, 'box-1');
+  assert.strictEqual(session.token, 'dt-view');
+  assert.strictEqual(session.roomsession, 'room-1');
+  assert.strictEqual(session.signaling_url, 'https://sig.example');
+
+  const clientSource = read('app/cloudphone/web_keepalive_client.js');
+  assert.ok(/fetchNativeViewerSession/.test(clientSource), '客户端必须提供原生 viewer 会话预取');
+  assert.ok(/nativeSession:\s*nativeSession/.test(clientSource), '启动参数必须把预取会话传给侧车');
+  const coordinator = read('app/tasks/cloudphone_probe.js');
+  assert.ok(/fetchNativeViewerSession\(targetPhoneId/.test(coordinator), '查看会话启动前必须预取原生 auth');
+  const worker = read('app/cloudphone/web_keepalive.py');
+  assert.ok(
+    /build_viewer_native_open_js/.test(worker) && /CLOUDPHONE_NATIVE_OPEN/.test(worker),
+    '侧车必须支持用预取会话直接 player.open'
+  );
+  assert.ok(/nativeSession/.test(worker), '侧车必须接收原生预取会话');
+});
+
+test('cloudphone viewer：H5 getAuthParams 时序竞态必须有看门狗重试', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  assert.ok(/VIEWER_AUTH_WATCHDOG_JS/.test(worker), '必须定义 viewer 看门狗');
+  assert.ok(
+    /mode == "viewer"[\s\S]{0,600}add_init_script\(VIEWER_AUTH_WATCHDOG_JS\)/.test(worker),
+    'viewer 模式必须注入看门狗'
+  );
+  const wdStart = worker.indexOf('VIEWER_AUTH_WATCHDOG_JS = r"""');
+  const wdEnd = worker.indexOf('"""', wdStart + 30);
+  const watchdog = worker.slice(wdStart, wdEnd > wdStart ? wdEnd : wdStart + 3000);
+  assert.ok(/getAuthParams/.test(watchdog), '看门狗必须补调 getAuthParams');
+  assert.ok(
+    /state === 'new'/.test(watchdog) && /state === 'playing'/.test(watchdog),
+    '看门狗只能在 player 仍为 new 时重试，playing 后必须停止'
+  );
+  assert.ok(!/checkStatus/.test(watchdog), '看门狗不得调用 checkStatus（会把已 playing 的会话当成其他渠道进入）');
+  assert.ok(
+    /for goto_attempt in range\(3\)/.test(worker) && /goto retry/.test(worker),
+    '平台页面 ERR_TIMED_OUT 时侧车必须重试导航，不能第一次超时就退出'
+  );
+  const coordinator = read('app/tasks/cloudphone_probe.js');
+  assert.ok(
+    /Math\.max\(this\.config\.workerReadyTimeoutMs, this\.config\.readyTimeoutMs\)/.test(coordinator),
+    'viewer 就绪等待必须覆盖 3 次导航重试'
+  );
+});
+
+test('cloudphone viewer：WS 仍在时的连接异常弹窗必须自动点重试', () => {
+  const worker = read('app/cloudphone/web_keepalive.py');
+  assert.ok(/CONNECTION_ERROR_RETRY_SELECTORS/.test(worker), '必须定义重试优先选择器');
+  assert.ok(
+    /try_dismiss_connection_error\(page, prefer_retry=True\)/.test(worker),
+    'WS 仍在时必须优先点「重试」，而不是只关闭弹窗'
+  );
+  assert.ok(
+    /dialogRetries/.test(worker) && /dialogReported/.test(worker),
+    '自动重试必须有次数上限与一次性上报，避免 viewer 循环点击'
+  );
+  assert.ok(/action="retry"/.test(worker), '必须记录 connection_error_dialog retry 事件');
+});
+
+testAsync('cloudphone native：列表二次清洗不得丢失规格/型号', async () => {
+  const client = new CloudPhoneClient(nativeAccount(), { probeLifecycle: true, saveConfig: () => {} });
+  client.listPhones = async () => ({
+    ok: true,
+    message: '',
+    phones: [{
+      phoneId: 'p1',
+      phoneName: '云手机专业版',
+      specification: { name: '专业版' },
+      setMeal: { title: '旗舰版' },
+      attributes: [{ name: 'CPU', code: 'CPU', value: '4核' }],
+      endTime: '2026-12-01',
+      orderType: 'TRY'
+    }]
+  });
+  const result = await client.listPhonesForProbe();
+  assert.strictEqual(result.phones[0].attributes[0].value, '4核', '规格不能被二次清洗丢掉');
+  assert.strictEqual(result.phones[0].specification.name, '专业版');
+  assert.strictEqual(result.phones[0].orderType, 'TRY');
+});
+
+// ============================================================================
+// 组 · 管理员独立页面（2026-10-30 用户要求：“全局系统与平台调度”和“平台用户与配额管理”各自单独一页）
+// ----------------------------------------------------------------------------
+test('管理员独立页面：/settings 与 /users 复用 SPA 外壳，且不再使用模态框', () => {
+  const serverJs = read('server.js');
+  const html = read('app/static/index.html');
+  const appJs = read('app/static/app.js');
+
+  assert.ok(
+    /pathname === '\/settings' \|\| pathname === '\/users'/.test(serverJs),
+    '服务器必须识别 /settings 与 /users 两个独立页面路由'
+  );
+  // 只截取独立页面分支本身，避免根路由的 serveStatic 让断言假通过。
+  const adminRouteStart = serverJs.indexOf('isAdminPagePath');
+  const adminRouteEnd = serverJs.indexOf("if (pathname === '/' || pathname === '/index.html')", adminRouteStart);
+  const adminRoute = adminRouteStart >= 0 && adminRouteEnd > adminRouteStart
+    ? serverJs.slice(adminRouteStart, adminRouteEnd)
+    : '';
+  assert.ok(
+    /serveStatic\(res, path\.join\(STATIC_DIR, 'index\.html'\), 'text\/html'\)/.test(adminRoute),
+    '独立页面分支必须自己返回 index.html 外壳'
+  );
+  assert.ok(/pathname === '\/settings\/'/.test(adminRoute), '独立页面路由必须兼容尾部斜杠');
+  assert.ok(/id="page-settings"/.test(html), '必须存在「全局系统与平台调度」独立页面容器');
+  assert.ok(/id="page-users"/.test(html), '必须存在「平台用户与配额管理」独立页面容器');
+  assert.ok(!/id="settings-modal"/.test(html), '全局系统设置不得再使用模态框');
+  assert.ok(!/id="admin-users-modal"/.test(html), '用户与配额管理不得再使用模态框');
+  assert.ok(/id="admin-users-search"/.test(html), '独立用户页必须保留用户名搜索框');
+  // 【2026-10-30】注册用户固定三项配额 0：设置页的默认配额输入框必须移除。
+  assert.ok(!/id="set-default-cloudphone-quota"/.test(html), '设置页默认云手机配额必须移除');
+  assert.ok(!/id="set-default-migu-quota"/.test(html), '设置页默认咪咕配额必须移除');
+  assert.ok(/id="admin-users-tbody"/.test(html), '独立用户页必须保留用户表格容器');
+
+  assert.ok(/function currentPageFromPath\(\)/.test(appJs), '必须按 pathname 解析当前页面');
+  assert.ok(/function navigateToPage\(/.test(appJs), '必须提供页面导航函数');
+  assert.ok(/function syncPageAfterAuth\(\)/.test(appJs), '登录态确认后必须校正管理员页面访问');
+  assert.ok(/async function loadSettingsForm\(\)/.test(appJs), '设置加载逻辑必须拆为页面加载函数');
+  assert.ok(/async function loadAdminUsers\(\)/.test(appJs), '用户列表加载逻辑必须拆为页面加载函数');
+  assert.ok(
+    /function openSettingsModal\(\) \{\n\s*navigateToPage\("settings"\);/.test(appJs),
+    '旧设置入口必须转发到 /settings 独立页面'
+  );
+  assert.ok(
+    /function openAdminUsersModal\(\) \{\n\s*navigateToPage\("users"\);/.test(appJs),
+    '旧用户管理入口必须转发到 /users 独立页面'
+  );
+
+  // 删除弹窗节点后若仍调用 openModal(已删除 id) 会直接抛 null 异常。
+  assert.ok(!/openModal\("settings-modal"\)/.test(appJs), '不得再打开已删除的设置模态框');
+  assert.ok(!/openModal\("admin-users-modal"\)/.test(appJs), '不得再打开已删除的用户管理模态框');
+  // 登录态确认前不得展示管理员页外壳。
+  assert.ok(
+    /const canReveal = \(!ADMIN_PAGES\.has\(page\) \|\| isCurrentUserAdmin\(\)\)/.test(appJs),
+    '管理员页面必须在确认管理员身份后才允许展示'
+  );
+  assert.ok(/function syncDocumentTitle\(/.test(appJs), '标签页标题必须跟随当前页面');
+  assert.ok(
+    /if \(!settingsFormLoaded\) \{[\s\S]{0,120}?请稍候再保存/.test(appJs),
+    '设置表单未加载完成前必须拒绝保存'
+  );
+  assert.ok(/setSettingsSaveEnabled\(false\)/.test(appJs), '加载期间必须禁用保存按钮');
+
+  // 结构完整性：重复 id 与 div 配平（历史上的多余 </div> 会被这些断言拦下）。
+  const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+  assert.strictEqual(new Set(ids).size, ids.length, 'index.html 不得出现重复 id');
+  const divOpens = (html.match(/<div\b/g) || []).length;
+  const divCloses = (html.match(/<\/div>/g) || []).length;
+  assert.strictEqual(divOpens, divCloses, 'index.html 的 div 标签必须配平');
+});
+
+test('cloudphone：新建账号默认走 H5 巡检，原生保活为显式 opt-in', () => {
+  const server = read('server.js');
+  const appJs = read('app/static/app.js');
+  assert.ok(
+    /nativeKeepAlive: false,[\s\S]{0,200}stats: \{ keepAliveStatus: 'offline' \}/.test(server),
+    '新建云手机账号默认必须走浏览器 H5 巡检（进入云机内部才算成功）'
+  );
+  assert.ok(
+    /a\.nativeKeepAlive === undefined[\s\S]{0,160}a\.nativeKeepAlive = false/.test(server),
+    '历史/未显式配置的云手机账号必须迁移为 H5 巡检'
+  );
+  assert.ok(
+    /sameName\.nativeKeepAlive = false/.test(server),
+    '复用未完成登录的同名账号时也必须走 H5 巡检'
+  );
+  assert.ok(
+    !/浏览器保活参数/.test(appJs) && !/云手机浏览器保活监视/.test(appJs),
+    '云手机卡片不得再暴露浏览器保活界面'
+  );
+  assert.ok(
+    /📱 云手机原生保活监视/.test(appJs),
+    '监视区标题必须固定为原生保活'
+  );
+});
+
+testAsync('cloudphone 调度：混合巡检共用浏览器锁，残留租约自动释放', async () => {
+  const account = {
+    id: 'cp_x',
+    platform: 'cloudphone',
+    name: 'x',
+    enabled: true,
+    features: { keepAlive: true },
+    nativeKeepAlive: true,
+    browserStorageState: 'x',
+    stats: {}
+  };
+  let released = false;
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => ({ process: null, workerRunning: false }),
+    appendLog: () => {},
+    saveConfig: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'continuous' },
+    now: () => 1000
+  });
+  coordinator.viewerLeases.set('s1', {
+    accountId: 'cp_x',
+    sessionId: 's1',
+    mode: 'viewer',
+    lastActivity: 1000,
+    release: () => { released = true; }
+  });
+  coordinator.pauseReasons.set('viewer:cp_x:s1', { expiresAt: 999999, abort: true });
+  await coordinator._housekeeping();
+  assert.strictEqual(coordinator.viewerLeases.size, 0, 'worker 已退出的查看租约必须被清理');
+  assert.strictEqual(released, true, '清理租约必须释放全局 worker 锁');
+  assert.strictEqual(coordinator.pauseReasons.has('viewer:cp_x:s1'), false, '清理后必须恢复该账号调度');
+
+  const src = read('app/tasks/cloudphone_probe.js');
+  assert.ok(
+    /kind: 'probe'[\s\S]{0,120}timeoutMs: this\.config\.lockTimeoutMs/.test(src),
+    '混合巡检必须共用全局浏览器 worker 锁'
+  );
+  assert.ok(
+    /startKeepAliveWorker\(\{ mode: 'probe', forceBrowser: true \}\)/.test(src),
+    '即使账号勾选原生保活，也必须强制拉起浏览器 H5 巡检'
+  );
+  assert.ok(
+    /nativeKeepAliveProbe/.test(src) && /probePhoneBrowser/.test(src),
+    '混合巡检必须同时执行原生 API 补充保活和浏览器进入确认'
+  );
+});
+
+testAsync('cloudphone 查看：同一账号重复打开必须复用存活租约', async () => {
+  const account = {
+    id: 'cp_v',
+    platform: 'cloudphone',
+    name: 'v',
+    enabled: true,
+    features: { keepAlive: true },
+    nativeKeepAlive: true,
+    browserStorageState: 'x',
+    stats: {}
+  };
+  const client = {
+    process: null,
+    workerRunning: true,
+    workerMode: 'viewer',
+    stopKeepAliveWorkerAsync: async () => {}
+  };
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [account],
+    getClient: () => client,
+    appendLog: () => {},
+    saveConfig: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'continuous' },
+    now: () => 1000
+  });
+  coordinator.viewerLeases.set('s-existing', {
+    accountId: 'cp_v',
+    phoneId: 'p1',
+    mode: 'viewer',
+    sessionId: 's-existing',
+    lastActivity: 900,
+    expiresAt: 2000,
+    release: () => {}
+  });
+  coordinator.pauseReasons.set('viewer:cp_v:s-existing', { expiresAt: 2000, abort: true });
+  const result = await coordinator.openViewer('cp_v', { phoneId: 'p1', mode: 'viewer' });
+  assert.strictEqual(result.reused, true, '重复打开必须复用已存活的查看会话');
+  assert.strictEqual(result.sessionId, 's-existing');
+  assert.strictEqual(coordinator.viewerLeases.size, 1, '不得累积新的 viewer 租约');
+
+  const src = read('app/tasks/cloudphone_probe.js');
+  assert.ok(/_safeHousekeeping/.test(src), 'housekeeping 必须能在巡检运行中清理死租约');
+  assert.ok(/while \(this\.mutex\.isHeld\(\)\)/.test(src), '_waitForIdle 只等浏览器 worker 锁，不等 native 巡检');
+});
+
+testAsync('cloudphone 查看：不同账号的查看器不互相阻塞全局锁', async () => {
+  const makeAccount = id => ({
+    id,
+    platform: 'cloudphone',
+    name: id,
+    enabled: true,
+    features: { keepAlive: true },
+    nativeKeepAlive: true,
+    browserStorageState: 'x',
+    stats: {}
+  });
+  const accountA = makeAccount('cp_a');
+  const accountB = makeAccount('cp_b');
+  const clients = {};
+  for (const id of ['cp_a', 'cp_b']) {
+    clients[id] = {
+      process: null,
+      workerRunning: false,
+      startKeepAliveWorker: () => true,
+      waitForWorkerReady: async () => ({ ok: true }),
+      selectPhone: async () => {},
+      stopKeepAliveWorkerAsync: async () => {}
+    };
+  }
+  const coordinator = new CloudphoneProbeCoordinator({
+    getAccounts: () => [accountA, accountB],
+    getClient: acc => clients[acc.id],
+    appendLog: () => {},
+    saveConfig: () => {},
+    env: { CLOUDPHONE_LIFECYCLE_MODE: 'continuous' },
+    now: () => 1000
+  });
+  // A 账号的查看器仍占着全局 worker 锁，B 账号的查看器不得排队等待。
+  const releaseGlobal = await coordinator.mutex.acquire({
+    kind: 'viewer',
+    accountId: 'cp_a',
+    timeoutMs: 1000
+  });
+  const result = await coordinator.openViewer('cp_b', { phoneId: 'p1', mode: 'viewer' });
+  assert.ok(result && result.sessionId, 'B 账号查看器必须能直接打开');
+  assert.strictEqual(coordinator.viewerLeases.size, 1);
+  releaseGlobal();
+});
+
+test('cloudphone：多台云手机列表与原生保活监视默认展开且可折叠', () => {
+  const appJs = read('app/static/app.js');
+  assert.ok(/const multiPhone = phones\.length > 1/.test(appJs), '只在多台时启用折叠');
+  assert.ok(
+    /isDetailsOpen\(acc\.id, 'cp-phones-v2', true\)/.test(appJs),
+    '多台云手机列表必须默认展开'
+  );
+  assert.ok(
+    /saveDetailsState\('\$\{acc\.id\}', 'cp-phones-v2', this\.open\)/.test(appJs),
+    '折叠状态必须按账号持久化'
+  );
+  assert.ok(
+    /isDetailsOpen\(acc\.id, 'cp-monitor-v2', true\)/.test(appJs),
+    '云手机原生保活监视必须默认展开'
+  );
+  assert.ok(
+    /saveDetailsState\('\$\{acc\.id\}', 'cp-monitor-v2', this\.open\)/.test(appJs),
+    '监视区折叠状态必须按账号持久化'
+  );
+  assert.ok(/点击收起\/展开/.test(appJs), '必须显示点击收起/展开提示');
+});
+
+// ============================================================================
+// 组 30 · VIP / SVIP 会员制
+// ============================================================================
+group('组 30 · VIP/SVIP 会员制（等级 / 到期 / 平台准入 / 注册默认值）');
+
+const MEMBER_NOW = Date.parse('2026-10-30T12:00:00.000Z');
+const mkMember = (level, expiresAt = null, role = 'user') => ({ id: 'u1', role, membership: { level, expiresAt } });
+
+test('VIP 仅覆盖天翼云 / 移动爱家 / 移动公众', () => {
+  const u = mkMember('vip', '2099-01-01T00:00:00.000Z');
+  for (const p of ['ctyun', 'ydpc', 'ecloud']) {
+    assert.strictEqual(membership.canUsePlatform(u, p, MEMBER_NOW).allowed, true, `VIP 应可用 ${p}`);
+  }
+  for (const p of ['cloudphone', 'migu']) {
+    const gate = membership.canUsePlatform(u, p, MEMBER_NOW);
+    assert.strictEqual(gate.allowed, false, `VIP 不应可用 ${p}`);
+    assert.strictEqual(gate.required, 'svip');
+    assert.ok(/SVIP/.test(gate.reason), '拒绝原因必须说明需要 SVIP');
+  }
+});
+
+test('SVIP 覆盖全部五个平台', () => {
+  const u = mkMember('svip', '2099-01-01T00:00:00.000Z');
+  for (const p of ['ctyun', 'ydpc', 'ecloud', 'cloudphone', 'migu']) {
+    assert.strictEqual(membership.canUsePlatform(u, p, MEMBER_NOW).allowed, true, `SVIP 应可用 ${p}`);
+  }
+});
+
+test('无会员：五个平台全部禁止', () => {
+  const u = mkMember('none');
+  for (const p of ['ctyun', 'ydpc', 'ecloud', 'cloudphone', 'migu']) {
+    assert.strictEqual(membership.canUsePlatform(u, p, MEMBER_NOW).allowed, false, `无会员不应可用 ${p}`);
+  }
+  assert.deepStrictEqual(membership.allowedPlatforms(u, MEMBER_NOW), []);
+});
+
+test('到期边界：now >= expiresAt 即失效', () => {
+  assert.strictEqual(membership.getEffectiveLevel(mkMember('vip', '2026-10-30T12:00:00.000Z'), MEMBER_NOW), 'none');
+  assert.strictEqual(membership.getEffectiveLevel(mkMember('vip', '2026-10-30T12:00:00.001Z'), MEMBER_NOW), 'vip');
+});
+
+test('永久会员：expiresAt=null 永不过期', () => {
+  const u = mkMember('svip', null);
+  assert.strictEqual(membership.getEffectiveLevel(u, MEMBER_NOW), 'svip');
+  assert.strictEqual(membership.getMembershipView(u, MEMBER_NOW).permanent, true);
+  assert.strictEqual(membership.getMembershipView(u, MEMBER_NOW).daysLeft, null);
+});
+
+test('管理员永久 SVIP，完全豁免 membership 字段', () => {
+  const admin = { id: 'u_admin', role: 'admin' };
+  assert.strictEqual(membership.getEffectiveLevel(admin, MEMBER_NOW), 'svip');
+  assert.strictEqual(membership.canUsePlatform(admin, 'migu', MEMBER_NOW).allowed, true);
+  assert.strictEqual(membership.getMembershipView(admin, MEMBER_NOW).permanent, true);
+});
+
+test('账号闸门：按 ownerId 解析并拒绝超出等级的平台', () => {
+  const users = [{ id: 'u1', role: 'user', membership: { level: 'vip', expiresAt: null } }];
+  const ctyun = { id: 'a1', ownerId: 'u1', platform: 'ctyun' };
+  const migu = { id: 'a2', ownerId: 'u1', platform: 'migu' };
+  assert.strictEqual(membership.getAccountGate(ctyun, users, MEMBER_NOW).allowed, true);
+  const gate = membership.getAccountGate(migu, users, MEMBER_NOW);
+  assert.strictEqual(gate.allowed, false);
+  assert.strictEqual(gate.required, 'svip');
+});
+
+test('账号闸门：到期用户的账号全部冻结', () => {
+  const users = [{ id: 'u1', role: 'user', membership: { level: 'svip', expiresAt: '2026-10-30T11:59:59.000Z' } }];
+  const acc = { id: 'a1', ownerId: 'u1', platform: 'ctyun' };
+  const gate = membership.getAccountGate(acc, users, MEMBER_NOW);
+  assert.strictEqual(gate.allowed, false);
+  assert.strictEqual(gate.level, 'none');
+  assert.ok(/会员已到期/.test(gate.reason));
+});
+
+test('账号闸门：历史无 ownerId 账号按管理员口径放行', () => {
+  assert.strictEqual(membership.getAccountGate({ id: 'legacy', platform: 'migu' }, [], MEMBER_NOW).allowed, true);
+});
+
+test('normalizeUpdate：extendDays 从较晚者顺延，续费不会缩短', () => {
+  const current = { level: 'vip', expiresAt: '2026-11-10T00:00:00.000Z' };
+  const r = membership.normalizeUpdate({ level: 'vip', extendDays: 30 }, current, MEMBER_NOW);
+  assert.strictEqual(r.expiresAt, new Date(Date.parse('2026-11-10T00:00:00.000Z') + 30 * 86400000).toISOString());
+
+  const expired = { level: 'vip', expiresAt: '2026-10-01T00:00:00.000Z' };
+  const r2 = membership.normalizeUpdate({ level: 'vip', extendDays: 30 }, expired, MEMBER_NOW);
+  assert.strictEqual(r2.expiresAt, new Date(MEMBER_NOW + 30 * 86400000).toISOString());
+});
+
+test('normalizeUpdate：非法等级拒绝；none 强制清空到期时间', () => {
+  assert.ok(membership.normalizeUpdate({ level: 'gold' }).error);
+  assert.deepStrictEqual(membership.normalizeUpdate({ level: 'none', expiresAt: '2099-01-01T00:00:00.000Z' }), { level: 'none', expiresAt: null });
+});
+
+test('注册用户固定为普通用户 + 三项配额 0 + 无会员（忽略历史默认配额设置）', () => {
+  const cfg = {
+    users: [{ id: 'u_admin', username: 'admin', passwordHash: 'x', role: 'admin', maxQuota: 999, maxCloudphoneQuota: 999, maxMiguQuota: 999 }],
+    accounts: [],
+    settings: { allowRegistration: true, defaultQuota: 5, defaultCloudphoneQuota: 3, defaultMiguQuota: 2 }
+  };
+  const mgr = new AuthManager({ config: cfg, saveConfig: () => {}, sessionStore: null });
+  const r = mgr.register('newbie1', 'secret123');
+  assert.strictEqual(r.success, true, r.error);
+  assert.strictEqual(r.user.role, 'user');
+  assert.strictEqual(r.user.maxQuota, 0);
+  assert.strictEqual(r.user.maxCloudphoneQuota, 0);
+  assert.strictEqual(r.user.maxMiguQuota, 0);
+  assert.strictEqual(r.user.membership.level, 'none');
+  assert.strictEqual(r.user.membership.active, false);
+});
+
+// ============================================================================
+// 组 30.1 · 注册用户名/密码规则（2026-11-26 用户要求）
+// ----------------------------------------------------------------------------
+// 契约：注册用户名与密码仅允许大写/小写字母和数字；大写与小写算同一类（字母），
+//       必须同时包含字母和数字；中文、空格、特殊符号一律拒绝。
+//       规则仅作用于注册，不改变已有账号登录与修改密码。
+// ============================================================================
+test('注册用户名/密码规则：仅字母+数字，禁止特殊符号/中文/空格，仅注册生效', () => {
+  const cfg = {
+    users: [{ id: 'u_admin', username: 'admin', passwordHash: 'x', role: 'admin', maxQuota: 999, maxCloudphoneQuota: 999, maxMiguQuota: 999 }],
+    accounts: [],
+    settings: { allowRegistration: true }
+  };
+  const mgr = new AuthManager({ config: cfg, saveConfig: () => {}, sessionStore: null });
+
+  const badValues = [
+    ['plainlower', '纯小写字母（无数字）'],
+    ['12345678', '纯数字（无字母）'],
+    ['!!!@@@###', '纯特殊符号'],
+    ['abc123!', '包含特殊符号'],
+    ['Abc-987', '包含特殊符号'],
+    ['Abc_987', '包含特殊符号'],
+    ['User 123', '包含空格'],
+    ['用户123', '包含中文']
+  ];
+
+  // 用户名沿用同一规则：默认密码合法，确保失败原因来自用户名。
+  badValues.forEach(([name, why]) => {
+    const r = mgr.register(name, 'Abc987');
+    assert.strictEqual(r.success, false, `${why}的用户名必须被拒绝: ${name}`);
+    assert.ok(/用户名/.test(r.error), `用户名拒绝说明必须点名用户名: ${r.error}`);
+  });
+
+  // 密码沿用同一规则：默认用户名合法，确保失败原因来自密码。
+  badValues.forEach(([pwd, why], i) => {
+    const r = mgr.register(`baduser${i}`, pwd);
+    assert.strictEqual(r.success, false, `${why}的密码必须被拒绝: ${pwd}`);
+    assert.ok(/密码/.test(r.error), `密码拒绝说明必须点名密码: ${r.error}`);
+  });
+
+  const ok = mgr.register('User123', 'Abc987');
+  assert.strictEqual(ok.success, true, ok.error);
+  const dup = mgr.register('User123', 'Abc987');
+  assert.strictEqual(dup.success, false, '用户名重复仍应拒绝');
+  assert.strictEqual(dup.code, 'USERNAME_EXISTS', '用户名重复必须返回可识别的错误码');
+
+  const upper = mgr.register('GOODUser2', 'ABC987');
+  assert.strictEqual(upper.success, true, `大小写字母 + 数字必须注册成功: ${upper.error || ''}`);
+  const lower = mgr.register('lowercase3', 'abc987');
+  assert.strictEqual(lower.success, true, `纯小写字母 + 数字必须注册成功: ${lower.error || ''}`);
+
+  const html = read('app/static/login.html');
+  assert.ok(/id="pwd-hint"/.test(html), '注册界面必须展示用户名/密码规则说明');
+  assert.ok(/账号规则/.test(html) && /注册必读/.test(html), '注册界面必须有醒目的账号规则卡片');
+  assert.ok(/字母 \+ 数字/.test(html), '规则必须写明字母与数字均需出现');
+  assert.ok(/仅 A-Z a-z 0-9/.test(html), '规则必须写明仅允许大小写字母和数字');
+  assert.ok(/禁止中文 \/ 空格 \/ 符号/.test(html), '规则必须明确禁止中文/空格/特殊符号');
+  assert.ok(/User123/.test(html) && /Abc987/.test(html), '说明文案必须给出合法示例');
+
+  // 【2026-11-26 用户补充】用户名或密码不合规时必须显式提示并高亮对应输入框，
+  // 不能只在表单底部显示一行不显眼的文字。
+  const loginJs = read('app/static/login.js');
+  assert.ok(loginJs.includes('showFieldError') && loginJs.includes('markFieldInvalid'),
+    '注册规则错误必须定位对应输入框');
+  assert.ok(/showFieldError\(usernameEl, userError\)/.test(loginJs), '用户名不合规必须提示在用户名字段');
+  assert.ok(/showFieldError\(passwordEl, pwdError\)/.test(loginJs), '密码不合规必须提示在密码字段');
+  assert.ok(/该用户名已存在/.test(loginJs), '用户名重复必须给出明确文案');
+  assert.ok(loginJs.includes('input-invalid'), '不合规的输入框必须加错误高亮');
+  const css = read('app/static/style.css');
+  assert.ok(/\.form-control\.input-invalid/.test(css), '必须为不合规输入框提供醒目的红色边框样式');
+  assert.ok(/#form-tip\s*\{[^}]*color:\s*var\(--danger\)\s*!important/.test(css), '表单错误提示必须覆盖弱化灰色，显示为红色');
+
+  const appJs = read('app/static/app.js');
+  assert.ok(/escapeJsString\(u\.username\)/.test(appJs), '用户名进入内联 onclick 前必须做 JS 转义');
+});
+
+test('存量用户迁移：缺少 membership 时补 SVIP 永久', () => {
+  const cfg = {
+    users: [{ id: 'u_admin', username: 'admin', passwordHash: 'x', role: 'admin', maxQuota: 999, maxCloudphoneQuota: 999, maxMiguQuota: 999 },
+            { id: 'u_old', username: 'old', passwordHash: 'x', role: 'user', maxQuota: 2, maxCloudphoneQuota: 1, maxMiguQuota: 1 }],
+    accounts: [],
+    settings: {}
+  };
+  const mgr = new AuthManager({ config: cfg, saveConfig: () => {}, sessionStore: null });
+  const old = cfg.users.find(u => u.id === 'u_old');
+  assert.strictEqual(old.membership.level, 'svip');
+  assert.strictEqual(old.membership.expiresAt, null);
+});
+
+test('服务端：resolveTaskEnabled 接入会员闸门', () => {
+  assert.ok(/function\s+memberGate\s*\(/.test(server), 'server.js 必须定义 memberGate');
+  assert.ok(/const memberAccess = memberGate\(account\)/.test(server), 'resolveTaskEnabled 必须调用 memberGate');
+});
+
+test('服务端：五个添加账号入口都做平台会员校验', () => {
+  for (const p of ['ctyun', 'ydpc', 'ecloud', 'cloudphone', 'migu']) {
+    assert.ok(
+      new RegExp(`rejectIfPlatformUnavailable\\(res, (?:currentUser|qrUser), '${p}'\\)`).test(server),
+      `添加 ${p} 账号前必须做会员平台校验`
+    );
+  }
+});
+
+test('服务端：GET /api/accounts 不会为冻结账号重新拉起保活', () => {
+  assert.ok(/const accountAccess = memberGate\(acc\);/.test(server), '账号列表接口必须过会员闸门');
+  assert.ok(/if \(!accountAccess\.allowed\) \{[\s\S]{0,160}client\.stopKeepAliveWorker\(\)/.test(server),
+    '冻结账号在列表接口里必须停止 worker，而不是重新拉起');
+});
+
+test('服务端：开关 / 开机 / 设备绑定 / 导入等重启保活路径不得绕过会员闸门', () => {
+  assert.ok(/const canAutomateThisAccount = memberGate\(acc\)\.allowed;/.test(server),
+    '功能开关接口重启保活前必须过会员闸门');
+  assert.ok(/if \(memberGate\(newAcc\)\.allowed\) \{[\s\S]{0,80}const client = getClient\(newAcc\)/.test(server),
+    '导入账号不得为冻结平台拉起保活');
+  assert.ok(/if \(memberGate\(acc\)\.allowed\) client\.startKeepAliveWorker\(\);/.test(server),
+    '设备绑定成功后只能在会员允许时恢复保活');
+  assert.ok(/if \(isRunning && memberGate\(this\.account\)\.allowed/.test(server),
+    '“检测到已开机”自愈逻辑不得为冻结账号重开保活');
+  assert.ok(server.includes('\\/power\\/[^/]+$'), '电源操作必须纳入冻结路由拦截');
+});
+
+test('调度器：taskGate / heartbeat / 分项 Cron 均接入会员闸门', () => {
+  assert.ok(/if \(!this\.memberGate\(acc\)\) return false;/.test(scheduler), 'taskGate 首行必须过会员闸门');
+  assert.ok(/this\.membershipSweep\(\);/.test(scheduler), 'heartbeatTick 必须执行会员巡检');
+  assert.ok(/filter\(a => a\.enabled && this\.memberGate\(a\)\)/.test(scheduler), '分项 Cron 账号必须过会员闸门');
+});
+
+test('调度器：会员巡检每轮收敛停机，续费后恢复启动', () => {
+  let allowed = false;
+  const stopped = [];
+  const started = [];
+  const s = new TaskScheduler({
+    getAccounts: () => [{ id: 'a1', ownerId: 'u1', platform: 'ctyun', enabled: true, features: { keepAlive: true } }],
+    getSettings: () => ({}),
+    getClient: () => ({ workerRunning: false }),
+    appendLog: () => {},
+    sendNotification: () => {},
+    saveConfig: () => {},
+    probeCoordinator: {},
+    getMemberGate: () => ({ allowed }),
+    stopAccountAutomation: acc => stopped.push(acc.id),
+    startAccountAutomation: acc => started.push(acc.id)
+  });
+  s.membershipSweep();
+  s.membershipSweep();
+  // 冻结期间每轮都尝试停止：防止“冻结后又被重新登录/手动操作拉起”的 worker 逃逸。
+  assert.deepStrictEqual(stopped, ['a1', 'a1']);
+  assert.deepStrictEqual(started, []);
+
+  allowed = true;
+  s.membershipSweep();
+  assert.deepStrictEqual(started, ['a1'], '续费/升级后必须重新拉起自动化');
+});
+
+test('前端：用户页提供会员等级 / 到期时间列，注册不再暴露默认配额开关', () => {
+  const html = read('app/static/index.html');
+  assert.ok(/<th>会员等级<\/th>/.test(html), '用户表必须有会员等级列');
+  assert.ok(/<th>到期时间<\/th>/.test(html), '用户表必须有到期时间列');
+  assert.ok(!/id="set-default-quota"/.test(html), '默认配额开关必须移除（注册固定 0）');
+});
+
+// ============================================================================
+// 组 61 · 咪咕原生控制通道（2026-11-01 实测，保活只能靠真实输入）
+// ----------------------------------------------------------------------------
+// 实测结论：union-access 心跳 + command 37 续期正常，平台仍然会在 1.5~2.3 小时后
+// 下发 code=4000 flow inactive timeout。只有"真实输入事件"才能续命。
+// 本组把三条踩过的坑固化成断言：
+//   1) KeyClick 帧必须与抓包逐字节一致（字段位置错一位，客户机就收不到按键）；
+//   2) 端口必须由会话推送的 forwardPort 段推出（launch=+4，信令=+15）；
+//   3) /launch 的 forwardIp 必须是本机当前公网 IP，且会话 id 必须来自当前推送。
+// ============================================================================
+group('组 61 · 咪咕原生控制通道（2026-11-01 实测）');
+
+test('咪咕原生控制：KeyClick 帧与抓包逐字节一致', () => {
+  const frame = miguNativeControl.buildKeyFrame({
+    action: 3, keyCode: 0x52, seq: 256, seq2: 2, timestampMs: 3475778
+  });
+  assert.strictEqual(frame.length, 34, 'KeyClick 帧固定 34 字节');
+  assert.strictEqual(
+    frame.toString('hex'),
+    '06021e001a0000000000000a03000000015200000000000000020002bc9200350942',
+    '帧结构必须与 SDK 抓包一致（类型 0x0206 / KeyClick 0x0a / 序号 / 虚拟键码 / 大端时间戳）'
+  );
+  const up = miguNativeControl.buildKeyFrame({
+    action: 4, keyCode: 0xa0, seq: 257, seq2: 3, timestampMs: 3475850
+  });
+  assert.strictEqual(up[12], 4, '抬起动作必须是 4');
+  assert.strictEqual(up[17], 0xa0, 'Shift 的虚拟键码是 0xA0');
+  assert.strictEqual(up.readUInt16LE(15), 257, '序号按小端写入');
+  assert.strictEqual(up.readUInt32BE(30), 3475850, '时间戳按大端毫秒写入');
+});
+
+test('咪咕原生控制：端口由 forwardPort 段推出（launch=+4，信令=+15）', () => {
+  assert.deepStrictEqual(
+    miguNativeControl.derivePorts(238),
+    { base: 23800, launch: 23804, signaling: 23815 },
+    '推送里给的是端口段（238），实际端口是 23800 起'
+  );
+  assert.deepStrictEqual(
+    miguNativeControl.derivePorts(23800),
+    { base: 23800, launch: 23804, signaling: 23815 },
+    '已经是完整端口时不得再乘 100'
+  );
+  assert.strictEqual(miguNativeControl.derivePorts(0), null, '缺端口段时不能瞎猜');
+  assert.strictEqual(miguNativeControl.derivePorts(undefined), null, '缺端口段时不能瞎猜');
+});
+
+test('咪咕原生控制：launch 请求体携带当前 forwardIp 与当前会话 id', () => {
+  const body = miguNativeControl.buildLaunchBody({
+    userId: '100000001',
+    flowId: '2000_example_flow',
+    gid: 3783,
+    devId: '0123456789abcdef0123456789abcdef',
+    forwardIp: '198.51.100.10',
+    launchPort: 23804,
+    aSessionId: 'sessAAAA0001',
+    vSessionId: 'sessBBBB0001',
+    cSessionId: 'sessCCCC0001'
+  });
+  assert.strictEqual(body.forwardIp, '198.51.100.10', 'buildLaunchBody 对 forwardIp 只做透传');
+  assert.strictEqual(body.forwardPort, 0,
+    'forwardPort 是我们自己的回连端口，必须为 0；填服务端端口段会让候选指向无人监听的端口，ICE 卡死');
+  assert.strictEqual(body.flowId, '2000_example_flow');
+  assert.strictEqual(body.userId, '100000001');
+  assert.strictEqual(body.clientId, '0123456789abcdef0123456789abcdef');
+  assert.strictEqual(body.deviceId, body.clientId, 'clientId 与 deviceId 必须是同一个 dev_id');
+  assert.strictEqual(body.aSessionId, 'sessAAAA0001', '会话 id 必须透传，传空服务端也回空导致 uid 无效');
+  assert.strictEqual(body.restartGame, 0, '不得要求重启游戏（会重置云电脑桌面）');
+  assert.strictEqual(body.clientType, 'web-pc');
+});
+
+test('咪咕原生控制：union-access 地址可解析出 userId/flowId/dev_id', () => {
+  const parsed = miguNativeControl.parseAccessUrl(
+    'wss://mg-union-access.tongotech.com:443/v1/endpoint?token=2-100000001-2000_example_flow&dev_id=0123456789ab'
+  );
+  assert.strictEqual(parsed.userId, '100000001');
+  assert.strictEqual(parsed.flowId, '2000_example_flow');
+  assert.strictEqual(parsed.devId, '0123456789ab');
+  const empty = miguNativeControl.parseAccessUrl('');
+  assert.strictEqual(empty.userId, '');
+  assert.strictEqual(empty.flowId, '');
+});
+
+test('咪咕原生控制：会话参数不全时拒绝启动', () => {
+  const ctl = new miguNativeControl.MiguNativeControl({ accountId: 'mg_test' });
+  const wsUrl = 'wss://mg-union-access.tongotech.com/v1/endpoint?token=2-1-2000_abc&dev_id=dev1';
+  assert.strictEqual(
+    ctl.configure(wsUrl, { signalingHost: 'dx.test.com', forwardPort: 238 }),
+    false,
+    '缺 aSessionId/vSessionId/cSessionId 时不得启动'
+  );
+  assert.strictEqual(
+    ctl.configure(wsUrl, {
+      signalingHost: 'dx.test.com', forwardPort: 238,
+      aSessionId: 'a', vSessionId: 'v', cSessionId: 'c'
+    }),
+    true,
+    '参数齐全时应当可以启动'
+  );
+  assert.strictEqual(ctl.getStatus().running, false, '仅仅 configure 不应把通道标记为运行中');
+});
+
+test('咪咕原生控制：forwardIp 必须留空（实测唯一能打通 ICE 的取值）', () => {
+  const src = read('app/migu/migu_native_control.js');
+  assert.ok(/const forwardIp = '';/.test(src),
+    'forwardIp 必须留空：沿用旧集群 IP 或填本机公网 IP 都会让 ICE 停在 checking，'
+    + '只有留空时服务端才会返回 srflx + host 两个候选');
+});
+
+test('咪咕：平台结束会话后必须自动恢复（2026-11-03 05:07 四台同时 game over）', () => {
+  const cfg = miguConstants.getRuntimeConfig({});
+  assert.strictEqual(cfg.autoRelaunchOnSessionEnd, true, '默认必须开启，否则凌晨被平台统一结束后会一直关着');
+  assert.strictEqual(cfg.autoRelaunchDelayMs, 180000, '默认等 3 分钟再重进，避开平台维护窗口');
+  assert.strictEqual(cfg.autoRelaunchMinIntervalMs, 1800000, '自动恢复最少间隔 30 分钟，避免平台拒服时反复开关');
+  assert.strictEqual(miguConstants.getRuntimeConfig({ MIGU_AUTO_RELAUNCH: '0' }).autoRelaunchOnSessionEnd, false,
+    '必须支持 MIGU_AUTO_RELAUNCH=0 关闭');
+
+  const src = read('app/migu/migu_client.js');
+  assert.ok(/_handleSessionExpired\(reason\)[\s\S]{0,1200}_scheduleAutoRelaunch\(reason\)/.test(src),
+    '会话终态处理必须调度自动恢复');
+  assert.ok(/if \(this\.stopping \|\| this\.userStoppedSession\) return false;/.test(src),
+    '用户显式结束后不得自动恢复');
+  assert.ok(/features\.keepAlive === false\) return false/.test(src),
+    '账号保活关闭时不得自动恢复');
+  assert.ok(/if \(!this\.account\.browserStorageState\)/.test(src),
+    '没有登录态时不得盲目重进，只能记日志');
+  assert.ok(/lastAutoRelaunchAt[\s\S]{0,120}autoRelaunchMinIntervalMs/.test(src),
+    '自动恢复必须做速率限制');
+});
+
+test('静态：原生控制通道失败时绝不允许自动重新进入云电脑', () => {
+  const src = read('app/migu/migu_client.js');
+  const body = src.slice(src.indexOf('_onNativeControlFailure(count, reason) {'));
+  const block = body.slice(0, body.indexOf('_syncNativeControl()'));
+  assert.ok(!/startViewer\(/.test(block),
+    '原生通道失败时不得打开查看器：打开查看器 = 重新进入云电脑 = 桌面重置，用户明确禁止');
+  assert.ok(!/stopViewer\(/.test(block), '这里不应该再有"烧热后关闭查看器"的流程');
+  assert.ok(/仅继续重试，不会重新进入云电脑/.test(block), '失败只允许重试并记录日志');
+});
+
+test('静态：viewer 与原生控制通道必须互斥（同一 flow 只有一个 peer）', () => {
+  const src = read('app/migu/migu_client.js');
+  assert.ok(/nativeControl\.stop\('viewer-active'\)/.test(src),
+    '打开 viewer 前必须让出原生控制通道');
+  assert.ok(/viewerActive \|\| this\.viewerStarting\)\s*\{\s*\n\s*this\.nativeControl\.stop\('viewer-active'\)/.test(src),
+    '_syncNativeControl 必须在 viewer 在场时停止通道');
+  assert.ok(/nativeControl\.stop\('session-expired'\)/.test(src),
+    '会话被平台回收后必须停止通道，避免对已销毁的 flow 反复 launch');
+  assert.ok(/nativeControl\.stop\('session-stopped'\)/.test(src),
+    '显式结束会话时必须停止通道');
+  assert.ok(/viewerActive: this\.viewerActive,\s*\n\s*nativeControl: this\.nativeControl/.test(src),
+    '状态里必须暴露原生控制通道状态，便于面板排障');
+});
+
+test('静态：原生控制通道默认开启且输入间隔可配置', () => {
+  const cfg = miguConstants.getRuntimeConfig({});
+  assert.strictEqual(cfg.nativeControlEnabled, true, '默认必须开启（否则会话 2 小时后必被回收）');
+  assert.strictEqual(cfg.nativeInputIntervalMs, 60000, '默认每 60 秒注入一次真实输入');
+  const off = miguConstants.getRuntimeConfig({ MIGU_NATIVE_CONTROL: '0' });
+  assert.strictEqual(off.nativeControlEnabled, false, '必须支持 MIGU_NATIVE_CONTROL=0 关闭');
+  const slower = miguConstants.getRuntimeConfig({ MIGU_NATIVE_INPUT_SEC: '10' });
+  assert.strictEqual(slower.nativeInputIntervalMs, 30000, '输入间隔有 30 秒下限，避免打爆输入通道');
+});
+
+// ============================================================================
+// 登录打卡 / AI 对话的平台能力闸门（2026-11-13/14 实测事故回归网）
+// ydpc / ecloud / migu 客户端没有 refreshOfficialTasks，调度分项守卫旧版只排除
+// cloudphone，导致每个触发分钟 TypeError 刷屏（登录打卡异常）且 AI 对话被
+// .catch(() => {}) 静默吞掉。
+// ============================================================================
+testAsync('登录打卡：非天翼客户端（缺 refreshOfficialTasks）必须优雅跳过而非抛 TypeError', async () => {
+  const logs = [];
+  const res = await executeNativeSign({}, { name: '移动爱家账号' }, (src, msg) => logs.push(`${src}|${msg}`));
+  assert.strictEqual(res.success, true, '跳过应视为成功（不触发失败告警/重试风暴）');
+  assert.strictEqual(res.isCompleted, false);
+  assert.ok(logs.some(l => l.startsWith('Sign|') && l.includes('非天翼云协议')),
+    `应有平台闸门跳过日志，实际: ${JSON.stringify(logs)}`);
+});
+
+testAsync('登录打卡：client 为 undefined 时同样优雅跳过（手动触发接口可能拿到未连接客户端）', async () => {
+  const res = await executeNativeSign(undefined, { name: '任意账号' }, () => {});
+  assert.strictEqual(res.success, true);
+  assert.strictEqual(res.isCompleted, false);
+});
+
+testAsync('AI 对话：非天翼客户端必须优雅跳过而非抛 TypeError', async () => {
+  const logs = [];
+  const res = await executeNativeAiChat({}, { name: '移动公众账号' }, (src, msg) => logs.push(`${src}|${msg}`));
+  assert.strictEqual(res.success, true);
+  assert.strictEqual(res.isCompleted, false);
+  assert.ok(logs.some(l => l.startsWith('AIChat|') && l.includes('非天翼云协议')),
+    `应有平台闸门跳过日志，实际: ${JSON.stringify(logs)}`);
+});
+
+test('静态：调度分项守卫必须只放行 ctyun 账号（sign / aiChat 各两处：Cron 分支 + 主时间点兜底）', () => {
+  const src = read('app/tasks/scheduler.js');
+  const signGuards = src.match(/acc\.platform === 'ctyun' && this\.taskGate\(acc, 'sign'\)/g) || [];
+  const aiChatGuards = src.match(/acc\.platform === 'ctyun' && this\.taskGate\(acc, 'aiChat'\)/g) || [];
+  assert.strictEqual(signGuards.length, 2, `登录打卡守卫应有 2 处 ctyun 限定，实际 ${signGuards.length}`);
+  assert.strictEqual(aiChatGuards.length, 2, `AI 对话守卫应有 2 处 ctyun 限定，实际 ${aiChatGuards.length}`);
+  assert.ok(!/platform !== 'cloudphone' && this\.taskGate\(acc, '(?:sign|aiChat)'/.test(src),
+    "旧守卫（只排除 cloudphone）必须彻底移除，否则 ydpc/ecloud/migu 仍会传入无能力客户端");
+});
+
+// ============================================================================
+// 注册图形验证码（2026-11-14 恶意批量注册防护回归网）
+// ============================================================================
+testAsync('注册验证码：正确验证码一次性通过，且大小写不敏感', async () => {
+  captchaManager._resetForTests();
+  const cap = captchaManager.newCaptcha();
+  assert.ok(cap.captchaId && cap.svg.includes('<svg'), '下发必须包含 captchaId 与 SVG');
+  assert.strictEqual(cap.ttlSeconds, 300, '有效期必须为 5 分钟');
+  const code = captchaManager._store.get(cap.captchaId).code;
+  assert.strictEqual(code.length, 4);
+  const v1 = captchaManager.verifyCaptcha(cap.captchaId, code.toLowerCase());
+  assert.strictEqual(v1.ok, true, '正确验证码（含大小写不敏感）必须通过');
+  const v2 = captchaManager.verifyCaptcha(cap.captchaId, code);
+  assert.strictEqual(v2.ok, false, '验证码一次性消费：二次使用必须失效');
+});
+
+testAsync('注册验证码：连续错 5 次后整体作废，正确答案也不放行', async () => {
+  captchaManager._resetForTests();
+  const cap = captchaManager.newCaptcha();
+  const code = captchaManager._store.get(cap.captchaId).code;
+  const wrong = code === 'AAAA' ? 'BBBB' : 'AAAA';
+  let last;
+  for (let i = 0; i < 5; i++) last = captchaManager.verifyCaptcha(cap.captchaId, wrong);
+  assert.strictEqual(last.ok, false);
+  assert.strictEqual(last.reason, 'attempts_exceeded', '第 5 次错误必须触发作废');
+  const final = captchaManager.verifyCaptcha(cap.captchaId, code);
+  assert.strictEqual(final.ok, false, '作废后再输入正确答案也不放行（已从内存移除）');
+});
+
+testAsync('注册验证码：过期 / 缺参 / 未知 id 一律拒绝', async () => {
+  captchaManager._resetForTests();
+  const cap = captchaManager.newCaptcha();
+  const code = captchaManager._store.get(cap.captchaId).code;
+  captchaManager._store.get(cap.captchaId).expiresAt = Date.now() - 1;
+  assert.strictEqual(captchaManager.verifyCaptcha(cap.captchaId, code).ok, false, '过期必须拒绝');
+  assert.strictEqual(captchaManager.verifyCaptcha('', 'ABCD').ok, false, '缺 id 必须拒绝');
+  assert.strictEqual(captchaManager.verifyCaptcha(cap.captchaId, '').ok, false, '缺答案必须拒绝');
+  assert.strictEqual(captchaManager.verifyCaptcha('nonexistent-id', 'ABCD').ok, false, '未知 id 必须拒绝');
+});
+
+test('注册验证码：SVG 内不得出现明文答案（位图渲染防脚本正则提取）', () => {
+  for (let i = 0; i < 8; i++) {
+    const cap = captchaManager.newCaptcha();
+    const code = captchaManager._store.get(cap.captchaId).code;
+    assert.ok(!cap.svg.includes(code), `SVG 不得包含明文验证码 ${code}`);
+    assert.ok(!/<text[\s>]/i.test(cap.svg), 'SVG 不得包含 text 节点（防止脚本直接提取答案）');
+    assert.ok(cap.svg.includes('<rect'), '字形必须以位图方块渲染');
+  }
+});
+
+testAsync('滑动拼图：对齐通过、偏差拒绝、一次性消费', async () => {
+  captchaManager._resetForTests();
+  const cap = captchaManager.newSliderCaptcha();
+  assert.strictEqual(cap.type, 'slider');
+  assert.ok(cap.captchaId && cap.background.startsWith('data:image/svg+xml;base64,') && cap.piece.startsWith('data:image/svg+xml;base64,'), '必须下发背景与拼图块');
+  assert.strictEqual(cap.ttlSeconds, 300, '滑动拼图有效期必须为 5 分钟');
+  assert.ok(!('targetX' in cap), '目标横坐标不得下发给前端');
+  const entry = captchaManager._store.get(cap.captchaId);
+  assert.strictEqual(entry.type, 'slider');
+  assert.ok(entry.targetX > 0 && entry.targetX <= cap.width - cap.pieceSize, '目标横坐标必须在有效范围');
+  assert.strictEqual(captchaManager.verifySliderCaptcha(cap.captchaId, entry.targetX + 2).ok, true, '容差内必须通过');
+  assert.strictEqual(captchaManager.verifySliderCaptcha(cap.captchaId, entry.targetX).ok, false, '一次性消费：二次使用必须失效');
+
+  const cap2 = captchaManager.newSliderCaptcha();
+  const target2 = captchaManager._store.get(cap2.captchaId).targetX;
+  assert.strictEqual(captchaManager.verifySliderCaptcha(cap2.captchaId, target2 + 50).ok, false, '偏差过大必须拒绝');
+  assert.strictEqual(captchaManager.verifySliderCaptcha(cap2.captchaId, target2).ok, true, '一次失败后仍可在容差内通过');
+});
+
+testAsync('滑动拼图：连续错 5 次作废，过期 / 缺参一律拒绝', async () => {
+  captchaManager._resetForTests();
+  const cap = captchaManager.newSliderCaptcha();
+  const target = captchaManager._store.get(cap.captchaId).targetX;
+  let last;
+  for (let i = 0; i < 5; i++) last = captchaManager.verifySliderCaptcha(cap.captchaId, target + 99);
+  assert.strictEqual(last.ok, false);
+  assert.strictEqual(last.reason, 'attempts_exceeded', '第 5 次错误必须触发作废');
+  assert.strictEqual(captchaManager.verifySliderCaptcha(cap.captchaId, target).ok, false, '作废后正确答案也不放行');
+
+  const expired = captchaManager.newSliderCaptcha();
+  captchaManager._store.get(expired.captchaId).expiresAt = Date.now() - 1;
+  assert.strictEqual(captchaManager.verifySliderCaptcha(expired.captchaId, 10).reason, 'expired');
+  assert.strictEqual(captchaManager.verifySliderCaptcha('', 10).ok, false, '缺 id 必须拒绝');
+  assert.strictEqual(captchaManager.verifySliderCaptcha(expired.captchaId, '').ok, false, '缺偏移量必须拒绝');
+});
+
+testAsync('滑动拼图：拖动即时校验不消费，注册提交后再一次性消费', async () => {
+  captchaManager._resetForTests();
+  const cap = captchaManager.newSliderCaptcha();
+  const target = captchaManager._store.get(cap.captchaId).targetX;
+  assert.strictEqual(captchaManager.checkSliderCaptcha(cap.captchaId, target).ok, true, '对齐后即时校验必须通过');
+  assert.ok(captchaManager._store.has(cap.captchaId), '即时校验不得消费验证码');
+  assert.strictEqual(captchaManager._store.get(cap.captchaId).verified, true, '即时校验必须标记 verified');
+  assert.strictEqual(captchaManager.verifySliderCaptcha(cap.captchaId, target).ok, true, '注册提交时仍可通过');
+  assert.strictEqual(captchaManager._store.has(cap.captchaId), false, '注册提交后必须一次性消费');
+
+  // 成功建号后的 consume 只接受已通过即时校验的拼图；未验证/过期一律拒绝。
+  const unverified = captchaManager.newSliderCaptcha();
+  assert.strictEqual(captchaManager.consumeSliderCaptcha(unverified.captchaId), false,
+    '未经即时校验的拼图不得被消费');
+  assert.ok(captchaManager._store.has(unverified.captchaId), '拒绝消费时不得误删验证码');
+  const verified = captchaManager.newSliderCaptcha();
+  const vt = captchaManager._store.get(verified.captchaId).targetX;
+  assert.strictEqual(captchaManager.checkSliderCaptcha(verified.captchaId, vt).ok, true);
+  assert.strictEqual(captchaManager.consumeSliderCaptcha(verified.captchaId), true, '注册成功后必须能消费已验证拼图');
+  assert.strictEqual(captchaManager._store.has(verified.captchaId), false, '同一拼图不得用于第二次注册');
+});
+
+test('静态：注册接口必须在建号前强制校验图形验证码，并公开下发接口', () => {
+  const src = read('server.js');
+  const registerIdx = src.indexOf("pathname === '/api/auth/register'");
+  assert.ok(registerIdx > 0, '注册接口必须存在');
+  const verifyIdx = src.indexOf('captchaManager.checkSliderCaptcha', registerIdx);
+  const regCallIdx = src.indexOf('authManager.register', registerIdx);
+  assert.ok(verifyIdx > registerIdx && verifyIdx < regCallIdx,
+    '滑动验证必须发生在 authManager.register 建号之前');
+  // 拖动/提交校验不消费：用户名或密码不合规时用户可修正后直接重提，不必重拼。
+  assert.ok(!src.slice(registerIdx, regCallIdx).includes('verifySliderCaptcha'),
+    '建号前不得一次性消费滑动验证码（否则修正输入后还得重拼）');
+  assert.ok(/if \(result\.success\) \{[\s\S]{0,160}captchaManager\.consumeSliderCaptcha/.test(src),
+    '只有注册成功后才消费滑动验证码');
+  assert.ok(src.includes('captchaManager.newSliderCaptcha()'), '必须公开下发滑动拼图验证码');
+  assert.ok(src.includes("pathname === '/api/captcha/new'"), '必须公开 GET /api/captcha/new 下发接口');
+  assert.ok(src.includes('needNewCaptcha'), '校验失败必须返回 needNewCaptcha 让前端换新图');
+  const html = read('app/static/login.html');
+  assert.ok(html.includes('id="captcha-row"'), '注册表单必须有验证码行');
+  for (const id of ['slider-captcha', 'slider-stage', 'slider-bg', 'slider-piece', 'slider-track', 'slider-handle']) {
+    assert.ok(html.includes(`id="${id}"`), `滑动拼图缺少 ${id}`);
+  }
+  assert.ok(!html.includes('id="captcha-code"'), '旧字符验证码输入框必须移除');
+  const loginJs = read('app/static/login.js');
+  assert.ok(loginJs.includes('captchaId: mode === "register" ? captchaId : undefined'),
+    '注册提交必须携带 captchaId');
+  assert.ok(loginJs.includes('captchaOffset: mode === "register" ? captchaOffset : undefined'),
+    '注册提交必须携带滑动偏移量');
+  assert.ok(loginJs.includes('"/api/captcha/new"'), '前端必须实现滑动验证码拉取');
+  assert.ok(loginJs.includes('beginSliderDrag') && loginJs.includes('updateSliderFromPointer'),
+    '前端必须实现鼠标/触摸拖动拼图');
+  assert.ok(loginJs.includes('verifyCurrentSlider') && loginJs.includes('/api/captcha/slider/verify'),
+    '拖动结束必须即时调用服务端校验');
+  assert.ok(loginJs.includes('拼图未对齐，已自动换一张'), '拖动失败必须自动换一张');
+  assert.ok(loginJs.includes('验证成功，可以提交注册'), '拖动到位必须显示验证成功提示');
+  assert.ok(src.includes("pathname === '/api/captcha/slider/verify'"), '服务端必须提供即时校验接口');
+});
+
+test('静态：登录/注册独立页（/login）接线完整，旧弹窗彻底移除', () => {
+  const src = read('server.js');
+  assert.ok(src.includes("pathname === '/login'") && src.includes("pathname === '/register'"),
+    '服务端必须提供 /login 与 /register 路由');
+  assert.ok(/serveStatic\(res, path\.join\(STATIC_DIR, 'login\.html'\)/.test(src),
+    '/login 必须渲染 login.html');
+  const html = read('app/static/index.html');
+  assert.ok(!html.includes('id="auth-modal"'), '主控制台不得再保留旧登录弹窗');
+  const appjs = read('app/static/app.js');
+  // 【2026-11-14 用户要求】主页保持默认可浏览：访客不得被强制跳转，
+  // 只有点击「登录 / 注册」入口时才跳转独立登录页。
+  assert.ok(!appjs.includes('location.replace("/login")'), '未登录访问主页不得强制跳转登录页');
+  assert.ok(appjs.includes('location.href = "/login"'), '登录入口必须以点击跳转方式进入登录页');
+  assert.ok(!/function logoutUser\(\)[\s\S]{0,1200}location\.replace\("\/login"\)/.test(appjs),
+    '退出登录后必须停留在主页访客视图');
+  assert.ok(!appjs.includes('function submitAuth') && !appjs.includes('function openAuthModal'),
+    '旧弹窗逻辑必须从主控制台移除');
+  assert.ok(appjs.includes("'/login?mode=register'"), '注册引导按钮必须指向带注册模式的登录页');
+  const loginJs = read('app/static/login.js');
+  const loginHtml = read('app/static/login.html');
+  assert.ok(/location\.replace\("\/"\)/.test(loginJs), '登录/注册成功必须跳回主页');
+  assert.ok(loginHtml.includes('href="/"'), '登录页「返回控制台」必须能跳回主页');
+  assert.ok(loginHtml.includes('class="app-sidebar'), '登录页侧栏必须复用首页 app-sidebar 结构');
+  assert.ok(loginHtml.includes('class="side-nav"'), '登录页必须保留左侧导航侧栏');
+  assert.ok(loginHtml.includes("location.href='/settings'"), '左侧侧栏必须保留系统设置入口');
+  assert.ok(loginHtml.includes('id="site-stat-active"') && loginHtml.includes('id="side-run-state"'), '登录页侧栏必须与首页一样展示站点统计与运行状态');
+  assert.ok(loginHtml.includes('/static/login.css'), '登录页必须加载独立的登录样式');
+  assert.ok(!loginHtml.includes('id="theme-toggle"'), '登录页必须删除独立的颜色切换按钮');
+  assert.ok(loginHtml.includes('id="side-collapse"'), '登录页侧栏必须与首页一样支持收起');
+  assert.ok(loginHtml.includes('id="mobile-nav-toggle"') && loginHtml.includes('id="mobile-nav-backdrop"'), '手机端必须复用首页的左侧抽屉导航');
+  assert.ok(loginJs.includes('toggleMobileNav') && loginJs.includes('closeMobileNav'), '手机端抽屉导航必须具备打开/关闭逻辑');
+  assert.ok(loginJs.includes('get("mode")'), '必须支持 /login?mode=register 直接进入注册模式');
+  assert.ok(/isLogin \? "登录控制台" : "创建新账号"/.test(loginJs), '切换登录/注册时必须同步页面主标题');
+  assert.ok(loginJs.includes('addEventListener("submit"') && loginJs.includes('submitForm()'), '登录页必须绑定表单提交事件');
+  assert.ok(loginJs.includes('side-uptime') && loginJs.includes('/api/status'), '左侧侧栏必须展示真实累计运行状态');
+  assert.ok(loginJs.includes('"ui-theme-v4"') && loginJs.includes('addEventListener("storage"'), '登录页必须继承首页主题开关并跨标签同步');
+  assert.ok(loginJs.includes('toggleSidebarCollapse') && loginJs.includes('sidebar-collapsed-v1'), '登录页侧栏折叠必须与首页共用状态');
+  const loginCss = read('app/static/login.css');
+  assert.ok(loginCss.includes('.auth-body') && loginCss.includes('grid-template-columns: 200px'), '独立登录样式必须包含 200px 侧栏与表单卡片');
+  assert.ok(loginCss.includes('--page: var(--bg-primary)') && !loginCss.includes('html[data-theme="dark"]'), '登录页颜色必须继承首页主题变量，不再维护独立色板');
+  assert.ok(loginCss.includes('html[data-theme="light"] .auth-shell .brand-panel'), '品牌舱浅色样式必须跟随首页浅色主题');
+  assert.ok(/@media \(max-width: 860px\)[\s\S]{0,240}\.auth-panel[^}]*justify-content:\s*flex-start/.test(loginCss), '手机端登录/注册页必须顶部对齐，不能垂直居中留出大块空白');
+});
+
+test('静态：注册频率限制（按 IP / 全局每日上限）必须接线完整且跨重启生效', () => {
+  const src = read('server.js');
+  // ① 校验顺序：图形验证码 → 频率限制 → 建号
+  const capIdx = src.indexOf('captchaManager.verifyCaptcha');
+  const rateIdx = src.indexOf('checkRegisterRateLimit(clientIp)');
+  const regIdx = src.indexOf('authManager.register(body.username, body.password)');
+  assert.ok(capIdx > 0 && rateIdx > capIdx && regIdx > rateIdx,
+    '必须按「验证码 → 频率限制 → 建号」顺序接线');
+  // ② 只统计注册成功
+  assert.ok(/recordRegisterSuccess\(clientIp\)/.test(src), '注册成功才计数');
+  assert.ok(/if \(result\.success\) \{[\s\S]{0,220}recordRegisterSuccess/.test(src), '计数必须在 success 分支内');
+  // ③ 持久化 + 跨日归零 + 环境变量可调
+  assert.ok(/register_rate_limit\.json/.test(src), '计数必须持久化（重启不重置攻击窗口）');
+  assert.ok(/REGISTER_IP_DAILY_LIMIT/.test(src) && /REGISTER_GLOBAL_DAILY_LIMIT/.test(src),
+    '上限必须可用环境变量 REGISTER_IP_DAILY_LIMIT / REGISTER_GLOBAL_DAILY_LIMIT 调整');
+  assert.ok(/rollRegisterRateWindow\(\)/.test(src), '计数必须按北京日期归零');
+  // ④ 超限响应：429 + rateLimited + 换新验证码
+  assert.ok(/rateLimited: true/.test(src) && /, 429\)/.test(src), '超限必须返回 429 并标记 rateLimited');
+  // ⑤ 启动恢复计数
+  assert.ok(/loadRegisterRateState\(\);/.test(src), '启动时必须恢复今日计数');
+});
+
+test('静态：注册按 IP 每日上限默认 10 个，第二天自动重置（2026-11-22 用户要求）', () => {
+  const src = read('server.js');
+  // ① 默认上限 3 → 10（可用 REGISTER_IP_DAILY_LIMIT 覆盖）
+  assert.ok(
+    /parseInt\(process\.env\.REGISTER_IP_DAILY_LIMIT, 10\) \|\| 10/.test(src),
+    'REGISTER_IP_DAILY_LIMIT 默认值必须是 10'
+  );
+  assert.ok(
+    !/parseInt\(process\.env\.REGISTER_IP_DAILY_LIMIT, 10\) \|\| 3/.test(src),
+    '旧的默认 3 必须移除'
+  );
+  assert.ok(
+    /parseInt\(process\.env\.REGISTER_GLOBAL_DAILY_LIMIT, 10\) \|\| 20/.test(src),
+    '全局每日上限默认仍为 20'
+  );
+  // ② 第二天重置：窗口日期与北京日期不一致时清空计数（既有机制，防止回归）
+  const roll = src.match(/function rollRegisterRateWindow\(\) \{[\s\S]*?\n\}/);
+  assert.ok(roll, 'rollRegisterRateWindow 必须存在');
+  assert.ok(
+    /registerRateState\.date !== today/.test(roll[0])
+      && /registerRateState\.byIp = new Map\(\)/.test(roll[0])
+      && /registerRateState\.total = 0/.test(roll[0]),
+    '跨日（北京日期变化）必须同时清空按 IP 计数与全局计数'
+  );
+  assert.ok(
+    /loadRegisterRateState\(\);/.test(src) && /checkRegisterRateLimit\(ip\) \{\s*\n\s*rollRegisterRateWindow\(\)/.test(src),
+    '校验与计数前必须先滚动窗口，保证每天从 0 开始'
+  );
+});
+
+// ============================================================================
+// 配置落盘合并（2026-11-17 性能事故回归网）
+// 现象：容器 582% CPU / 196GB 磁盘写入 / 宿主 load 15+。
+// 根因：每条保活心跳成功都 saveConfig()，1.2MB 配置深拷贝+AES 加密+三份原子写，
+//       实测 77 次/分钟（约 260GB/天）。
+// ============================================================================
+test('静态：saveConfig 必须合并统计类变更，仅在结构/设置变化时立即落盘', () => {
+  const src = read('server.js');
+  assert.ok(/const SAVE_COALESCE_MS = 60000/.test(src), '统计类变更必须合并为最多 1 次/分钟');
+  assert.ok(/function configShapeSignature\(cfg\)/.test(src),
+    '必须有结构指纹函数，避免心跳统计字段被误判为结构变更');
+  const sig = src.slice(src.indexOf('function configShapeSignature'));
+  const sigBody = sig.slice(0, sig.indexOf('\n}') + 2);
+  assert.ok(!/successCount|keepAliveStatus|lastHeartbeat|todaySuccessCount/.test(sigBody),
+    '结构指纹不得包含心跳统计字段（否则每条心跳都会立即落盘）');
+  assert.ok(/if \(!structural && !opts\.immediate && now - _lastConfigWriteAt < SAVE_COALESCE_MS\)/.test(src),
+    '非结构变更在窗口内必须走合并路径');
+  assert.ok(/_pendingSaveTimer\.unref/.test(src), '尾随定时器必须 unref，不得阻止进程退出');
+  assert.ok(/function flushPendingConfigSave/.test(src), '必须有退出前冲刷，避免末段统计丢失');
+  assert.ok(/process\.on\('exit'[\s\S]{0,500}flushPendingConfigSave\(\)/.test(src),
+    'exit 钩子必须冲刷待落盘变更');
+});
+
+test('静态：落盘必须紧凑序列化，且 .bak 降频（主文件仍每次原子写）', () => {
+  const src = read('server.js');
+  const fn = src.slice(src.indexOf('function writeConfigToDisk'), src.indexOf('function saveConfig(cfg, opts'));
+  assert.ok(/JSON\.stringify\(diskClone\);/.test(fn), '主配置必须紧凑序列化（避免 1.2MB 格式化放大）');
+  assert.ok(/SAVE_BAK_MIN_INTERVAL_MS/.test(fn) && /structural \|\| now - _lastBakWriteAt/.test(fn),
+    '.bak 必须降频为结构性变更或定时一次');
+  assert.ok(/atomicWriteFileSync\(CONFIG_FILE, jsonStr/.test(fn), '主文件必须保持每次原子写');
+  assert.ok(!/JSON\.stringify\(diskClone, null, 2\)/.test(fn), '不得回退到格式化序列化');
+});
+
+// ============================================================================
+// 2026-11-17 CPU 优化三项护栏
+// ① 日志降噪：心跳成功流水节流，但错误/警告与首条必须保留
+// ② 浏览器启停：H5 确认与原生探针解耦，设有最小间隔
+// ③ 生命周期：hourly 灰度仅对白名单账号生效
+// ============================================================================
+test('静态：日志降噪只能节流 info 级心跳成功流水，错误/警告必须完整保留', () => {
+  const src = read('server.js');
+  assert.ok(/ROUTINE_LOG_THROTTLE_MS/.test(src), '必须有节流窗口配置');
+  assert.ok(/LOG_ROUTINE_THROTTLE_SEC/.test(src), '窗口必须可配置（0 = 关闭）');
+  const fn = src.slice(src.indexOf('function shouldThrottleRoutineLog'));
+  const body = fn.slice(0, fn.indexOf('\n}') + 2);
+  assert.ok(/if \(level !== 'info'\) return false;/.test(body),
+    '只有 info 级可被节流 —— warning/error/success 是故障证据，绝不能丢');
+  assert.ok(/ROUTINE_LOG_THROTTLE_MS <= 0\) return false/.test(body), '0 必须等于关闭节流');
+  assert.ok(/_routineLogThrottle\.size > 5000/.test(body), '节流表必须有上限，防内存无限增长');
+  const append = src.slice(src.indexOf('function appendLog('), src.indexOf('function appendLog(') + 800);
+  const iThrottle = append.indexOf('shouldThrottleRoutineLog');
+  const iPersist = append.indexOf('logPersister.append(entry)');
+  assert.ok(iThrottle > 0 && iThrottle < iPersist, '节流必须在落盘之前判定');
+});
+
+test('静态：云手机浏览器 H5 确认必须与原生探针解耦，且有最小间隔下限', () => {
+  const src = read('app/tasks/cloudphone_probe.js');
+  assert.ok(/CLOUDPHONE_BROWSER_CONFIRM_MIN_SEC/.test(src), '必须提供浏览器确认最小间隔配置');
+  assert.ok(/browserConfirmMinMs/.test(src), '必须解析 browserConfirmMinMs');
+  assert.ok(/cfg\.browserConfirmMs = Math\.max\(cfg\.intervalMs \|\| 0, minConfirmMs\)/.test(src),
+    '浏览器确认间隔 = max(账号重进间隔, 最小间隔)，原生探针不受影响');
+  const fn = src.slice(src.indexOf('_browserConfirmationDue(account, phone)'));
+  const body = fn.slice(0, fn.indexOf('\n  }') + 4);
+  assert.ok(/browserConfirmMs/.test(body), 'H5 确认必须使用解耦后的间隔');
+  assert.ok(!/const confirmMs = this\._accountConfig\(account\)\.intervalMs/.test(body),
+    '不得回退到直接用原生间隔判断 H5 确认');
+});
+
+test('静态：hourly 生命周期灰度必须只对白名单账号生效，其余保持 continuous', () => {
+  const yml = read('docker-compose.yml');
+  assert.ok(/CLOUDPHONE_LIFECYCLE_MODE=hourly/.test(yml), '灰度期启用 hourly');
+  assert.ok(/CLOUDPHONE_PROBE_ACCOUNT_IDS=cp_[a-z0-9]+/.test(yml),
+    '必须给出白名单账号 ID（灰度只影响 1 个账号）');
+  assert.ok(/CLOUDPHONE_BROWSER_CONFIRM_MIN_SEC=3600/.test(yml), 'compose 必须显式声明浏览器确认最小间隔');
+  const src = read('app/tasks/cloudphone_probe.js');
+  assert.ok(/if \(account\.nativeKeepAlive === true\) return true;/.test(src),
+    '原生账号必须始终由协调器调度（不受白名单影响）');
+  assert.ok(/return \[account\.id, account\.name, account\.user\]/.test(src),
+    '白名单必须同时支持 id / 备注名 / 登录号码');
+});
+
+// ============================================================================
+// 2026-11-17 云手机巡检可恢复性（136858 连续 76 次失败事故）
+// ① 失败退避封顶从 4h 降为 1h（仍指数增长），抖动后更快自愈
+// ② 失败原因必须带判定依据（命中标记/画面比例/video/文字样本），可事后区分
+//    「画面真没进入」与「加载标记误判」
+// ============================================================================
+test('静态：云手机巡检失败退避上限必须为 1 小时（compose 显式声明）', () => {
+  const compose = read('docker-compose.yml');
+  assert.ok(/CLOUDPHONE_PROBE_MAX_RETRY_SEC=3600/.test(compose),
+    '失败退避必须封顶 1 小时：4 小时退避会让一次抖动锁死半天并误触发 20 小时告警');
+  const cfg = read('app/tasks/cloudphone_probe.js');
+  assert.ok(/maxRetryMs: envInt\(env, 'CLOUDPHONE_PROBE_MAX_RETRY_SEC'/.test(cfg),
+    '退避上限必须可配置');
+  assert.ok(/const cap = config\.maxRetryMs \|\| PROBE_DEFAULTS\.maxRetryMs/.test(cfg),
+    '退避计算必须受上限约束');
+});
+
+test('静态：巡检失败原因必须携带判定依据（加载标记/画面比例/video/文字样本）', () => {
+  const py = read('app/cloudphone/web_keepalive.py');
+  const idx = py.indexOf('画面未完全进入（页面仍在加载；命中=');
+  assert.ok(idx > 0, 'loading 失败必须输出命中标记与画面诊断，否则无法区分误判与真失败');
+  const block = py.slice(Math.max(0, idx - 700), idx + 900);
+  assert.ok(/SCREEN_LOADING_MARKERS if m in visible_text/.test(block), '必须列出实际命中的加载标记');
+  assert.ok(/white_ratio/.test(block) && /video_info\.get\("width"\)/.test(block), '必须带画面白屏比例与 video 尺寸');
+  assert.ok(/reason\[:300\]/.test(py), '诊断信息不得被 200 字截断');
+});
+
+// ============================================================================
+// 2026-11-18 原生 API 保活永久「请求已中止」修复
+// 根因：driver.stop() 把 stopped 永久置 true，而 nativeKeepAliveProbe 不走
+//       _startNativeWorker（不会复位），于是浏览器巡检接管过一次的账号，
+//       此后每次原生探针都在 callApi 入口直接 aborted。
+// ============================================================================
+test('静态：原生探针发请求前必须无条件复位 driver.stopped（仅停止中除外）', () => {
+  const src = read('app/cloudphone/web_keepalive_client.js');
+  const idx = src.indexOf('nativeKeepAliveProbe(phoneId');
+  assert.ok(idx > 0, '必须存在 nativeKeepAliveProbe');
+  const body = src.slice(idx, idx + 1800);
+  assert.ok(/if \(driver\.stopped && !this\.stopping\)/.test(body),
+    '必须在调用 probePhone 前复位 stopped；只有客户端正在停止时才允许跳过');
+  assert.ok(/driver\.start\(\{ mode: 'probe' \}\)/.test(body), '复位必须走 driver.start');
+  const iReset = body.indexOf('driver.stopped && !this.stopping');
+  const iProbe = body.indexOf('driver.probePhone');
+  assert.ok(iReset > 0 && iReset < iProbe, '复位必须在 probePhone 之前');
+  // 【2026-11-24】不得再以 this.process 为空作为复位前提：巡检时浏览器 worker
+  // 常常还没退干净，旧条件会让原生 prepare 永远不下发（现场 269 次「请求已中止」）。
+  const head = body.slice(0, iProbe);
+  assert.ok(!/driver\.stopped && !this\.process/.test(head),
+    '复位条件不得再依赖 this.process（浏览器 worker 占用时也必须复位）');
+});
+
+test('静态：native client 的 stop/start 语义必须保持（stop 置位、start 复位）', () => {
+  const src = read('app/cloudphone/native_client.js');
+  const startFn = src.slice(src.indexOf('  start({ mode = \'probe\' } = {}) {'));
+  const startBody = startFn.slice(0, startFn.indexOf('\n  }') + 4);
+  assert.ok(/this\.stopped = false;/.test(startBody), 'start() 必须复位 stopped');
+  const stopFn = src.slice(src.indexOf('  stop() {'));
+  const stopBody = stopFn.slice(0, stopFn.indexOf('\n  }') + 4);
+  assert.ok(/this\.stopped = true;/.test(stopBody), 'stop() 必须置位 stopped');
+});
+
+// ============================================================================
+// 组 · 站点访问统计（左下角：今日活跃 / 今日更新 / 累计 / 今日 / 访客 IP）
+// ============================================================================
+group('站点访问统计 · 左下角统计栏');
+
+test('服务端：统计只埋 / 与 /login 页面 GET，并持久化到 data/site_stats.json', () => {
+  const src = read('server.js');
+  assert.ok(/pathname === '\/api\/site-stats'/.test(src), '必须提供公开只读 /api/site-stats');
+  assert.ok(/function trackSitePageVisit\(req, res, pathname\)/.test(src), '必须有页面访问埋点');
+  assert.ok(
+    /if \(pathname !== '\/' && pathname !== '\/login'\) return;/.test(src),
+    '只允许统计 / 与 /login 页面，不得统计静态资源/API'
+  );
+  assert.ok(/site_stats\.json/.test(src), '统计必须持久化（重启不丢累计访问）');
+  assert.ok(/visitorHashes/.test(src) && /createHmac\('sha256'/.test(src), '访客去重必须使用匿名哈希，不落原始 IP');
+  assert.ok(/function computeCodeFingerprint\(\)/.test(src), '必须有代码指纹计算函数');
+  assert.ok(/function detectCodeUpdate\(\)/.test(src) && /detectCodeUpdate\(\);/.test(src), '启动时必须检测代码指纹变化');
+  assert.ok(/siteStats\.codeFingerprint !== fingerprint/.test(src), '只有代码指纹变化才计入“今日更新”');
+  assert.ok(/codeFingerprint: siteStats\.codeFingerprint/.test(src), '代码指纹必须随统计一起持久化');
+  assert.ok(!/function recordSiteUpdate\(\)/.test(src), '账号增删改不应再计入“今日更新”');
+  assert.ok(/Set-Cookie[\s\S]{0,160}HttpOnly/.test(src), '访客标识 cookie 必须 HttpOnly');
+});
+
+test('前端：统计栏位于左下角“运行状态”上方并绑定 /api/site-stats', () => {
+  const html = read('app/static/index.html');
+  const appjs = read('app/static/app.js');
+  const css = read('app/static/style.css');
+  assert.ok(/id="site-stats-bar"/.test(html), '左下角必须有统计栏容器');
+  assert.ok(/class="side-friend-link"[^>]*href="https:\/\/hub\.40086\.cn\/"/.test(html), '侧栏必须有数字社区友情链接');
+  assert.ok(html.indexOf('side-friend-link') < html.indexOf('site-stats-bar'), '友情链接必须位于活跃统计上方');
+  assert.ok(/class="side-foot"[\s\S]*id="site-stats-bar"[\s\S]*id="side-run-state"/.test(html), '统计栏必须位于左侧栏底部区域');
+  assert.ok(/📌 当前版本: (?:<b>)?V3\.6\.1/.test(html), '左下角版本号必须显示为“📌 当前版本: V3.6.1”');
+  for (const id of ['site-stat-active', 'site-stat-updates', 'site-stat-total', 'site-stat-today', 'site-stat-ip']) {
+    assert.ok(html.includes(`id="${id}"`), `缺少统计字段 ${id}`);
+  }
+  assert.ok(/fetch\("\/api\/site-stats"/.test(appjs), '前端必须从统计接口取数');
+  assert.ok(/resolveVisitorIp/.test(appjs), 'frp 隧道下必须由浏览器侧解析真实公网 IP');
+  assert.ok(/ipv4\.icanhazip\.com/.test(appjs), '必须优先查询公网 IPv4，避免手机端显示 IPv6');
+  assert.ok(/!ip\.includes\(":"\)/.test(appjs), 'IPv4 首选阶段必须排除 IPv6 地址');
+  assert.ok(/\.side-stats-ip\.ipv6/.test(css), 'IPv6 地址必须完整换行显示，不能省略');
+  assert.ok(/\.side-stats\{/.test(css) && /\.side-version\{/.test(css), '左下角统计与版本号必须有配套样式');
+  assert.ok(/\.side-friend-link\{/.test(css), '友情链接必须有配套侧栏样式');
+});
+
+group('首页侧栏 · 版本灰框 / 顶部登录入口 / 累计运行时长');
+
+test('服务端：/api/status 返回跨重启累计运行时长并持久化', () => {
+  const src = read('server.js');
+  assert.ok(/function getServiceUptimeTotalSeconds\(\)/.test(src), '必须提供累计运行时长');
+  assert.ok(/service_uptime\.json/.test(src), '累计运行时长必须持久化到 data/service_uptime.json');
+  assert.ok(/process\.hrtime\.bigint\(\)/.test(src), '进程内增量必须使用单调时钟，避免系统改时间导致跳变');
+  assert.ok(/function loadServiceUptime\(\)/.test(src) && /loadServiceUptime\(\);/.test(src), '启动时必须读取上次累计值');
+  assert.ok(/setInterval\(flushServiceUptimeNow, 30000\)/.test(src), '运行期间必须定时落盘');
+  assert.ok(/flushServiceUptimeNow\(\);/.test(src), '退出/重启前必须落盘');
+  assert.ok(!/getServiceUptimeTodaySeconds/.test(src), '不得再使用每日清零的旧口径');
+  const hits = src.match(/uptimeSeconds: getServiceUptimeTotalSeconds\(\)/g) || [];
+  assert.ok(hits.length >= 2, '游客与登录用户的 /api/status 都必须返回 uptimeSeconds');
+});
+
+test('前端：版本号灰框、运行状态显示时长、顶部仅保留主题切换', () => {
+  const html = read('app/static/index.html');
+  const appjs = read('app/static/app.js');
+  const css = read('app/static/style.css');
+  assert.ok(/id="side-version"/.test(html), '左下角必须有版本号节点');
+  assert.ok(/\.side-version\{[\s\S]*?border:1px solid var\(--border\)[\s\S]*?background:var\(--bg-muted\)/.test(css), '版本号必须放在灰色框内');
+  assert.ok(/id="side-uptime"/.test(html), '“服务在线”后必须有运行时长节点');
+  assert.ok(/function formatServiceUptime\(seconds\)/.test(appjs), '前端必须格式化运行时长');
+  assert.ok(/uptimeEl\.textContent = formatServiceUptime\(data\.uptimeSeconds\)/.test(appjs), '必须把累计运行时长写入侧栏');
+  assert.ok(/id="theme-toggle"/.test(html), '顶部右侧必须保留主题切换');
+  assert.ok(!/id="btn-auth-action"/.test(html), '顶部不得再显示“立即登录”按钮');
+  assert.ok(/function syncSideVersionAccess\(isAuthed\)/.test(appjs), '左下角版本号必须有登录态权限同步');
+  assert.ok(appjs.includes("el.onclick = enabled ? openReleaseNotesModal : null;"), '仅登录后允许点击版本号打开版本说明');
+  assert.ok(/syncSideVersionAccess\(true\)/.test(appjs) && /syncSideVersionAccess\(false\)/.test(appjs), '登录/游客态都必须同步版本号点击权限');
+  assert.ok(/\.side-version\.is-clickable/.test(css), '仅可点击状态显示手型光标');
+});
+
+test('系统设置：备份还原与重启保活入口迁入左侧系统设置，顶栏系统管理删除', () => {
+  const html = read('app/static/index.html');
+  const headerHtml = html.slice(0, html.indexOf('</header>'));
+  assert.ok(!/id="settings-dropdown-container"/.test(headerHtml), '顶栏「系统管理」下拉必须删除');
+  assert.ok(!/⚙️ 系统管理/.test(headerHtml), '顶栏不得再出现系统管理文字');
+  const settingsStart = html.indexOf('id="page-settings"');
+  const usersStart = html.indexOf('id="page-users"');
+  assert.ok(settingsStart > 0 && usersStart > settingsStart, '系统设置页必须存在且位于用户页之前');
+  const settingsPage = html.slice(settingsStart, usersStart);
+  assert.ok(/📦 配置导出与备份还原/.test(settingsPage), '系统设置页必须包含配置导出与备份还原');
+  assert.ok(
+    settingsPage.indexOf('精准时间点自动化调度') < settingsPage.indexOf('配置导出与备份还原')
+      && settingsPage.indexOf('配置导出与备份还原') < settingsPage.indexOf('平台与品牌个性化'),
+    '配置导出与备份还原必须位于「精准时间点自动化调度」下方'
+  );
+  assert.ok(/onclick="openBackupModal\(\)"/.test(settingsPage), '系统设置页必须能打开备份还原');
+  assert.ok(/onclick="restartKeeper\(\)"/.test(settingsPage), '系统设置页必须保留重启保活入口');
+  assert.ok(!/page-foot-actions/.test(settingsPage), '系统设置页底部不得重复渲染取消/保存按钮');
+});
+
+test('版本：V3.6.1 版本说明与版本号必须同步', () => {
+  const html = read('app/static/index.html');
+  const pkg = JSON.parse(read('package.json'));
+  assert.strictEqual(pkg.version, '3.6.1', 'package.json 必须为 3.6.1');
+  assert.ok(/📌 当前版本: (?:<b>)?V3\.6\.1/.test(html), '侧栏版本号必须为 V3.6.1');
+  assert.ok(/🚀 版本更新说明 \(V3\.6\.1\)/.test(html), '版本说明弹窗标题必须为 V3.6.1');
+  assert.ok(/V3\.6\.1 移动端体验与云手机保活增强版/.test(html), '必须包含 V3.6.1 版本说明正文');
+  assert.ok(/抽屉侧栏|累计运行|移动云手机保活/.test(html), '版本说明必须覆盖本次功能');
+  assert.ok(/<div class="mark"><img src="\/static\/logo\.png/.test(html), '侧栏品牌图标必须使用 Logo 图片');
+  assert.ok(/<div class="logo-icon"><img src="\/static\/logo\.png/.test(html), '顶部品牌图标必须使用 Logo 图片');
+});
+
+test('侧栏：品牌精简、支持收起展开、今日已有、累计运行无前缀', () => {
+  const html = read('app/static/index.html');
+  const appjs = read('app/static/app.js');
+  const css = read('app/static/style.css');
+  assert.ok(/<b>40086\.CN<\/b><b class="side-brand-subname">数字云运维<\/b>/.test(html), '品牌只保留 40086.CN 与数字云运维');
+  assert.ok(!/多云资源观测 · 运维技术研究项目/.test(html), '品牌副标题必须删除');
+  assert.ok(/id="side-collapse"/.test(html) && /function toggleSidebarCollapse\(\)/.test(appjs), '必须提供侧边栏收起/展开按钮');
+  assert.ok(/html\.sidebar-collapsed \.app-sidebar\{width:72px/.test(css), '收起后侧边栏必须变为图标栏');
+  assert.ok(/今日已有/.test(html) && !/>今日有</.test(html), '统计标签必须为今日已有');
+  assert.ok(/uptimeEl\.textContent = formatServiceUptime\(data\.uptimeSeconds\)/.test(appjs), '累计运行只显示时长，标签与数值分离');
+  assert.ok(/<span class="k">累计运行<\/span>\s*<span class="v" id="side-uptime">-<\/span>/.test(html), '累计运行必须与统计模块同样左右对齐');
+  assert.ok(/\.side-card \.side-status-line\{gap:8px\}/.test(css), '运行状态与服务在线间距必须加大');
+});
+
+test('总览页：平台健康矩阵 / 异常待办 / 任务进度 / 快捷状态 / 重要动态', () => {
+  const html = read('app/static/index.html');
+  const appjs = read('app/static/app.js');
+  const css = read('app/static/style.css');
+  for (const id of ['overview-dashboard', 'ov-platform-list', 'ov-alert-list', 'ov-task-list', 'ov-activity-list', 'ov-uptime', 'ov-updates']) {
+    assert.ok(html.includes(`id="${id}"`), `总览页缺少 ${id}`);
+  }
+  for (const fn of ['renderOverviewPlatforms', 'renderOverviewAlerts', 'renderOverviewTasks', 'renderOverviewActivity', 'renderOverviewDashboard']) {
+    assert.ok(new RegExp(`function ${fn}\(\)`).test(appjs), `缺少总览渲染函数 ${fn}`);
+  }
+  assert.ok(/renderAccounts\(\);\s*renderOverviewDashboard\(\);/.test(appjs), '账号数据刷新后必须同步刷新总览');
+  assert.ok(/scheduleOverviewActivityRender\(\)/.test(appjs), '实时日志必须刷新最近重要动态');
+  assert.ok(/\.ov-grid\{[^}]*grid-template-columns:minmax\(0,1\.55fr\)/.test(css), '总览双栏布局必须有响应式样式');
+});
+
+test('页面：总览 / 账号管理 / 运行日志拆分为独立页面与路由', () => {
+  const html = read('app/static/index.html');
+  const appjs = read('app/static/app.js');
+  const server = read('server.js');
+  const dashboardAt = html.indexOf('id="page-dashboard"');
+  const accountsAt = html.indexOf('id="page-accounts"');
+  const logsAt = html.indexOf('id="page-logs"');
+  assert.ok(dashboardAt > 0 && accountsAt > dashboardAt && logsAt > accountsAt, '三个独立页面必须按总览/账号/日志顺序存在');
+  const accountsPage = html.slice(accountsAt, logsAt);
+  assert.ok(/id="accounts-container"/.test(accountsPage), '账号卡片必须位于账号管理页面');
+  const logsPage = html.slice(logsAt, html.indexOf('id="page-settings"'));
+  assert.ok(/id="main-log-panel"/.test(logsPage), '日志面板必须位于运行日志页面');
+  assert.ok(/data-page="accounts"[^>]*onclick="navigateToPage\('accounts'\)"/.test(html), '账号管理必须跳转独立路由');
+  assert.ok(/data-page="logs"[^>]*onclick="navigateToPage\('logs'\)"/.test(html), '运行日志必须跳转独立路由');
+  assert.ok(/accounts: "\/accounts"/.test(appjs) && /logs: "\/logs"/.test(appjs), '必须声明 /accounts 与 /logs 路由');
+  assert.ok(server.includes("pathname === '/accounts'") && server.includes("pathname === '/logs'"), '服务端必须支持直接访问两个页面');
+});
+
+test('个人中心：侧栏登录后进入独立页面，包含身份/通知/密码/退出', () => {
+  const html = read('app/static/index.html');
+  const appjs = read('app/static/app.js');
+  const server = read('server.js');
+  const navStart = html.indexOf('<nav class="side-nav">');
+  const navEnd = html.indexOf('</nav>', navStart);
+  const nav = html.slice(navStart, navEnd);
+  assert.ok(/class="auth-only"[^>]*onclick="navigateToPage\('profile'\)"/.test(nav), '侧栏个人中心必须仅登录后显示并跳转独立页面');
+  const headerHtml = html.slice(0, html.indexOf('</header>'));
+  assert.ok(!/user-dropdown-container|header-avatar|dropdown-username/.test(headerHtml), '顶栏个人头像下拉必须删除');
+  assert.ok(/id="page-profile"/.test(html), '必须有个人中心独立页面');
+  assert.ok(!/id="personal-center-modal"/.test(html), '个人中心不得再使用弹窗');
+  for (const text of ['登录身份', '个人消息通知设置', '修改密码', '退出登录']) {
+    assert.ok(html.includes(text), `个人中心必须包含：${text}`);
+  }
+  assert.ok(/id="pc-notify-section"/.test(html) && /id="pc-security-section"/.test(html), '通知与密码必须内联在个人中心页面');
+  assert.ok(!/id="user-notify-modal"/.test(html) && !/id="change-pwd-modal"/.test(html), '通知与密码不得再使用弹窗');
+  for (const id of ['user-notify-enabled', 'user-notify-channel', 'new-user-pwd', 'confirm-user-pwd']) {
+    assert.ok(html.includes(`id="${id}"`), `个人中心必须包含表单字段 ${id}`);
+  }
+  assert.ok(/onclick="saveUserNotify\(\)"/.test(html) && /onclick="submitChangePassword\(\)"/.test(html), '内联表单必须有保存/提交按钮');
+  assert.ok(/const PAGE_PATHS = \{[^}]*profile: "\/profile"/.test(appjs), '个人中心必须有独立路由 /profile');
+  assert.ok(/function renderPersonalCenterProfile\(\)/.test(appjs), '必须有个人中心页面渲染函数');
+  assert.ok(server.includes("pathname === '/profile'"), '服务端必须能直接访问 /profile');
+  assert.ok(/function openUserNotifyModal\(\)/.test(appjs) && /function openChangePwdModal\(\)/.test(appjs) && /logoutUser\(\)/.test(appjs), '三个操作必须接线');
+  assert.ok(/navigateToPage\("profile"\)/.test(appjs), '顶栏快捷入口必须跳转到个人中心页面而非弹窗');
+  const identityAt = html.indexOf('id="pc-avatar"');
+  const logoutAt = html.indexOf('onclick="openLogoutConfirm()"');
+  const securityAt = html.indexOf('id="pc-security-section"');
+  const notifyAt = html.indexOf('id="pc-notify-section"');
+  assert.ok(identityAt > 0 && logoutAt > identityAt && logoutAt < securityAt, '退出登录必须位于登录身份之后、内容区之前');
+  assert.ok(/class="pc-profile-grid"/.test(html) && securityAt < notifyAt, '账号与安全必须在个人消息通知设置前面，并水平排列');
+  assert.ok(/\.pc-profile-grid\{[^}]*grid-template-columns:repeat\(2/.test(read('app/static/style.css')), '个人中心内容区必须双栏布局');
+  assert.ok(/id="logout-confirm-modal"/.test(html), '退出登录必须有确认弹窗');
+  assert.ok(/onclick="closeModal\('logout-confirm-modal'\)">取消/.test(html) && /onclick="confirmLogout\(\)">确认退出/.test(html), '退出确认必须提供取消与确认退出');
+  assert.ok(/function openLogoutConfirm\(\)/.test(appjs) && /function confirmLogout\(\)/.test(appjs), '退出确认函数必须接线');
+});
+
+test('免责声明：位于版本号下方，游客无需登录即可点击查看全文', () => {
+  const html = read('app/static/index.html');
+  const css = read('app/static/style.css');
+  const versionAt = html.indexOf('id="side-version"');
+  const disclaimerAt = html.indexOf('id="side-disclaimer"');
+  assert.ok(versionAt > 0 && disclaimerAt > versionAt, '免责声明入口必须位于版本号下方');
+  assert.ok(/onclick="openModal\('disclaimer-modal'\)"/.test(html), '免责声明入口必须可点击打开弹窗');
+  assert.ok(/id="disclaimer-modal"/.test(html), '必须有免责声明弹窗');
+  for (const text of [
+    '本项目为个人技术学习、网络协议研究演示项目',
+    '本项目不提供账号托管、自动操控、代运维等服务',
+    '禁止用于非本人账号、违规批量访问等场景',
+    '所有操作风险由使用者自行承担'
+  ]) {
+    assert.ok(html.includes(text), `免责声明必须包含：${text}`);
+  }
+  assert.ok(/\.side-disclaimer\{/.test(css), '免责声明入口必须有配套样式');
+  assert.ok(!/class="[^"]*auth-only[^"]*"[^>]*id="side-disclaimer"/.test(html), '免责声明不得限制为登录用户可见');
+});
+
+test('手机端：侧边栏以抽屉形式保留，顶部菜单按钮可打开', () => {
+  const html = read('app/static/index.html');
+  const appjs = read('app/static/app.js');
+  const css = read('app/static/style.css');
+  assert.ok(/class="app-sidebar" id="app-sidebar"/.test(html), '侧边栏必须有可被菜单按钮控制的 id');
+  assert.ok(/id="mobile-nav-toggle"/.test(html), '手机端必须有 ☰ 菜单按钮');
+  assert.ok(/id="mobile-nav-backdrop"/.test(html), '手机端必须有抽屉遮罩');
+  assert.ok(/id="side-close"/.test(html), '手机端抽屉必须有“关闭”按钮');
+  assert.ok(/function openMobileNav\(\)/.test(appjs) && /function closeMobileNav\(\)/.test(appjs) && /function toggleMobileNav\(\)/.test(appjs), '必须提供抽屉开关函数');
+  assert.ok(/window\.innerWidth > 860[\s\S]{0,40}closeMobileNav\(\)/.test(appjs), '恢复桌面宽度时必须自动收起抽屉');
+  assert.ok(/body\.mobile-nav-open \.app-sidebar\{transform:translateX\(0\)\}/.test(css), '抽屉打开时必须滑入侧边栏');
+  assert.ok(/@media \(max-width:860px\)[\s\S]*?\.side-foot\{display:flex\}/.test(css), '手机端抽屉必须保留统计与版本区域');
+  assert.ok(/body:not\(\.is-authed\) \.header-actions\{[^}]*justify-content:flex-end/.test(css), '游客手机端主题切换必须靠右');
+  assert.ok(/\.title-group h1\{[^}]*display:block[^}]*white-space:normal/.test(css), '手机端主标题必须自然换行完整展开');
+  assert.ok(/\.title-group p\{[^}]*display:block[^}]*white-space:normal/.test(css), '手机端副标题必须完整显示');
+  assert.ok(!/body:not\(\.is-authed\) \.title-group p\{display:none\}/.test(css), '游客手机端不得隐藏副标题');
+});
+
+// ============================================================================
+// 组 · TeleAgent 云电脑（manager API + CLINK 会话保活）
+// ----------------------------------------------------------------------------
+// 该平台有两层空闲判定：实例生命周期（manager API）与桌面会话（CLINK）。
+// 断言的目的是锁死三条底线：
+//   ① 调度器只做幂等收敛，绝不代发 connect/refresh（第二套真相 = 双重心跳）；
+//   ② 会话 READY 期间不得重新换票（新票据会顶掉自己）；
+//   ③ 凭据只落加密字段，序列化不把 Token 回传给浏览器。
+// ============================================================================
+test('TeleAgent：connectURL token 提取必须兼容 hash / query / 缺失', () => {
+  const { extractConnectToken } = teleagentApi;
+  assert.strictEqual(extractConnectToken('https://x/y#/desk?token=abc&a=1'), 'abc');
+  assert.strictEqual(extractConnectToken('https://x/y?token=def'), 'def');
+  assert.strictEqual(extractConnectToken('https://x/y#token=ghi'), 'ghi');
+  assert.strictEqual(extractConnectToken('https://x/y'), '');
+});
+
+test('TeleAgent：Cookie 只取 operationToken，不把整段 Cookie 当凭据', () => {
+  const { normalizeOperationToken } = teleagentApi;
+  assert.strictEqual(normalizeOperationToken('operationToken=abc.def; other=1'), 'abc.def');
+  assert.strictEqual(normalizeOperationToken('  abc.def  '), 'abc.def');
+});
+
+test('TeleAgent：SPICE ticket 必须是 k 字节裸 RSA，且 EM 首字节为 0', () => {
+  const crypto = require('crypto');
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 1024 });
+  const der = publicKey.export({ type: 'spki', format: 'der' });
+  const ticket = spiceTicket(der);
+  assert.strictEqual(ticket.length, 128, '1024-bit 公钥必须得到 128 字节 ticket');
+  const em = crypto.privateDecrypt({ key: privateKey, padding: crypto.constants.RSA_NO_PADDING }, ticket);
+  assert.strictEqual(em[0], 0, 'OAEP 编码后的 EM 首字节必须为 0');
+  assert.strictEqual(em.length, 128);
+});
+
+test('TeleAgent：112 登录信息必须 36 字节头 + NUL 串，偏移正确', () => {
+  const buf = buildLoginInfo(1234, 'tok', '60', 'web_x', '');
+  const tokenLen = Buffer.byteLength('tok') + 1;
+  assert.strictEqual(buf.readUInt32LE(0), 1234);
+  assert.strictEqual(buf.readUInt32LE(4), tokenLen);
+  assert.strictEqual(buf.readUInt32LE(8), 36);
+  assert.strictEqual(buf.toString('utf8', 36, 36 + tokenLen - 1), 'tok');
+  assert.strictEqual(
+    buf.length,
+    36 + tokenLen + Buffer.byteLength('60') + 1 + Buffer.byteLength('web_x') + 1 + 1
+  );
+});
+
+test('TeleAgent：JWT exp 解析必须容错', () => {
+  const payload = Buffer.from(JSON.stringify({ exp: 2000000000 })).toString('base64url');
+  assert.strictEqual(decodeJwtExp('a.' + payload + '.c'), 2000000000);
+  assert.strictEqual(decodeJwtExp('bad'), 0);
+});
+
+test('TeleAgent：会员等级与天翼云一致（vip），共享云电脑配额', () => {
+  assert.strictEqual(membership.PLATFORM_REQUIREMENT.teleagent, 'vip');
+  assert.strictEqual(membership.PLATFORM_LABEL.teleagent, 'TeleAgent 云电脑');
+});
+
+test('TeleAgent：server.js 必须有独立添加/凭据/入口路由，序列化不回传 Token', () => {
+  const server = read('server.js');
+  assert.ok(server.includes("pathname === '/api/accounts/teleagent/add'"), '缺少 TeleAgent 添加路由');
+  assert.ok(server.includes("pathname.includes('/teleagent/')"), '缺少 TeleAgent 动作路由');
+  assert.ok(server.includes('TeleAgentClient'), '未接入 TeleAgentClient');
+  assert.ok(
+    /platform === 'teleagent'[\s\S]{0,600}operationTokenEnc/.test(server),
+    '序列化分支必须显式剥离 operationTokenEnc'
+  );
+});
+
+test('TeleAgent：调度器只做幂等收敛，绝不代发 connect/refresh', () => {
+  const sched = read('app/tasks/scheduler.js');
+  const start = sched.indexOf("if (acc.platform === 'teleagent') {");
+  const end = sched.indexOf("if (acc.platform === 'cloudphone') {", start);
+  assert.ok(start > -1 && end > start, '未找到 TeleAgent 调度分支');
+  const block = sched.slice(start, end);
+  assert.ok(/startKeepAliveWorker/.test(block) && /stopKeepAliveWorker/.test(block), '分支必须按 taskGate 启停 worker');
+  assert.ok(
+    !/connectInstance|refreshInstance|ensureInstance|instance\/connect/.test(block),
+    '调度器不得代发平台动作（否则 session READY 期间换票会顶掉自己）'
+  );
+});
+
+test('TeleAgent：前端必须有添加面板、保存入口与专属卡片', () => {
+  const js = read('app/static/app.js');
+  const html = read('app/static/index.html');
+  assert.ok(html.includes('panel-add-teleagent'), '缺少 TeleAgent 添加面板');
+  assert.ok(html.includes("switchAddAccountPlatform('teleagent')"), '缺少平台 Tab');
+  assert.ok(js.includes('saveTeleAgentAccount'), '缺少保存入口');
+  assert.ok(js.includes("acc.platform === 'teleagent'"), '缺少 TeleAgent 专属卡片分支');
+});
+
+testAsync('TeleAgent API：业务错误码必须抛错，HTTP 401 必须识别为凭据失效', async () => {
+  const mk = (json, statusCode = 200) => async () => ({
+    statusCode,
+    headers: {},
+    text: JSON.stringify(json),
+    json
+  });
+
+  const okApi = new teleagentApi.TeleAgentApi({
+    token: 't',
+    transport: mk({ error: { code: 0 }, data: [{ id: 'i1', status: 100 }] })
+  });
+  const list = await okApi.listInstances();
+  assert.strictEqual(list[0].id, 'i1');
+
+  const bad = new teleagentApi.TeleAgentApi({
+    token: 't',
+    transport: mk({ error: { code: 500, message: 'boom' } })
+  });
+  await assert.rejects(() => bad.listInstances(), /boom/);
+
+  const auth = new teleagentApi.TeleAgentApi({ token: 't', transport: mk({}, 401) });
+  await assert.rejects(() => auth.listInstances(), (e) => teleagentApi.isAuthError(e));
+});
+
+testAsync('TeleAgent API：connect 缺 connectURL 必须报错，不得假装换票成功', async () => {
+  const mk = (json) => async () => ({ statusCode: 200, headers: {}, text: JSON.stringify(json), json });
+  const api = new teleagentApi.TeleAgentApi({ token: 't', transport: mk({ error: { code: 0 }, data: {} }) });
+  await assert.rejects(() => api.connectInstance('i1'), /connectURL/);
+});
+
+test('TeleAgent 登录：AAD 必须与官方客户端拼接顺序一致', () => {
+  assert.strictEqual(
+    teleagentLogin.buildAad({
+      loginName: 'a@b.com',
+      keyId: 'kid',
+      timestamp: 123,
+      requestId: 'rid',
+      clientId: 'cid'
+    }),
+    'loginName=a@b.com&keyId=kid&timestamp=123&requestId=rid&clientId=cid'
+  );
+});
+
+test('TeleAgent 登录：PNG 解码与滑块模板匹配必须可用', () => {
+  const zlib = require('zlib');
+  const table = (() => {
+    const t = new Int32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      t[n] = c;
+    }
+    return t;
+  })();
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (const b of buf) c = table[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const makePng = (width, height, ch, pixels) => {
+    const colorType = ch === 4 ? 6 : 2;
+    const stride = width * ch;
+    const raw = Buffer.alloc(height * (stride + 1));
+    for (let y = 0; y < height; y++) {
+      raw[y * (stride + 1)] = 0; // filter: None
+      pixels.copy(raw, y * (stride + 1) + 1, y * stride, (y + 1) * stride);
+    }
+    const chunk = (type, payload) => {
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(payload.length);
+      const body = Buffer.concat([Buffer.from(type, 'ascii'), payload]);
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(crc32(body));
+      return Buffer.concat([len, body, crc]);
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(width, 0);
+    ihdr.writeUInt32BE(height, 4);
+    ihdr[8] = 8;
+    ihdr[9] = colorType;
+    return Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk('IHDR', ihdr),
+      chunk('IDAT', zlib.deflateSync(raw)),
+      chunk('IEND', Buffer.alloc(0))
+    ]);
+  };
+
+  const width = 24;
+  const height = 12;
+  const pixels = Buffer.alloc(width * height * 3);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 3;
+      pixels[i] = (x * 37 + y * 11) & 0xff;
+      pixels[i + 1] = (x * 13 + y * 29) & 0xff;
+      pixels[i + 2] = (x * 7 + y * 53) & 0xff;
+    }
+  }
+  const orig = makePng(width, height, 3, pixels);
+  const decoded = teleagentLogin.decodePng(orig);
+  assert.strictEqual(decoded.width, width);
+  assert.strictEqual(decoded.height, height);
+  assert.strictEqual(decoded.ch, 3);
+  assert.strictEqual(decoded.data[0], pixels[0]);
+
+  // 官方 jigsaw 图是「与页面同高的窄条」：拼图块在其真实 y 位置，其余透明。
+  // 因此这里也生成 10×12 的 RGBA 条带，块位于 y=2，x 偏移由模板匹配求出。
+  const pw = 10;
+  const px = 7;
+  const py = 2;
+  const piece = Buffer.alloc(pw * height * 4);
+  for (let y = py; y < py + 10; y++) {
+    for (let x = 0; x < pw; x++) {
+      const src = (y * width + (px + x)) * 3;
+      const dst = (y * pw + x) * 4;
+      piece[dst] = pixels[src];
+      piece[dst + 1] = pixels[src + 1];
+      piece[dst + 2] = pixels[src + 2];
+      piece[dst + 3] = 255;
+    }
+  }
+  const jigsaw = makePng(pw, height, 4, piece);
+  const solved = teleagentLogin.solveOffsetByTemplate(orig, jigsaw);
+  assert.strictEqual(solved.x, px, '模板匹配必须找回滑块 x 偏移');
+  assert.ok(solved.score < 0.001, '完全匹配时差异应接近 0');
+});
+
+testAsync('TeleAgent：账号密码登录成功后必须写回加密 Token 并更新 API', async () => {
+  const acc = {
+    id: 'ta_test',
+    platform: 'teleagent',
+    name: 't',
+    user: '13800000000',
+    passwordEnc: 'pw',
+    operationTokenEnc: '',
+    features: { keepAlive: true },
+    stats: {}
+  };
+  let used = null;
+  const client = new TeleAgentClient(acc, {
+    decryptPassword: (s) => s,
+    encryptPassword: (s) => 'ENC:' + s,
+    resolveTaskEnabled: () => ({ enabled: true }),
+    login: {
+      loginByPassword: async (user, password) => {
+        used = [user, password];
+        return { operationToken: 'new-token' };
+      }
+    },
+    apiTransport: async () => ({ statusCode: 200, headers: {}, text: '{}', json: { error: { code: 0 }, data: [] } })
+  });
+  const ok = await client.relogin('manual');
+  assert.strictEqual(ok, true);
+  assert.deepStrictEqual(used, ['13800000000', 'pw']);
+  assert.strictEqual(acc.operationTokenEnc, 'ENC:new-token');
+  assert.strictEqual(client.api.token, 'new-token');
+});
+
+testAsync('TeleAgent 登录：密码必须按官方协议加密，回跳 Set-Cookie 必须被捕获', async () => {
+  const crypto = require('crypto');
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const publicB64 = publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+  let loginBody = null;
+
+  const fetchImpl = async (url, init) => {
+    const target = String(url);
+    if (target.includes('/accountNameLogin')) {
+      loginBody = JSON.parse(init.body);
+      return new Response(JSON.stringify({
+        code: '10980001',
+        data: { redirectUri: 'https://agent.teleai.com.cn/superCowork/sapi/cowork/auth?code=one' }
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (target.includes('/superCowork/sapi/cowork/auth')) {
+      return new Response('<html></html>', {
+        status: 200,
+        headers: { 'set-cookie': 'operationToken=abc.def.ghi; Path=/; HttpOnly' }
+      });
+    }
+    throw new Error('unexpected request: ' + target);
+  };
+
+  const login = new teleagentLogin.TeleAgentLogin({ fetchImpl });
+  login.getRsaKey = async () => ({ publicKey: publicB64, keyId: 'kid' });
+  login.solveCaptcha = async () => ({ captchaVerification: 'cap' });
+
+  const r = await login.loginByPassword('User@Example.com', 'Secret123');
+  assert.strictEqual(r.operationToken, 'abc.def.ghi');
+  assert.strictEqual(loginBody.loginName, 'user@example.com');
+  assert.strictEqual(loginBody.captchaCheckResult.captchaVerification, 'cap');
+
+  const keyIv = crypto.privateDecrypt(
+    {
+      key: privateKey,
+      padding: crypto.constants.RSA_PKCS1_OAEP_PADDING,
+      oaepHash: 'sha256'
+    },
+    Buffer.from(loginBody.encryptedKeyIv, 'base64')
+  );
+  const aesKey = keyIv.subarray(0, 16);
+  const iv = keyIv.subarray(16, 28);
+  const aad = teleagentLogin.buildAad({
+    loginName: loginBody.loginName,
+    keyId: loginBody.keyId,
+    timestamp: loginBody.timestamp,
+    requestId: loginBody.requestId,
+    clientId: loginBody.clientId
+  });
+  const decipher = crypto.createDecipheriv('aes-128-gcm', aesKey, iv);
+  decipher.setAAD(Buffer.from(aad, 'utf8'));
+  decipher.setAuthTag(Buffer.from(loginBody.tag, 'base64'));
+  const password = Buffer.concat([
+    decipher.update(Buffer.from(loginBody.ciphertext, 'base64')),
+    decipher.final()
+  ]).toString('utf8');
+  assert.strictEqual(password, 'Secret123');
+});
+
+test('TeleAgent：观看页心跳必须能续期让位，关闭后自动恢复保活', () => {
+  const { KeepAliveWorker } = require('../app/teleagent/keepalive_worker');
+  const w = new KeepAliveWorker({ account: {}, api: {}, log: () => {} });
+  w.running = false;
+
+  w.holdFor(60000);
+  assert.strictEqual(w.state, 'yield', '观看页心跳必须让保活进入让位');
+  assert.ok(w.yieldUntil > Date.now() + 50000, '心跳必须续出新的让位截止时间');
+  const firstUntil = w.yieldUntil;
+  w.holdFor(60000);
+  assert.ok(w.yieldUntil >= firstUntil, '重复心跳必须延长而不是缩短让位');
+  w.resumeNow();
+  assert.strictEqual(w.yieldUntil, 0, 'resumeNow 必须立即清除让位');
+
+  w.resumeNow();
+  assert.ok(w.resumeGraceUntil > Date.now(), 'resumeNow 必须开启 30 秒恢复宽限');
+  w._onKicked('旧会话尚未释放');
+  assert.strictEqual(w.state, 'error', '宽限期内被踢不能直接让位 30 分钟');
+  assert.strictEqual(w.yieldUntil, 0);
+  assert.ok(w.nextRetryAt > Date.now(), '应安排 10 秒短退避');
+
+  w.resumeGraceUntil = 0;
+  w._onKicked('真人接管');
+  assert.strictEqual(w.state, 'yield');
+  assert.ok(w.yieldUntil > Date.now() + 1000, '宽限期外仍按被接管让位');
+
+  const viewer = read('app/static/teleagent-viewer.html');
+  assert.ok(viewer.includes('/web-active'), '观看页必须复用天翼云电脑的 web-active 心跳');
+  assert.ok(viewer.includes('/web-close'), '观看页必须复用天翼云电脑的 web-close 关闭恢复');
+  assert.ok(viewer.includes('beforeunload') || viewer.includes('pagehide'), '观看页必须监听页面关闭');
+  assert.ok(viewer.includes('setInterval(beat, 5000)'), '观看页必须 5 秒一次心跳');
+  assert.ok(viewer.includes('navigator.sendBeacon'), '关闭时必须用 sendBeacon 才能送达');
+  assert.ok(viewer.includes('holdSec: 60'), '观看页必须用 60 秒短让位窗口');
+
+  const server = read('server.js');
+  assert.ok(
+    /acc\.platform === 'teleagent'[\s\S]{0,200}holdFor\(15000\)/.test(server),
+    'web-active 必须为 TeleAgent 续 15 秒让位'
+  );
+  assert.ok(
+    /acc\.platform === 'teleagent'[\s\S]{0,200}resumeNow\(\)/.test(server),
+    'web-close 必须为 TeleAgent 立即恢复保活'
+  );
+
+  const js = read('app/static/app.js');
+  assert.ok(js.includes('/teleagent-viewer?accId='), '面板必须打开同源观看页');
+  assert.ok(!js.includes('watchTeleAgentDesktopClose'), '不得再依赖不可靠的 window.closed 轮询');
+});
+
+test('TeleAgent：添加账号必须支持账号密码，且密码只加密落盘、不回传', () => {
+  const server = read('server.js');
+  assert.ok(server.includes('TeleAgentLogin'), '未接入账号密码登录模块');
+  assert.ok(server.includes('passwordEnc: password ? encryptPassword(password)'), '密码必须以 passwordEnc 落盘');
+  assert.ok(
+    /platform === 'teleagent'[\s\S]{0,800}hasPassword/.test(server),
+    '序列化必须只暴露 hasPassword，不回传密码密文'
+  );
+  const html = read('app/static/index.html');
+  assert.ok(html.includes('teleagent-password'), '添加/编辑面板缺少密码输入');
+  assert.ok(html.includes('teleagent-auth-mode'), '缺少登录方式切换');
+  const js = read('app/static/app.js');
+  assert.ok(js.includes('reloginTeleAgent'), '缺少手动触发账号密码登录的入口');
 });
 
 // ============================================================================

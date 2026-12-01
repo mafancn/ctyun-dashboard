@@ -1,0 +1,12 @@
+# 兼容保留文件（不会被 docker compose 自动加载）。
+#
+# 【2026-10-22】24h 串行巡检与单账号灰度实测无效，已停用：
+# 云手机统一回到 continuous 常驻 + 多台轮换保活。
+# 服务端与调度器会忽略 probe 环境变量，因此本文件不再启用任何灰度账号。
+#
+# 仍可按旧命令运行（不会报错，也不会切换生命周期）：
+#   docker compose -f docker-compose.yml -f docker-compose.pilot.yml up -d
+services:
+  ctyun-dashboard:
+    environment:
+      CLOUDPHONE_LIFECYCLE_MODE: "continuous"

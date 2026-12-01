@@ -1,5 +1,11 @@
 const crypto = require('crypto');
 const dns = require('dns');
+const https = require('https');
+
+// 【2026-10-23】天翼云电脑公版等环境常见「IPv6 有解析但无路由」：
+// Node/undici 的 Happy Eyeballs 在 10 秒连接超时后才报 fetch failed。
+// 进程级优先 IPv4，可让正常 fetch 直接走可达地址；失败时 netFetch 还有直连回退兜底。
+try { dns.setDefaultResultOrder('ipv4first'); } catch (e) { /* 老版本 Node 忽略 */ }
 
 const PRESET_MESSAGES = [
   '今天北京天气怎么样？（请用一句话回答）',
@@ -56,6 +62,140 @@ function describeNetError(err) {
     });
   }
   return chain.join(' → ');
+}
+
+/**
+ * 连接层失败判定：只有 TCP/DNS 层问题才值得切换“指定 IP 直连”回退。
+ * TLS 证书错误、HTTP 业务错误不在此列，避免用回退掩盖真实安全问题。
+ */
+function isConnectLevelFailure(detail) {
+  return /UND_ERR_CONNECT_TIMEOUT|ETIMEDOUT|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|getaddrinfo|ECONNRESET|socket hang up/i.test(String(detail || ''));
+}
+
+/** IPv4 优先排序；同族保持 DNS 返回顺序。 */
+function orderAddressesForFallback(addrs) {
+  return (Array.isArray(addrs) ? addrs : [])
+    .filter(a => a && a.address)
+    .slice()
+    .sort((a, b) => (a.family === 4 ? 0 : 1) - (b.family === 4 ? 0 : 1));
+}
+
+/** 把 https.request 的原始响应包装成 fetch Response 的最小子集（json/text/ok/status/headers）。 */
+function wrapHttpsResponse(statusCode, headers, bodyBuffer) {
+  const headerMap = headers || {};
+  return {
+    ok: statusCode >= 200 && statusCode < 300,
+    status: statusCode,
+    headers: {
+      get(name) {
+        const value = headerMap[String(name).toLowerCase()];
+        if (Array.isArray(value)) return value.join(', ');
+        return value == null ? null : String(value);
+      },
+      getSetCookie() {
+        const value = headerMap['set-cookie'];
+        if (!value) return [];
+        return Array.isArray(value) ? value : [value];
+      }
+    },
+    async text() { return bodyBuffer.toString('utf8'); },
+    async json() { return JSON.parse(bodyBuffer.toString('utf8')); }
+  };
+}
+
+/**
+ * 指定 IP 的 HTTPS 请求（保留 SNI 与证书校验）。
+ * 这是 fetch 连接超时后的兜底路径：不依赖 undici 的 10 秒连接超时与地址选择策略，
+ * 可显式先试 IPv4，再试 IPv6。
+ */
+function httpsRequestToAddress(url, options, address, family, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const body = options.body == null
+      ? null
+      : (Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body)));
+    const headers = { ...(options.headers || {}) };
+    if (!headers.Host && !headers.host) headers.Host = target.host;
+    if (body && !Object.keys(headers).some(k => k.toLowerCase() === 'content-length')) {
+      headers['Content-Length'] = body.length;
+    }
+
+    let settled = false;
+    const req = https.request({
+      protocol: 'https:',
+      host: address,
+      port: target.port || 443,
+      path: `${target.pathname}${target.search}`,
+      method: options.method || 'GET',
+      headers,
+      servername: target.hostname,
+      family,
+      timeout: timeoutMs,
+      rejectUnauthorized: true
+    }, (res) => {
+      const chunks = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) });
+      });
+      res.on('error', err => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      });
+    });
+
+    req.on('timeout', () => {
+      if (settled) return;
+      settled = true;
+      req.destroy(new Error(`TCP 连接 ${address}:${target.port || 443} 超过 ${timeoutMs}ms`));
+    });
+    req.on('error', err => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    });
+
+    if (options.signal) {
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        req.destroy(new Error('请求已中断'));
+      };
+      if (options.signal.aborted) onAbort();
+      else options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+/** 按 IPv4 → IPv6 顺序逐个直连；全部失败时抛出聚合错误。 */
+async function httpsFetchCompat(url, options = {}, onLog = console.log, src = 'AIChat', timeoutMs = 20000) {
+  const target = new URL(url);
+  const addresses = orderAddressesForFallback(await dns.promises.lookup(target.hostname, { all: true }));
+  if (addresses.length === 0) throw new Error(`DNS 未返回可用地址: ${target.hostname}`);
+
+  const perAttempt = Math.max(3000, Math.min(timeoutMs, 20000));
+  const failures = [];
+  for (const addr of addresses) {
+    const family = addr.family === 6 ? 6 : 4;
+    onLog(src, `[网络诊断] 直连尝试 ${addr.address}(IPv${family}) → ${target.hostname}:${target.port || 443}`, 'info');
+    try {
+      const raw = await httpsRequestToAddress(url, options, addr.address, family, perAttempt);
+      return wrapHttpsResponse(raw.status, raw.headers, raw.body);
+    } catch (err) {
+      failures.push(`${addr.address}(IPv${family}) ${err.code || err.name || ''}: ${err.message}`);
+      onLog(src, `[网络诊断] 直连失败 ${addr.address}(IPv${family}) ✗ ${err.message}`, 'warning');
+    }
+  }
+
+  const err = new Error(`IPv4/IPv6 直连均失败: ${failures.join(' | ')}`);
+  err.__netDetail = failures.join(' | ');
+  throw err;
 }
 
 /**
@@ -117,6 +257,29 @@ async function netFetch(label, url, options = {}, onLog = console.log, src = 'AI
       onLog(src, `[网络诊断] ${label} ✗ 超时中断 | ${e.message}`, 'error');
       throw e;
     }
+
+    // 【2026-10-23】undici 连接超时（默认 10s）或地址不可达时，切换 IPv4 优先直连回退。
+    // 典型场景：天翼云电脑公版 IPv6 有解析但无路由，fetch 只会报 "fetch failed"。
+    if (isConnectLevelFailure(detail)) {
+      onLog(src, `[网络诊断] ${label} fetch 连接层失败，切换 IPv4 优先直连重试 | ${detail}`, 'warning');
+      try {
+        const fallback = await httpsFetchCompat(
+          url,
+          signal ? { ...options, signal } : options,
+          onLog,
+          src,
+          Math.min(timeoutMs, 30000)
+        );
+        onLog(src, `[网络诊断] ${label} ← HTTP ${fallback.status}（直连回退成功，耗时 ${Date.now() - started}ms）`, 'info');
+        return fallback;
+      } catch (fallbackErr) {
+        const fallbackDetail = describeNetError(fallbackErr);
+        onLog(src, `[网络诊断] ${label} ✗ 直连回退失败 | ${fallbackDetail}`, 'error');
+        try { err.__netDetail = `${detail} | fallback: ${fallbackDetail}`; } catch (e) {}
+        throw err;
+      }
+    }
+
     onLog(src, `[网络诊断] ${label} ✗ ${err.message} | ${detail} | 耗时 ${Date.now() - started}ms | url=${url}`, 'error');
     try { err.__netDetail = detail; } catch (e) { /* 只读属性等场景忽略 */ }
     throw err;
@@ -127,6 +290,11 @@ async function netFetch(label, url, options = {}, onLog = console.log, src = 'AI
  * 纯原生毫秒级 HTTP 协议直连执行天翼 AI 对话任务 (彻底剔除 Chromium/Puppeteer)
  */
 async function executeNativeAiChat(client, acc, onLog = console.log) {
+  // 平台能力闸门：AI 对话依赖天翼云客户端凭据与官方任务中心，非天翼客户端直接优雅跳过。
+  if (!client || typeof client.refreshOfficialTasks !== 'function') {
+    onLog('AIChat', `[${acc.name || acc.user || '账号'}] 当前客户端非天翼云协议（缺少官方任务中心能力），AI 对话跳过。`, 'info');
+    return { success: true, isCompleted: false, message: '非天翼云平台账号，跳过 AI 对话' };
+  }
   const flowStartedAt = Date.now();
   onLog('AIChat', `正在获取 AI 对话安全网关与 SSO 公钥配置...`, 'info');
   
@@ -331,6 +499,12 @@ async function executeNativeAiChat(client, acc, onLog = console.log) {
  */
 async function executeNativeSign(client, acc, onLog = console.log) {
   const accName = acc.name || acc.user;
+  // 平台能力闸门：官方任务中心是天翼云专属。调度/手动接口误传非天翼客户端
+  // （ydpc / ecloud / migu 没有 refreshOfficialTasks）时直接优雅跳过，不再抛 TypeError。
+  if (!client || typeof client.refreshOfficialTasks !== 'function') {
+    onLog('Sign', `[${accName}] 当前客户端非天翼云协议（缺少官方任务中心能力），登录打卡跳过。`, 'info');
+    return { success: true, isCompleted: false, message: '非天翼云平台账号，跳过登录打卡' };
+  }
   onLog('Sign', `正在执行天翼云官方【登录AI云电脑】打卡认证...`, 'info');
   try {
     // 0. 账号级开关：统一入口判定 (暗线 A)
@@ -521,5 +695,9 @@ async function executeNativeHang(client, acc, onLog = console.log) {
 module.exports = {
   executeNativeAiChat,
   executeNativeSign,
-  executeNativeHang
+  executeNativeHang,
+  // 供回归网验证连接超时回退策略（不发起真实网络请求）
+  isConnectLevelFailure,
+  orderAddressesForFallback,
+  httpsFetchCompat
 };

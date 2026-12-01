@@ -6,21 +6,112 @@ services:
     image: ctyun-dashboard:latest
     container_name: ctyun-dashboard
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://127.0.0.1:8571/api/status',r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
     ports:
       - "8571:8571"
+      # 云手机有头查看用 noVNC（可选）；登录已改为面板内短信验证，不需要查看画面时可删除此端口
+      - "6080:6080"
+    # 多账号并发登录高峰时绕过宿主机 systemd-resolved（127.0.0.53），
+    # 直接使用公有 DNS，降低瞬时 getaddrinfo 失败导致的 fetch failed 概率
+    dns:
+      - 223.5.5.5
+      - 119.29.29.29
     environment:
       - TZ=Asia/Shanghai
       - PORT=8571
       - CTYUN_DATA_DIR=/app/data
+      # 本机无 IPv6 出口，双栈域名（如 gwyilian.ctyun.cn）默认解析顺序会先试 IPv6；
+      # 强制 IPv4 优先，避免每次连接层先撞 IPv6 超时（应用内 IPv4 直连阶梯的兜底前置化）
+      - NODE_OPTIONS=--dns-result-order=ipv4first
+      # 无桌面容器：Xvfb + noVNC 提供可见浏览器
+      - DISPLAY=:99
+      - CLOUDPHONE_PYTHON=/usr/bin/python3
+      - CLOUDPHONE_VNC_PORT=6080
+      - CLOUDPHONE_CHROMIUM_NO_SANDBOX=1
+      # auto：单台独立保活、多台自动轮换（默认）；multi：每台一个后台页面同时保活
+      - CLOUDPHONE_KEEPALIVE_MODE=auto
+      # 每台云手机停留秒数；10 台 × 120 秒 ≈ 20 分钟一轮
+      - CLOUDPHONE_ROTATE_DWELL_SEC=120
+      # 单台独立模式主动重进周期（秒）；0 = 关闭
+      - CLOUDPHONE_INDEPENDENT_REENTRY_SEC=600
+      # 仅 multi 模式生效：同时保活页面上限（含主控页）
+      - CLOUDPHONE_MAX_PAGES=1
+      # 登录页「安全验证」滑块：1 = 自动识别拼图并用触摸轨迹完成（默认）；0 = 仅手动点「自动滑块」
+      - CLOUDPHONE_AUTO_SLIDER=1
+      # 每张验证图最多尝试次数（默认 5），失败后站点自动换图继续
+      - CLOUDPHONE_SLIDER_MAX_ATTEMPTS=5
+      # 云手机生命周期固定为 continuous：每账号常驻浏览器，多台云手机按轮换保活。
+      # 【2026-10-22】24h 串行巡检（probe）与单账号灰度实测无效，已停用；
+      # 云手机生命周期：continuous = 常驻保活（默认）；hourly = 每台按自己的
+      # 上次重进时间独立计时，到点临时拉起无头 worker，查看画面时再按需唤醒。
+      # 旧值 probe 仍按 continuous 处理，避免旧部署意外激活。
+      # 【2026-11-17 CPU 优化】切到 hourly：只有 3 个「浏览器型」账号（非原生保活）
+      # 需要常驻 Chromium，全部改为按到期时间临时拉起；10 个原生 API 账号本就不起浏览器。
+      # 观察 24 小时确认平台未关机后，可长期保留此配置；异常时删掉下面两行回到 continuous。
+      - CLOUDPHONE_LIFECYCLE_MODE=hourly
+      - CLOUDPHONE_PROBE_ACCOUNT_IDS=cp_5b0c2cf1,cp_509bd866,cp_dbc668c4
+      - CLOUDPHONE_PROBE_INTERVAL_SEC=3600
+      # 【2026-11-17 可恢复性】巡检失败后的退避上限由默认 4 小时缩短为 1 小时。
+      # 现场：136858 因平台偶发「页面仍在加载」被判失败后，连续 76 次、约 12 天
+      # 都在 4 小时退避里打转，并触发「20 小时未成功巡检」告警；重启后一次即成功。
+      # 退避仍是指数增长（避免打爆平台），只是封顶更短，抖动后能更快自愈。
+      - CLOUDPHONE_PROBE_MAX_RETRY_SEC=3600
+      # 浏览器 H5 真实进入确认的最小间隔（秒，默认 3600）。
+      # 账号重进间隔可设 5/30 分钟（原生 API 很廉价），但浏览器确认不高于此频率，
+      # 避免每天数百次 Chromium 启停（2026-11-17 实测约占容器 CPU 的 30%~50%）。
+      - CLOUDPHONE_BROWSER_CONFIRM_MIN_SEC=3600
+      # 账号级原生保活（2026-10-29）：卡片勾选「⚡ 原生 API 保活」后生效。
+      # Node 直接调用平台接口做日常重进，不常驻 Chromium；登录/查看仍用浏览器。
+      # 默认每账号每小时一次，可在卡片「重进间隔」改；需要改环境默认值时启用：
+      # - CLOUDPHONE_NATIVE_INTERVAL_SEC=3600
+      # 咪咕云电脑：浏览器只用于启动/重新登录；保活是 Node 直连 union-access 的 5 秒心跳
+      - MIGU_PYTHON=/usr/bin/python3
+      - MIGU_HEARTBEAT_MS=5000
+      - MIGU_JOIN_TIMEOUT_MS=15000
+      # 命令 38 实测返回 4300000ms（约 71.7 分钟），先按 60 分钟保守刷新
+      - MIGU_SESSION_TTL_MS=3600000
+      - MIGU_LAUNCH_TIMEOUT_MS=240000
+      # 画面在线时每 300 秒模拟一次真人操作（鼠标/滚轮/安全键），0 关闭
+      - MIGU_ACTIVITY_SEC=300
+      # 2007 后默认保数据：只告警不自动重启；设为 1 才自动恢复（会重置桌面）
+      - MIGU_AUTO_RESTART=0
+      # 刷新会重新进入并重置云电脑，默认禁止自动刷新兜底
+      - MIGU_AUTO_RELOAD=0
+      # 容器内用 Xvfb:99；首次登录通过 noVNC 6080 操作
+      - MIGU_HEADLESS=0
+      - MIGU_CHROMIUM_NO_SANDBOX=1
+      # 强烈建议设置；不设置则 noVNC 无密码，任何能访问 6080 的人都能操作浏览器
+      # - CLOUDPHONE_VNC_PASSWORD=change-me
     volumes:
       - ./data:/app/data
       # 📡 移动公众（公众版）：镜像已内置公开签名常量，默认开箱即用，无需任何额外配置。
       #    只有需要覆盖时（平台轮换 Key / 自定义凭据）才放文件，优先级：环境变量 > 覆盖文件 > 内置：
       #    - ./data/ecloud_credentials.json       → 容器内 /app/data/ecloud_credentials.json
       #    字段形状见 app/ecloud_engine/credentials.example.json。
-    deploy:
-      resources:
-        limits:
-          memory: 512M
-        reservations:
-          memory: 64M
+    # Chromium 需要更大的 /dev/shm；1GB 可避免页面随机崩溃
+    shm_size: "1gb"
+    # 【2026-11-13】内存不再单独设限：容器直接使用主机全部内存（受主机总量约束）。
+    # 旧参考值：continuous 轮换模式单页面约 1.5-2.5G；multi 模式 5 台约 6G、10 台约 8G+。
+    # 如需恢复限制，加回：
+    #   deploy:
+    #     resources:
+    #       limits:
+    #         memory: 4G
+    #       reservations:
+    #         memory: 256M
+
+# 宿主机网卡 MTU=1450（OpenStack/VXLAN 云主机常见），Docker 默认 bridge 1500 会导致
+# TLS 证书链等大包被静默丢弃（fetch failed / Connect Timeout / SCG TLS 升级超时）。
+# 将 compose 网络 MTU 对齐到宿主机实际值：云主机/VXLAN 环境通常 1450；
+# 普通物理机/标准 MTU 1500 的 NAS 可删除本段（或改回 1500）。
+# 检测方法：ping -M do -s 1472 <任意外网IP> 不通而 -s 1400 通，即为 MTU 1450 环境。
+networks:
+  default:
+    driver: bridge
+    driver_opts:
+      com.docker.network.driver.mtu: "1450"

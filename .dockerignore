@@ -16,3 +16,8 @@ app/ecloud_engine/credentials.json
 analysis
 .workbuddy
 .workbuddy-ai
+
+# 咪咕逆向抓包材料 / 浏览器 profile（含登录态，体积大）：绝不进镜像
+migu_reverse
+# 本地临时实验脚本
+.tmp-*

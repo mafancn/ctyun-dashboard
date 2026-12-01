@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title></title>
+  <script>(function(){try{var t=localStorage.getItem('ui-theme-v4')||'light';document.documentElement.setAttribute('data-theme',t==='dark'?'dark':'light');if(localStorage.getItem('sidebar-collapsed-v1')==='1')document.documentElement.classList.add('sidebar-collapsed');}catch(e){document.documentElement.setAttribute('data-theme','light');}})();</script>
+  <link rel="stylesheet" href="/static/style.css?v=3.6.1">
+  <link rel="stylesheet" href="/static/login.css?v=3.6.1">
+</head>
+<body data-login-page>
+<main class="auth-shell">
+  <aside class="app-sidebar auth-sidebar" id="app-sidebar" aria-label="主导航">
+    <div class="side-brand">
+      <div class="mark"><img src="/static/logo.png?v=3.6.1" alt="40086.CN"></div>
+      <div class="side-brand-text"><b>40086.CN</b><b class="side-brand-subname">数字云运维</b></div>
+      <button type="button" class="side-close" id="side-close" aria-label="关闭导航菜单" onclick="closeMobileNav()">×</button>
+    </div>
+    <div>
+      <div class="side-label">Workspace</div>
+      <nav class="side-nav">
+        <button type="button" onclick="location.href='/'">
+          <span class="ico"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg></span><span class="txt">总览</span>
+        </button>
+        <button type="button" class="admin-only" onclick="location.href='/settings'">
+          <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.14.62.68 1.05 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg></span><span class="txt">系统设置</span>
+        </button>
+        <button type="button" class="on" aria-current="page">
+          <span class="ico"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.8-3 8.2-7 10-4-1.8-7-5.2-7-10V6l7-3z"/><path d="M9.5 12.2l1.7 1.7 3.5-3.6"/></svg></span><span class="txt">登录 / 注册</span>
+        </button>
+      </nav>
+    </div>
+    <div class="side-foot">
+      <a class="side-friend-link" href="https://hub.40086.cn/" target="_blank" rel="noopener noreferrer" title="友情链接：数字社区（新标签页打开）">
+        <span class="ico"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></svg></span>
+        <span class="txt">友情链接 · 数字社区</span>
+        <span class="arrow">↗</span>
+      </a>
+      <div class="side-stats" id="site-stats-bar" title="站点访问统计">
+        <div class="side-stats-row"><span class="k">今日活跃</span><span class="v"><b id="site-stat-active">-</b><span class="u">人</span></span></div>
+        <div class="side-stats-row"><span class="k">今日更新</span><span class="v"><b id="site-stat-updates">-</b><span class="u">个</span></span></div>
+        <div class="side-stats-row"><span class="k">本站已有</span><span class="v"><b id="site-stat-total">-</b><span class="u">人访问</span></span></div>
+        <div class="side-stats-row"><span class="k">今日已有</span><span class="v"><b id="site-stat-today">-</b><span class="u">人访问</span></span></div>
+        <div class="side-stats-row side-stats-ip"><span class="k">您的 IP</span><span class="v" id="site-stat-ip">-</span></div>
+      </div>
+      <div class="side-card side-status-card">
+        <div class="side-stats-row side-status-row">
+          <span class="k">运行状态</span>
+          <span class="v side-status-value"><span class="dot"></span><span id="side-run-state">服务在线</span></span>
+        </div>
+        <div class="side-stats-row side-uptime-row">
+          <span class="k">累计运行</span>
+          <span class="v" id="side-uptime">-</span>
+        </div>
+      </div>
+      <div class="side-version" id="side-version">📌 当前版本: <b>V3.6.1</b></div>
+      <button type="button" class="side-disclaimer" onclick="document.getElementById('login-disclaimer-modal').classList.remove('hidden')">⚠️ 免责声明 · 点击查看</button>
+    </div>
+    <button type="button" class="side-collapse" id="side-collapse" onclick="toggleSidebarCollapse()" title="收起/展开侧边栏">
+      <span class="ico" id="side-collapse-icon">«</span><span class="txt">收起侧边栏</span>
+    </button>
+  </aside>
+  <aside class="brand-panel" aria-label="40086.CN 数字云运维">
+    <div class="brand-grid" aria-hidden="true"></div>
+    <div class="brand-glow glow-a" aria-hidden="true"></div>
+    <div class="brand-glow glow-b" aria-hidden="true"></div>
+    <div class="brand-orbits" aria-hidden="true">
+      <span class="orbit orbit-a"></span><span class="orbit orbit-b"></span><span class="orbit orbit-c"></span>
+      <span class="orbit-node node-a"></span><span class="orbit-node node-b"></span>
+    </div>
+    <div class="brand-main">
+      <div class="eyebrow"><span class="eyebrow-dot"></span>Cloud Operations Console</div>
+      <h1>多云资源<br><span>一个控制台掌控</span></h1>
+      <p>账号保活、任务调度、运行观测，一处完成。<br>为多账号自动化运维提供稳定底座。</p>
+      <div class="brand-features">
+        <div class="feature">
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><path d="M7 7h.01M7 17h.01"/></svg></span>
+          <div><b>多账号统一纳管</b><small>天翼云 · 移动云 · 云电脑</small></div>
+        </div>
+        <div class="feature">
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 3l7 3v5c0 4.8-3 8.2-7 10-4-1.8-7-5.2-7-10V6l7-3z"/><path d="M9.5 12.2l1.7 1.7 3.5-3.6"/></svg></span>
+          <div><b>凭据加密存储</b><small>AES-256-GCM · 会话隔离</small></div>
+        </div>
+        <div class="feature">
+          <span class="feature-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 17l4-4 3 3 5-6 4 4"/><path d="M4 20h16"/><path d="M4 4v16"/></svg></span>
+          <div><b>全天候保活观测</b><small>原生探测 · 异常告警</small></div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <section class="auth-panel">
+    <div class="mobile-brand">
+      <button type="button" class="mobile-nav-toggle" id="mobile-nav-toggle" aria-label="打开导航菜单" aria-controls="app-sidebar" aria-expanded="false" onclick="toggleMobileNav()">☰</button>
+      <span class="mobile-logo"><img src="/static/logo.png?v=3.6.1" alt="40086.CN"></span>
+      <div><b>40086.CN</b><span>数字云运维</span></div>
+      <span class="mobile-secure">安全接入</span>
+    </div>
+    <div class="auth-topbar">
+      <a class="back-link" href="/">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 12H5M11 18l-6-6 6-6"/></svg>
+        返回控制台
+      </a>
+      <div class="top-actions">
+        <span class="secure-pill"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg>安全连接</span>
+      </div>
+    </div>
+
+    <div class="auth-body">
+      <div class="auth-heading">
+        <div class="eyebrow">Member Access</div>
+        <h1 id="main-system-title">登录控制台</h1>
+        <p id="auth-subtitle">使用您的 40086.CN 账号继续访问</p>
+      </div>
+
+      <div class="auth-tabs" role="tablist" aria-label="登录与注册切换">
+        <button class="auth-tab active" id="btn-tab-login" type="button" role="tab" aria-selected="true" data-mode="login">用户登录</button>
+        <button class="auth-tab" id="btn-tab-register" type="button" role="tab" aria-selected="false" data-mode="register">新用户注册</button>
+      </div>
+
+      <form id="auth-form" novalidate>
+        <div class="field">
+          <label for="username">用户名 <span>USERNAME</span></label>
+          <div class="input-shell" id="username-shell">
+            <span class="input-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="8" r="3.2"/><path d="M5 20c.7-3.2 3.1-5 7-5s6.3 1.8 7 5"/></svg></span>
+            <input id="username" name="username" type="text" placeholder="请输入用户名" autocomplete="username">
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="password">密码 <span>PASSWORD</span></label>
+          <div class="input-shell" id="password-shell">
+            <span class="input-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 018 0v3"/></svg></span>
+            <input id="password" name="password" type="password" placeholder="请输入密码" autocomplete="new-password">
+            <button class="eye-toggle" id="eye-toggle" type="button" aria-label="显示密码" title="显示密码">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M2.5 12s3.4-5.5 9.5-5.5S21.5 12 21.5 12s-3.4 5.5-9.5 5.5S2.5 12 2.5 12z"/><circle cx="12" cy="12" r="2.4"/></svg>
+            </button>
+          </div>
+          <div class="rule-card" id="pwd-hint" style="display:none">
+            <div class="rule-top"><b>账号规则</b><span class="rule-badge">注册必读</span></div>
+            <div class="rule-chips"><span>字母 + 数字</span><span>仅 A-Z a-z 0-9</span><span>禁止中文 / 空格 / 符号</span></div>
+            <div class="rule-example">示例：<code>User123</code> / <code>Abc987</code></div>
+          </div>
+        </div>
+
+        <div class="form-message" id="form-tip" role="alert" aria-live="polite"></div>
+
+        <div class="captcha-field" id="captcha-row" style="display:none">
+          <div class="captcha-head">
+            <label>安全验证 <span>SECURITY CHECK</span></label>
+            <button class="refresh-btn" id="refresh-captcha" type="button">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 11a8 8 0 10-2.3 5.7"/><path d="M20 4v7h-7"/></svg>
+              换一张
+            </button>
+          </div>
+          <div class="captcha-box" id="slider-captcha">
+            <div class="captcha-stage" id="slider-stage">
+              <img class="captcha-art" id="slider-bg" alt="">
+              <img class="puzzle-piece" id="slider-piece" alt="">
+            </div>
+            <div class="captcha-track" id="slider-track">
+              <div class="captcha-fill" id="slider-fill"></div>
+              <span class="captcha-tip" id="slider-tip">向右拖动滑块完成拼图</span>
+              <div class="captcha-handle" id="slider-handle" role="slider" aria-label="拖动完成拼图" tabindex="0">→</div>
+            </div>
+          </div>
+          <div class="captcha-status" id="slider-status"></div>
+        </div>
+
+        <label class="remember-row">
+          <input type="checkbox" id="remember" checked>
+          <span class="check-box"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 6l2.5 2.5L10 3"/></svg></span>
+          <span>30 天内免登录<small>关闭页面仍保持登录</small></span>
+        </label>
+
+        <button class="submit-btn" id="btn-submit" type="submit">
+          <span id="submit-label">进入控制台</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
+        </button>
+        <p class="form-note">登录即表示您已阅读并同意平台使用规范与隐私政策</p>
+      </form>
+    </div>
+
+    <footer class="auth-foot">
+      <span>需要帮助？请联系系统管理员</span>
+      <span class="mono">SECURE · TLS 1.3</span>
+    </footer>
+  </section>
+</main>
+  <div class="mobile-nav-backdrop" id="mobile-nav-backdrop" aria-hidden="true" onclick="closeMobileNav()"></div>
+
+  <div class="modal-backdrop hidden" id="login-disclaimer-modal" onclick="if(event.target===this)this.classList.add('hidden')">
+    <div class="modal" style="max-width: 620px;">
+      <div class="modal-header">
+        <h3>⚠️ 免责声明</h3>
+        <button class="modal-close" onclick="document.getElementById('login-disclaimer-modal').classList.add('hidden')">&times;</button>
+      </div>
+      <div class="modal-body" style="font-size: 13px; line-height: 1.8; color: var(--text-secondary); display: flex; flex-direction: column; gap: 10px;">
+        <p style="margin: 0;">本项目为个人技术学习、网络协议研究演示项目，仅允许用于测试本人名下合法持有的云实例。</p>
+        <p style="margin: 0;">本项目不提供账号托管、自动操控、代运维等服务，不对观测结果、网络连通性做任何稳定性承诺。</p>
+        <p style="margin: 0;">使用本项目请严格遵守各云服务商用户协议与相关法律法规，禁止用于非本人账号、违规批量访问等场景。</p>
+        <p style="margin: 0; color: var(--warning); font-weight: 700;">所有操作风险由使用者自行承担。</p>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" onclick="document.getElementById('login-disclaimer-modal').classList.add('hidden')">我已知晓</button>
+      </div>
+    </div>
+  </div>
+  <script src="/static/login.js?v=3.6.1"></script>
+</body>
+</html>
